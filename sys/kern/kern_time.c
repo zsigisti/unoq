@@ -15,6 +15,8 @@ static uint64_t	next_alarm;		/* tick of the earliest ITIMER_REAL */
 static int	alarm_chan;
 
 void	rnd_tick(void);
+void	dwc3_tick(void);
+void	qcwdt_pet(void);
 
 static void
 kt_nanouptime(struct timespec *ts)
@@ -51,6 +53,9 @@ hardclock(struct trapframe *tf)
 	sched_tick();
 	if (cpu_number() == 0) {
 		rnd_tick();
+		dwc3_tick();
+		if (ticks % hz == 0)
+			qcwdt_pet();
 		if (next_alarm && ticks >= next_alarm)
 			wakeup(&alarm_chan);
 	}

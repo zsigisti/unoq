@@ -11,6 +11,7 @@
 #include <dev/ofw/openfirm.h>
 #include <dev/uart/uart.h>
 #include <uvm/uvm_page.h>
+#include <sys/device.h>
 
 struct cpu_info	cpu_info[MAXCPUS];
 int		ncpus = 1;
@@ -56,6 +57,39 @@ setup_msgbuf(void)
 	uvm_reserve(pa, sz);
 	msgbuf_persist(pa, sz);
 	printf("msgbuf: persistent at %#lx size %#zx\n", pa, sz);
+}
+
+/*
+ * Keep firmware carve-outs (modem, TrustZone, hypervisor, ...) out of the
+ * page pool even if the EFI memory map forgot them.
+ */
+static void
+reserve_fdt_memory(void)
+{
+	int rm = OF_finddevice("/reserved-memory"), n = 0;
+	int ac = OF_getpropint(rm, "#address-cells", 2);
+	int sc = OF_getpropint(rm, "#size-cells", 2);
+
+	if (rm == -1)
+		return;
+	for (int c = OF_child(rm); c; c = OF_peer(c)) {
+		uint32_t cells[16];
+		int len = OF_getpropintarray(c, "reg", cells, sizeof(cells));
+		int per = ac + sc;
+		for (int i = 0; per && i + per <= len / 4; i += per) {
+			uint64_t a = 0, s = 0;
+			for (int k = 0; k < ac; k++)
+				a = (a << 32) | cells[i + k];
+			for (int k = 0; k < sc; k++)
+				s = (s << 32) | cells[i + ac + k];
+			if (s) {
+				uvm_reserve(a, s);
+				n++;
+			}
+		}
+	}
+	if (n)
+		printf("memory: %d reserved-memory regions kept out\n", n);
 }
 
 void
@@ -114,6 +148,7 @@ initarm(paddr_t bi_pa)
 			panic_reboot = strcmp(v, "reboot") == 0;
 	}
 	setup_msgbuf();
+	reserve_fdt_memory();
 	uvm_page_init(bi);
 	{
 		size_t total, nfree;
@@ -129,6 +164,7 @@ initarm(paddr_t bi_pa)
 	gic_init();
 	agtimer_init();
 	console_intr_init();
+	autoconf();
 
 	main();
 }

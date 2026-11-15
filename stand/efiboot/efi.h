@@ -102,6 +102,31 @@ typedef struct {
 	uint64_t		ImageSize;
 } EFI_LOADED_IMAGE;
 
+typedef struct EFI_FILE {
+	uint64_t Revision;
+	EFI_STATUS (*Open)(struct EFI_FILE *, struct EFI_FILE **, CHAR16 *,
+	    uint64_t mode, uint64_t attr);
+	EFI_STATUS (*Close)(struct EFI_FILE *);
+	EFI_STATUS (*Delete)(struct EFI_FILE *);
+	EFI_STATUS (*Read)(struct EFI_FILE *, UINTN *, void *);
+	EFI_STATUS (*Write)(struct EFI_FILE *, UINTN *, void *);
+	void	*GetPosition, *SetPosition, *GetInfo, *SetInfo;
+	EFI_STATUS (*Flush)(struct EFI_FILE *);
+} EFI_FILE;
+
+typedef struct EFI_SIMPLE_FS {
+	uint64_t Revision;
+	EFI_STATUS (*OpenVolume)(struct EFI_SIMPLE_FS *, EFI_FILE **);
+} EFI_SIMPLE_FS;
+
+#define FILE_MODE_READ		0x1ULL
+#define FILE_MODE_WRITE		0x2ULL
+#define FILE_MODE_CREATE	0x8000000000000000ULL
+
+#define SIMPLE_FS_GUID \
+	{ 0x964e5b22, 0x6459, 0x11d2, \
+	  { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }
+
 #define LOADED_IMAGE_GUID \
 	{ 0x5b1b31a1, 0x9562, 0x11d2, \
 	  { 0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } }

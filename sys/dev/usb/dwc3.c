@@ -1,0 +1,818 @@
+/*
+ * Synopsys DesignWare USB3 (DWC3) in device mode, high speed only,
+ * presenting one CDC-ACM serial function.  The host sees /dev/ttyACM*
+ * (Linux), cu.usbmodem* (macOS) or a COM port (Windows); the board's
+ * console terminal is mirrored onto it.
+ *
+ * Board glue for the Qualcomm QCM2290 (UNO Q): GCC clocks, the SMMU
+ * stream bypass, the QUSB2 PHY and the qscratch VBUS override.
+ * Register semantics follow the DWC3 databook as used by Linux's
+ * drivers/usb/dwc3 (core.h, ep0.c, gadget.c).
+ */
+#include <sys/systm.h>
+#include <sys/malloc.h>
+#include <sys/device.h>
+#include <sys/lock.h>
+#include <machine/cpufunc.h>
+#include <machine/pmap.h>
+#include <machine/intr.h>
+#include <dev/ofw/fdt.h>
+#include <dev/ofw/openfirm.h>
+#include <dev/qcom/qcom.h>
+#include <dev/uart/uart.h>
+#include <uvm/uvm_page.h>
+
+/* ---- registers ---- */
+#define GCTL		0xc110
+#define  GCTL_PRTCAPDIR(n)	((n) << 12)
+#define  GCTL_PRTCAP_MASK	(3U << 12)
+#define  GCTL_CORESOFTRESET	(1U << 11)
+#define  GCTL_SCALEDOWN_MASK	(3U << 4)
+#define  GCTL_DSBLCLKGTNG	(1U << 0)
+#define GSNPSID		0xc120
+#define GUSB2PHYCFG	0xc200
+#define  U2_PHYSOFTRST		(1U << 31)
+#define  U2_ENBLSLPM		(1U << 8)
+#define  U2_SUSPHY		(1U << 6)
+#define GUSB3PIPECTL	0xc2c0
+#define  U3_PHYSOFTRST		(1U << 31)
+#define GEVNTADRLO	0xc400
+#define GEVNTADRHI	0xc404
+#define GEVNTSIZ	0xc408
+#define  GEVNTSIZ_INTMASK	(1U << 31)
+#define GEVNTCOUNT	0xc40c
+#define DCFG		0xc700
+#define  DCFG_DEVADDR_MASK	(0x7fU << 3)
+#define  DCFG_DEVADDR(a)	((uint32_t)(a) << 3)
+#define  DCFG_SPEED_MASK	7U
+#define  DCFG_HIGHSPEED		0U
+#define  DCFG_LPM_CAP		(1U << 22)
+#define DCTL		0xc704
+#define  DCTL_RUN_STOP		(1U << 31)
+#define  DCTL_CSFTRST		(1U << 30)
+#define DEVTEN		0xc708
+#define DSTS		0xc70c
+#define  DSTS_DEVCTRLHLT	(1U << 22)
+#define DALEPENA	0xc720
+#define DEPCMDPAR2(n)	(0xc800 + (n) * 0x10)
+#define DEPCMDPAR1(n)	(0xc804 + (n) * 0x10)
+#define DEPCMDPAR0(n)	(0xc808 + (n) * 0x10)
+#define DEPCMD(n)	(0xc80c + (n) * 0x10)
+#define  CMD_SETEPCONFIG	1
+#define  CMD_SETTRANSFRESOURCE	2
+#define  CMD_SETSTALL		4
+#define  CMD_CLEARSTALL		5
+#define  CMD_STARTTRANSFER	6
+#define  CMD_ENDTRANSFER	8
+#define  CMD_DEPSTARTCFG	9
+#define  CMD_CMDACT		(1U << 10)
+#define  CMD_CMDIOC		(1U << 8)
+#define  CMD_FORCERM		(1U << 11)
+#define  CMD_PARAM(x)		((uint32_t)(x) << 16)
+#define  CMD_STATUS(x)		(((x) >> 12) & 0xf)
+#define  CMD_RSC_IDX(x)		(((x) >> 16) & 0x7f)
+
+#define DEPCFG_EP_TYPE(n)	((uint32_t)(n) << 1)
+#define DEPCFG_MPS(n)		((uint32_t)(n) << 3)
+#define DEPCFG_FIFO(n)		((uint32_t)(n) << 17)
+#define DEPCFG_ACTION_MODIFY	(2U << 30)
+#define DEPCFG_XFER_COMPLETE_EN	(1U << 8)
+#define DEPCFG_XFER_NOT_READY_EN (1U << 10)
+#define DEPCFG_EP_NUMBER(n)	((uint32_t)(n) << 25)
+#define EPTYPE_CONTROL	0
+#define EPTYPE_BULK	2
+#define EPTYPE_INTR	3
+
+/* qscratch (Qualcomm glue) */
+#define QS_GENERAL_CFG		0x08
+#define  PIPE_UTMI_CLK_SEL	(1U << 0)
+#define  PIPE3_PHYSTATUS_SW	(1U << 3)
+#define  PIPE_UTMI_CLK_DIS	(1U << 8)
+#define QS_HS_PHY_CTRL		0x10
+#define  UTMI_OTG_VBUS_VALID	(1U << 20)
+#define  SW_SESSVLD_SEL		(1U << 28)
+#define QS_SS_PHY_CTRL		0x30
+#define  LANE0_PWR_PRESENT	(1U << 24)
+
+/* TRB */
+struct trb {
+	uint32_t	bpl, bph, size, ctrl;
+};
+#define TRB_HWO		(1U << 0)
+#define TRB_LST		(1U << 1)
+#define TRB_ISP_IMI	(1U << 10)
+#define TRB_IOC		(1U << 11)
+#define TRBCTL(n)	((uint32_t)(n) << 4)
+#define TRBCTL_NORMAL	TRBCTL(1)
+#define TRBCTL_SETUP	TRBCTL(2)
+#define TRBCTL_STATUS2	TRBCTL(3)
+#define TRBCTL_STATUS3	TRBCTL(4)
+#define TRBCTL_DATA	TRBCTL(5)
+
+/* events */
+#define EVT_DEV_DISCONNECT	0
+#define EVT_DEV_RESET		1
+#define EVT_DEV_CONNECT_DONE	2
+#define DEPEVT_XFERCOMPLETE	1
+#define DEPEVT_XFERNOTREADY	3
+#define DEPEVT_CMDCMPLT		7
+#define EVTBUF_SIZE		4096
+
+/* physical endpoints */
+#define EP0OUT		0
+#define EP0IN		1
+#define EP_DATA_OUT	2	/* ep1 OUT */
+#define EP_DATA_IN	3	/* ep1 IN */
+#define EP_NOTIFY_IN	5	/* ep2 IN */
+#define HS_BULK_MPS	512
+
+/* ---- USB protocol ---- */
+struct usb_setup {
+	uint8_t		bmRequestType, bRequest;
+	uint16_t	wValue, wIndex, wLength;
+} __packed;
+
+#define UT_READ		0x80
+#define UR_GET_STATUS		0
+#define UR_CLEAR_FEATURE	1
+#define UR_SET_FEATURE		3
+#define UR_SET_ADDRESS		5
+#define UR_GET_DESCRIPTOR	6
+#define UR_GET_CONFIG		8
+#define UR_SET_CONFIG		9
+#define UR_GET_INTERFACE	10
+#define UR_SET_INTERFACE	11
+#define CDC_SET_LINE_CODING	0x20
+#define CDC_GET_LINE_CODING	0x21
+#define CDC_SET_CONTROL_LINE_STATE 0x22
+#define CDC_SEND_BREAK		0x23
+
+static const uint8_t dev_desc[18] = {
+	18, 1, 0x00, 0x02,		/* USB 2.0 */
+	0xef, 0x02, 0x01,		/* misc / IAD */
+	64,
+	0x09, 0x12, 0x01, 0x00,		/* pid.codes test VID 0x1209 PID 0x0001 */
+	0x00, 0x01,			/* bcdDevice 1.00 */
+	1, 2, 3, 1
+};
+
+static const uint8_t qual_desc[10] = {
+	10, 6, 0x00, 0x02, 0xef, 0x02, 0x01, 64, 1, 0
+};
+
+#define CFG_LEN	75
+static const uint8_t cfg_desc[CFG_LEN] = {
+	9, 2, CFG_LEN, 0, 2, 1, 0, 0x80, 250,	/* config: 2 ifaces, 500 mA */
+	8, 11, 0, 2, 2, 2, 1, 0,		/* IAD: ifaces 0-1, CDC ACM */
+	9, 4, 0, 0, 1, 2, 2, 1, 0,		/* iface 0: comm, 1 ep */
+	5, 0x24, 0x00, 0x10, 0x01,		/* CDC header 1.10 */
+	5, 0x24, 0x01, 0x00, 1,			/* call management */
+	4, 0x24, 0x02, 0x02,			/* ACM: line coding+state */
+	5, 0x24, 0x06, 0, 1,			/* union: master 0, slave 1 */
+	7, 5, 0x82, 3, 16, 0, 9,		/* ep2 IN interrupt */
+	9, 4, 1, 0, 2, 0x0a, 0, 0, 0,		/* iface 1: data, 2 eps */
+	7, 5, 0x01, 2, 0x00, 0x02, 0,		/* ep1 OUT bulk 512 */
+	7, 5, 0x81, 2, 0x00, 0x02, 0,		/* ep1 IN bulk 512 */
+};
+
+static const char *const strings[] = { NULL, OSNAME, "UNO Q console",
+    "0001" };
+
+/* ---- state ---- */
+enum ep0state { EP0_SETUP, EP0_DATA, EP0_STATUS };
+
+struct dwc3 {
+	vaddr_t		 base, qs;
+	int		 irq;
+	struct spinlock	 lock;
+
+	/* DMA memory (physical pages, cacheable + explicit maintenance) */
+	paddr_t		 evt_pa, ep0_pa, bulk_pa;
+	uint8_t		*evt, *ep0;
+	struct trb	*ep0_trb;
+	uint8_t		*setup_buf, *ep0_buf;
+	struct trb	*out_trb, *in_trb;
+	uint8_t		*rx_buf, *tx_buf;
+	paddr_t		 rx_pa, tx_pa;
+	uint32_t	 evt_pos;
+
+	enum ep0state	 ep0state;
+	int		 ep0_dir_in;	/* data stage direction */
+	int		 ep0_three;	/* has a data stage */
+	int		 ep0_pending_status;
+	struct usb_setup setup;
+	uint8_t		 pending_addr;
+	int		 line_coding_out;
+
+	int		 configured;
+	int		 dtr;
+	int		 rx_busy, tx_busy;
+	uint32_t	 rx_req, tx_req;
+	uint8_t		 line_coding[7];
+
+	/* console TX ring */
+	char		 txq[16384];
+	unsigned	 txq_head, txq_tail;
+};
+
+static struct dwc3 *sc0;
+
+static inline uint32_t rd(struct dwc3 *sc, uint32_t r) { return mmio_read32(sc->base + r); }
+static inline void wr(struct dwc3 *sc, uint32_t r, uint32_t v) { mmio_write32(sc->base + r, v); }
+
+static paddr_t
+va2pa(void *p)
+{
+	return DMAP_TO_PHYS((vaddr_t)p);
+}
+
+static int
+depcmd(struct dwc3 *sc, int ep, uint32_t cmd, uint32_t p0, uint32_t p1,
+    uint32_t p2)
+{
+	uint32_t v;
+
+	wr(sc, DEPCMDPAR0(ep), p0);
+	wr(sc, DEPCMDPAR1(ep), p1);
+	wr(sc, DEPCMDPAR2(ep), p2);
+	wr(sc, DEPCMD(ep), cmd | CMD_CMDACT);
+	for (int i = 0; i < 100000; i++) {
+		v = rd(sc, DEPCMD(ep));
+		if (!(v & CMD_CMDACT)) {
+			if (CMD_STATUS(v))
+				return -(int)CMD_STATUS(v);
+			return (int)v;
+		}
+		delay(1);
+	}
+	return -100;
+}
+
+static void
+ep_config(struct dwc3 *sc, int ep, int type, int mps, int modify)
+{
+	uint32_t p0 = DEPCFG_EP_TYPE(type) | DEPCFG_MPS(mps);
+	uint32_t p1 = DEPCFG_XFER_COMPLETE_EN | DEPCFG_EP_NUMBER(ep);
+
+	if (ep & 1)
+		p0 |= DEPCFG_FIFO(ep >> 1);
+	if (modify)
+		p0 |= DEPCFG_ACTION_MODIFY;
+	if (type == EPTYPE_CONTROL)
+		p1 |= DEPCFG_XFER_NOT_READY_EN;
+	if (type == EPTYPE_INTR)
+		p1 |= 3U << 16;		/* bInterval - 1 (approximate) */
+	depcmd(sc, ep, CMD_SETEPCONFIG, p0, p1, 0);
+	if (!modify)
+		depcmd(sc, ep, CMD_SETTRANSFRESOURCE, 1, 0, 0);
+}
+
+static void
+trb_start(struct dwc3 *sc, int ep, struct trb *t, paddr_t buf, uint32_t len,
+    uint32_t type)
+{
+	t->bpl = (uint32_t)buf;
+	t->bph = (uint32_t)(buf >> 32);
+	t->size = len;
+	t->ctrl = type | TRB_HWO | TRB_LST | TRB_IOC |
+	    (!(ep & 1) ? TRB_ISP_IMI : 0);
+	dcache_wb_poc((vaddr_t)t, sizeof(*t));
+	paddr_t tp = va2pa(t);
+	depcmd(sc, ep, CMD_STARTTRANSFER, (uint32_t)(tp >> 32), (uint32_t)tp,
+	    0);
+}
+
+/* ---- control endpoint ---- */
+
+static void
+ep0_setup_stage(struct dwc3 *sc)
+{
+	sc->ep0state = EP0_SETUP;
+	sc->ep0_pending_status = 0;
+	dcache_wbinv_poc((vaddr_t)sc->setup_buf, 64);
+	trb_start(sc, EP0OUT, sc->ep0_trb, va2pa(sc->setup_buf), 8,
+	    TRBCTL_SETUP);
+}
+
+static void
+ep0_stall(struct dwc3 *sc)
+{
+	depcmd(sc, EP0OUT, CMD_SETSTALL, 0, 0, 0);
+	ep0_setup_stage(sc);
+}
+
+static void
+ep0_data_in(struct dwc3 *sc, const void *data, size_t len)
+{
+	if (len > sc->setup.wLength)
+		len = sc->setup.wLength;
+	memcpy(sc->ep0_buf, data, len);
+	dcache_wb_poc((vaddr_t)sc->ep0_buf, len ? len : 1);
+	sc->ep0state = EP0_DATA;
+	sc->ep0_dir_in = 1;
+	trb_start(sc, EP0IN, sc->ep0_trb, va2pa(sc->ep0_buf), len,
+	    TRBCTL_DATA);
+}
+
+static void
+ep0_data_out(struct dwc3 *sc)
+{
+	sc->ep0state = EP0_DATA;
+	sc->ep0_dir_in = 0;
+	dcache_wbinv_poc((vaddr_t)sc->ep0_buf, 64);
+	trb_start(sc, EP0OUT, sc->ep0_trb, va2pa(sc->ep0_buf), 64,
+	    TRBCTL_DATA);
+}
+
+static void
+ep0_status(struct dwc3 *sc)
+{
+	/* status goes opposite to the data stage (IN if none) */
+	int ep = (sc->ep0_three && sc->ep0_dir_in) ? EP0OUT : EP0IN;
+
+	sc->ep0state = EP0_STATUS;
+	trb_start(sc, ep, sc->ep0_trb, va2pa(sc->ep0_buf), 0,
+	    sc->ep0_three ? TRBCTL_STATUS3 : TRBCTL_STATUS2);
+}
+
+static void acm_start_rx(struct dwc3 *);
+static void acm_kick_tx(struct dwc3 *);
+
+static void
+set_config(struct dwc3 *sc, int cfg)
+{
+	if (cfg == 0) {
+		sc->configured = 0;
+		return;
+	}
+	depcmd(sc, EP0OUT, CMD_DEPSTARTCFG | CMD_PARAM(2), 0, 0, 0);
+	ep_config(sc, EP_DATA_OUT, EPTYPE_BULK, HS_BULK_MPS, 0);
+	ep_config(sc, EP_DATA_IN, EPTYPE_BULK, HS_BULK_MPS, 0);
+	ep_config(sc, EP_NOTIFY_IN, EPTYPE_INTR, 16, 0);
+	wr(sc, DALEPENA, rd(sc, DALEPENA) | (1U << EP_DATA_OUT) |
+	    (1U << EP_DATA_IN) | (1U << EP_NOTIFY_IN));
+	sc->configured = 1;
+	sc->rx_busy = sc->tx_busy = 0;
+	acm_start_rx(sc);
+}
+
+static size_t
+string_desc(int idx, uint8_t *buf)
+{
+	if (idx == 0) {
+		buf[0] = 4;
+		buf[1] = 3;
+		buf[2] = 0x09;
+		buf[3] = 0x04;
+		return 4;
+	}
+	if (idx >= (int)nitems(strings))
+		return 0;
+	const char *s = strings[idx];
+	size_t n = strlen(s);
+	buf[0] = (uint8_t)(2 + 2 * n);
+	buf[1] = 3;
+	for (size_t i = 0; i < n; i++) {
+		buf[2 + 2 * i] = (uint8_t)s[i];
+		buf[3 + 2 * i] = 0;
+	}
+	return 2 + 2 * n;
+}
+
+static void
+handle_setup(struct dwc3 *sc)
+{
+	struct usb_setup *s = &sc->setup;
+	uint8_t buf[64];
+	int type = s->bmRequestType & 0x60;
+
+	dcache_inv_poc((vaddr_t)sc->setup_buf, 8);
+	memcpy(s, sc->setup_buf, sizeof(*s));
+	sc->ep0_three = s->wLength != 0;
+	sc->line_coding_out = 0;
+
+	if (type == 0x20) {		/* class (CDC ACM) */
+		switch (s->bRequest) {
+		case CDC_SET_LINE_CODING:
+			sc->line_coding_out = 1;
+			ep0_data_out(sc);
+			return;
+		case CDC_GET_LINE_CODING:
+			ep0_data_in(sc, sc->line_coding, 7);
+			return;
+		case CDC_SET_CONTROL_LINE_STATE:
+			sc->dtr = s->wValue & 1;
+			sc->ep0_pending_status = 1;
+			if (sc->dtr)
+				acm_kick_tx(sc);
+			return;
+		case CDC_SEND_BREAK:
+			sc->ep0_pending_status = 1;
+			return;
+		}
+		ep0_stall(sc);
+		return;
+	}
+	if (type != 0) {
+		ep0_stall(sc);
+		return;
+	}
+	switch (s->bRequest) {
+	case UR_GET_DESCRIPTOR: {
+		int dt = s->wValue >> 8, idx = s->wValue & 0xff;
+		size_t n;
+		switch (dt) {
+		case 1:
+			ep0_data_in(sc, dev_desc, sizeof(dev_desc));
+			return;
+		case 2:
+			ep0_data_in(sc, cfg_desc, sizeof(cfg_desc));
+			return;
+		case 3:
+			if ((n = string_desc(idx, buf)) == 0)
+				break;
+			ep0_data_in(sc, buf, n);
+			return;
+		case 6:
+			ep0_data_in(sc, qual_desc, sizeof(qual_desc));
+			return;
+		}
+		ep0_stall(sc);
+		return;
+	}
+	case UR_SET_ADDRESS:
+		wr(sc, DCFG, (rd(sc, DCFG) & ~DCFG_DEVADDR_MASK) |
+		    DCFG_DEVADDR(s->wValue & 0x7f));
+		sc->ep0_pending_status = 1;
+		return;
+	case UR_SET_CONFIG:
+		set_config(sc, s->wValue & 0xff);
+		sc->ep0_pending_status = 1;
+		return;
+	case UR_GET_CONFIG:
+		buf[0] = (uint8_t)sc->configured;
+		ep0_data_in(sc, buf, 1);
+		return;
+	case UR_GET_STATUS:
+		buf[0] = buf[1] = 0;
+		ep0_data_in(sc, buf, 2);
+		return;
+	case UR_GET_INTERFACE:
+		buf[0] = 0;
+		ep0_data_in(sc, buf, 1);
+		return;
+	case UR_SET_INTERFACE:
+	case UR_SET_FEATURE:
+		sc->ep0_pending_status = 1;
+		return;
+	case UR_CLEAR_FEATURE:
+		if ((s->bmRequestType & 0x1f) == 2 && s->wValue == 0) {
+			int addr = s->wIndex & 0xff;
+			int ep = ((addr & 0xf) << 1) | ((addr & 0x80) ? 1 : 0);
+			if (ep > 1)
+				depcmd(sc, ep, CMD_CLEARSTALL, 0, 0, 0);
+		}
+		sc->ep0_pending_status = 1;
+		return;
+	}
+	ep0_stall(sc);
+}
+
+static void
+ep0_event(struct dwc3 *sc, int ep, int evt, int status)
+{
+	if (evt == DEPEVT_XFERCOMPLETE) {
+		switch (sc->ep0state) {
+		case EP0_SETUP:
+			handle_setup(sc);
+			break;
+		case EP0_DATA:
+			if (!sc->ep0_dir_in && sc->line_coding_out) {
+				dcache_inv_poc((vaddr_t)sc->ep0_buf, 64);
+				memcpy(sc->line_coding, sc->ep0_buf, 7);
+			}
+			sc->ep0_pending_status = 1;
+			break;
+		case EP0_STATUS:
+			ep0_setup_stage(sc);
+			break;
+		}
+	} else if (evt == DEPEVT_XFERNOTREADY) {
+		/* status bits[1:0]: 1 = data phase, 2 = status phase */
+		if ((status & 3) == 2 && sc->ep0_pending_status) {
+			sc->ep0_pending_status = 0;
+			ep0_status(sc);
+		}
+	}
+}
+
+/* ---- CDC ACM data ---- */
+
+static void
+acm_start_rx(struct dwc3 *sc)
+{
+	if (!sc->configured || sc->rx_busy)
+		return;
+	sc->rx_busy = 1;
+	sc->rx_req = PAGE_SIZE;
+	dcache_wbinv_poc((vaddr_t)sc->rx_buf, PAGE_SIZE);
+	trb_start(sc, EP_DATA_OUT, sc->out_trb, sc->rx_pa, sc->rx_req,
+	    TRBCTL_NORMAL);
+}
+
+static void
+acm_kick_tx(struct dwc3 *sc)
+{
+	uint32_t n = 0;
+
+	if (!sc->configured || sc->tx_busy || sc->txq_head == sc->txq_tail)
+		return;
+	while (n < PAGE_SIZE && sc->txq_head != sc->txq_tail) {
+		sc->tx_buf[n++] = sc->txq[sc->txq_head];
+		sc->txq_head = (sc->txq_head + 1) % sizeof(sc->txq);
+	}
+	sc->tx_busy = 1;
+	sc->tx_req = n;
+	dcache_wb_poc((vaddr_t)sc->tx_buf, n);
+	trb_start(sc, EP_DATA_IN, sc->in_trb, sc->tx_pa, n, TRBCTL_NORMAL);
+}
+
+static void
+data_event(struct dwc3 *sc, int ep, int evt)
+{
+	if (evt != DEPEVT_XFERCOMPLETE)
+		return;
+	if (ep == EP_DATA_OUT) {
+		dcache_inv_poc((vaddr_t)sc->out_trb, sizeof(struct trb));
+		uint32_t left = sc->out_trb->size & 0xffffff;
+		uint32_t got = sc->rx_req - left;
+		dcache_inv_poc((vaddr_t)sc->rx_buf, got ? got : 1);
+		for (uint32_t i = 0; i < got; i++)
+			uart_rxchar(sc->rx_buf[i]);
+		sc->rx_busy = 0;
+		acm_start_rx(sc);
+	} else if (ep == EP_DATA_IN) {
+		sc->tx_busy = 0;
+		acm_kick_tx(sc);
+	}
+}
+
+/* ---- events ---- */
+
+static void
+dev_event(struct dwc3 *sc, uint32_t e)
+{
+	int type = (e >> 8) & 0xf;
+
+	switch (type) {
+	case EVT_DEV_RESET:
+		wr(sc, DCFG, rd(sc, DCFG) & ~DCFG_DEVADDR_MASK);
+		if (sc->configured) {
+			/* end data transfers */
+			depcmd(sc, EP_DATA_OUT, CMD_ENDTRANSFER | CMD_FORCERM,
+			    0, 0, 0);
+			depcmd(sc, EP_DATA_IN, CMD_ENDTRANSFER | CMD_FORCERM,
+			    0, 0, 0);
+		}
+		sc->configured = 0;
+		sc->dtr = 0;
+		break;
+	case EVT_DEV_CONNECT_DONE:
+		ep_config(sc, EP0OUT, EPTYPE_CONTROL, 64, 1);
+		ep_config(sc, EP0IN, EPTYPE_CONTROL, 64, 1);
+		break;
+	case EVT_DEV_DISCONNECT:
+		sc->configured = 0;
+		sc->dtr = 0;
+		break;
+	}
+}
+
+static int
+dwc3_intr(void *arg, struct trapframe *tf)
+{
+	struct dwc3 *sc = arg;
+	uint32_t count;
+
+	spin_lock(&sc->lock);
+	wr(sc, GEVNTSIZ, GEVNTSIZ_INTMASK | EVTBUF_SIZE);
+	while ((count = rd(sc, GEVNTCOUNT) & 0xfffc) != 0) {
+		for (uint32_t done = 0; done < count; done += 4) {
+			dcache_inv_poc((vaddr_t)(sc->evt + sc->evt_pos), 4);
+			uint32_t e = *(volatile uint32_t *)(sc->evt +
+			    sc->evt_pos);
+			sc->evt_pos = (sc->evt_pos + 4) % EVTBUF_SIZE;
+			if (e & 1) {
+				if (((e >> 1) & 0x7f) == 0)
+					dev_event(sc, e);
+			} else {
+				int ep = (e >> 1) & 0x1f;
+				int evt = (e >> 6) & 0xf;
+				int st = (e >> 12) & 0xf;
+				if (ep <= 1)
+					ep0_event(sc, ep, evt, st);
+				else
+					data_event(sc, ep, evt);
+			}
+		}
+		wr(sc, GEVNTCOUNT, count);
+	}
+	wr(sc, GEVNTSIZ, EVTBUF_SIZE);
+	spin_unlock(&sc->lock);
+	return 1;
+}
+
+/* ---- console hook ---- */
+
+static void
+acm_cnputc(void *arg, int c)
+{
+	struct dwc3 *sc = arg;
+	unsigned n = (sc->txq_tail + 1) % sizeof(sc->txq);
+
+	if (n == sc->txq_head)
+		return;			/* full: drop */
+	sc->txq[sc->txq_tail] = (char)c;
+	sc->txq_tail = n;
+	if (c == '\n' && spin_trylock(&sc->lock)) {
+		acm_kick_tx(sc);
+		spin_unlock(&sc->lock);
+	}
+}
+
+static int
+acm_cngetc(void *arg)
+{
+	return -1;			/* input arrives via interrupts */
+}
+
+static struct consdev acm_cons = { "ttyACM", acm_cnputc, acm_cngetc, NULL };
+
+/* periodic flush of partial lines (called from the clock tick) */
+void
+dwc3_tick(void)
+{
+	struct dwc3 *sc = sc0;
+
+	if (sc && sc->configured && !sc->tx_busy &&
+	    sc->txq_head != sc->txq_tail && spin_trylock(&sc->lock)) {
+		acm_kick_tx(sc);
+		spin_unlock(&sc->lock);
+	}
+}
+
+/* ---- attach ---- */
+
+static int
+core_init(struct dwc3 *sc)
+{
+	uint32_t id = rd(sc, GSNPSID), v;
+
+	printf("dwc3: core id %#x\n", id);
+	if ((id & 0xffff0000) != 0x55330000 && (id & 0xffff0000) != 0x33310000) {
+		printf("dwc3: unexpected id, giving up\n");
+		return -1;
+	}
+	/* core + PHY soft reset */
+	wr(sc, GCTL, rd(sc, GCTL) | GCTL_CORESOFTRESET);
+	wr(sc, GUSB3PIPECTL, rd(sc, GUSB3PIPECTL) | U3_PHYSOFTRST);
+	wr(sc, GUSB2PHYCFG, rd(sc, GUSB2PHYCFG) | U2_PHYSOFTRST);
+	delay(100000);
+	wr(sc, GUSB3PIPECTL, rd(sc, GUSB3PIPECTL) & ~U3_PHYSOFTRST);
+	wr(sc, GUSB2PHYCFG, rd(sc, GUSB2PHYCFG) & ~U2_PHYSOFTRST);
+	delay(100000);
+	wr(sc, GCTL, rd(sc, GCTL) & ~GCTL_CORESOFTRESET);
+
+	v = rd(sc, GCTL);
+	v &= ~(GCTL_SCALEDOWN_MASK | GCTL_DSBLCLKGTNG | GCTL_PRTCAP_MASK);
+	v |= GCTL_PRTCAPDIR(2);		/* device */
+	wr(sc, GCTL, v);
+
+	/* quirks from the board DT: no U2 PHY suspend, no ENBLSLPM */
+	wr(sc, GUSB2PHYCFG, rd(sc, GUSB2PHYCFG) & ~(U2_SUSPHY | U2_ENBLSLPM));
+
+	/* device soft reset */
+	wr(sc, DCTL, DCTL_CSFTRST);
+	for (int i = 0; i < 5000 && (rd(sc, DCTL) & DCTL_CSFTRST); i++)
+		delay(100);
+	if (rd(sc, DCTL) & DCTL_CSFTRST) {
+		printf("dwc3: device soft reset stuck\n");
+		return -1;
+	}
+
+	/* event buffer */
+	wr(sc, GEVNTADRLO, (uint32_t)sc->evt_pa);
+	wr(sc, GEVNTADRHI, (uint32_t)(sc->evt_pa >> 32));
+	wr(sc, GEVNTSIZ, EVTBUF_SIZE);
+	wr(sc, GEVNTCOUNT, rd(sc, GEVNTCOUNT) & 0xfffc);
+
+	v = rd(sc, DCFG);
+	v &= ~(DCFG_SPEED_MASK | DCFG_DEVADDR_MASK | DCFG_LPM_CAP);
+	v |= DCFG_HIGHSPEED;
+	wr(sc, DCFG, v);
+	wr(sc, DEVTEN, (1U << 0) | (1U << 1) | (1U << 2));
+
+	depcmd(sc, EP0OUT, CMD_DEPSTARTCFG, 0, 0, 0);
+	ep_config(sc, EP0OUT, EPTYPE_CONTROL, 64, 0);
+	ep_config(sc, EP0IN, EPTYPE_CONTROL, 64, 0);
+	wr(sc, DALEPENA, (1U << EP0OUT) | (1U << EP0IN));
+	ep0_setup_stage(sc);
+
+	wr(sc, DCTL, rd(sc, DCTL) | DCTL_RUN_STOP);
+	for (int i = 0; i < 1000 && (rd(sc, DSTS) & DSTS_DEVCTRLHLT); i++)
+		delay(100);
+	return 0;
+}
+
+static int
+dwc3_attach(struct device *self, struct fdt_attach_args *fa)
+{
+	struct dwc3 *sc;
+	int node = fa->fa_node, glue = OF_parent(node), type;
+	struct fdt_reg reg;
+	uint32_t phys[2], iommu[3];
+
+	if (!OF_is_compatible(glue, "qcom,dwc3")) {
+		printf("not on a Qualcomm glue, skipped\n");
+		return -1;
+	}
+	if (cmdline_get("nousb")) {
+		printf("disabled by nousb\n");
+		return -1;
+	}
+	printf("DWC3 USB device controller\n");
+	sc = malloc(sizeof(*sc), M_DEVBUF, M_WAITOK | M_ZERO);
+	sc->line_coding[0] = 0x00;	/* 115200 8N1 */
+	sc->line_coding[1] = 0xc2;
+	sc->line_coding[2] = 0x01;
+	sc->line_coding[6] = 8;
+
+	if (qcgcc_usb_enable() != 0) {
+		printf("dwc3: no clock controller\n");
+		return -1;
+	}
+	if (OF_getpropintarray(node, "iommus", iommu, sizeof(iommu)) >= 8)
+		qcsmmu_bypass(iommu[0], iommu[1]);
+	if (OF_getpropintarray(node, "phys", phys, sizeof(phys)) >= 4) {
+		int pn = OF_getnodebyphandle(phys[0]);
+		if (pn == 0 || qusb2phy_init(pn) != 0)
+			printf("dwc3: HS PHY init failed, continuing\n");
+	}
+
+	if (fdt_get_reg(fdt_node(glue), 0, &reg))
+		return -1;
+	sc->qs = pmap_mapdev(reg.addr, reg.size);
+	/* HS only: clock the pipe interface from UTMI, force VBUS valid */
+	mmio_write32(sc->qs + QS_GENERAL_CFG,
+	    mmio_read32(sc->qs + QS_GENERAL_CFG) | PIPE_UTMI_CLK_DIS);
+	delay(100);
+	mmio_write32(sc->qs + QS_GENERAL_CFG,
+	    mmio_read32(sc->qs + QS_GENERAL_CFG) | PIPE_UTMI_CLK_SEL |
+	    PIPE3_PHYSTATUS_SW);
+	delay(100);
+	mmio_write32(sc->qs + QS_GENERAL_CFG,
+	    mmio_read32(sc->qs + QS_GENERAL_CFG) & ~PIPE_UTMI_CLK_DIS);
+	mmio_write32(sc->qs + QS_SS_PHY_CTRL,
+	    mmio_read32(sc->qs + QS_SS_PHY_CTRL) | LANE0_PWR_PRESENT);
+	mmio_write32(sc->qs + QS_HS_PHY_CTRL,
+	    mmio_read32(sc->qs + QS_HS_PHY_CTRL) | UTMI_OTG_VBUS_VALID |
+	    SW_SESSVLD_SEL);
+
+	if (fdt_get_reg(fdt_node(node), 0, &reg))
+		return -1;
+	sc->base = pmap_mapdev(reg.addr, reg.size);
+
+	sc->evt_pa = uvm_page_alloc_pa(UVM_ZERO);
+	sc->ep0_pa = uvm_page_alloc_pa(UVM_ZERO);
+	sc->bulk_pa = uvm_page_alloc_pa(UVM_ZERO);
+	sc->rx_pa = uvm_page_alloc_pa(UVM_ZERO);
+	sc->tx_pa = uvm_page_alloc_pa(UVM_ZERO);
+	sc->evt = (uint8_t *)PHYS_TO_DMAP(sc->evt_pa);
+	sc->ep0 = (uint8_t *)PHYS_TO_DMAP(sc->ep0_pa);
+	sc->ep0_trb = (struct trb *)sc->ep0;
+	sc->setup_buf = sc->ep0 + 64;
+	sc->ep0_buf = sc->ep0 + 128;
+	sc->out_trb = (struct trb *)PHYS_TO_DMAP(sc->bulk_pa);
+	sc->in_trb = sc->out_trb + 4;
+	sc->rx_buf = (uint8_t *)PHYS_TO_DMAP(sc->rx_pa);
+	sc->tx_buf = (uint8_t *)PHYS_TO_DMAP(sc->tx_pa);
+	dcache_wbinv_poc((vaddr_t)sc->evt, PAGE_SIZE);
+
+	if (core_init(sc) != 0)
+		return -1;
+	sc->irq = fdt_intr_decode(node, 0, &type);
+	if (sc->irq > 0)
+		intr_establish(sc->irq, type, dwc3_intr, sc, "dwc3");
+	sc0 = sc;
+	acm_cons.cn_arg = sc;
+	cn_register(&acm_cons);
+	printf("dwc3: CDC-ACM console ready (irq %d), plug the USB-C cable "
+	    "into a PC\n", sc->irq);
+	return 0;
+}
+
+static const char *const dwc3_compat[] = { "snps,dwc3", NULL };
+static const struct cfdriver dwc3_cd = {
+	"usbf", dwc3_compat, sizeof(struct device), dwc3_attach, 0, 5
+};
+DRIVER(dwc3_cd);

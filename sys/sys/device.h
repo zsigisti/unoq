@@ -7,7 +7,9 @@ struct device {
 	int		dv_unit;
 };
 
-struct fdt_attach_args;
+struct fdt_attach_args {
+	int	fa_node;
+};
 struct cfdriver {
 	const char	*cd_name;
 	const char * const *cd_compat;	/* NULL-terminated */
@@ -20,4 +22,5 @@ struct cfdriver {
 #define DRIVER(sym) \
 	static const struct cfdriver *__drv_##sym \
 	__attribute__((used, section("set_drivers"))) = &sym
+void	autoconf(void);
 #endif

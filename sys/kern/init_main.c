@@ -207,6 +207,21 @@ start_init(void *arg)
 	panic("no init");
 }
 
+/* autoreboot=N: reset after N seconds (unattended board test runs) */
+static void
+autoreboot(void *arg)
+{
+	int secs = (int)strtol(cmdline_get("autoreboot"), NULL, 0);
+
+	if (secs <= 0)
+		secs = 60;
+	KERNEL_LOCK();
+	tsleep(&secs, 0, "autorb", secs * hz);
+	printf("\nautoreboot: %d s elapsed, resetting\n", secs);
+	delay(200000);
+	cpu_reset();
+}
+
 void
 main(void)
 {
@@ -223,6 +238,8 @@ main(void)
 	initproc = kthread_create(start_init, NULL, "init");
 	tty_kthread_start();
 	time_init();
+	if (cmdline_get("autoreboot"))
+		kthread_create(autoreboot, NULL, "autoreboot");
 
 	printf("kernel: %zu KiB malloc in use, entering scheduler\n",
 	    malloc_inuse() / 1024);

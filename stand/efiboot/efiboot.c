@@ -202,6 +202,75 @@ is_ram(uint32_t type)
 	return 0;
 }
 
+/* ---------- one-shot boot ---------- */
+
+/*
+ * "oneshot": replace \loader\loader.conf with \EFI\unoq\loader.conf.orig
+ * before the kernel starts, so the next reset boots the previous default
+ * (Debian) no matter what happens to us.  Works without EFI variables.
+ */
+static void
+oneshot_restore(EFI_HANDLE image)
+{
+	EFI_GUID lip = LOADED_IMAGE_GUID, fsg = SIMPLE_FS_GUID;
+	EFI_LOADED_IMAGE *li;
+	EFI_SIMPLE_FS *fs;
+	EFI_FILE *root, *src, *dst;
+	static char buf[8192];
+	UINTN n = sizeof(buf);
+
+	if (BS->HandleProtocol(image, &lip, (void **)&li) != EFI_SUCCESS ||
+	    BS->HandleProtocol(li->DeviceHandle, &fsg, (void **)&fs) !=
+	    EFI_SUCCESS || fs->OpenVolume(fs, &root) != EFI_SUCCESS) {
+		puts16("efiboot: oneshot: no file system\n");
+		return;
+	}
+	if (root->Open(root, &src, (CHAR16 *)L"\\EFI\\unoq\\loader.conf.orig",
+	    FILE_MODE_READ, 0) != EFI_SUCCESS) {
+		puts16("efiboot: oneshot: no saved loader.conf\n");
+		return;
+	}
+	if (src->Read(src, &n, buf) != EFI_SUCCESS)
+		n = 0;
+	src->Close(src);
+	if (n == 0)
+		return;
+	/* delete + recreate so the file is truncated */
+	if (root->Open(root, &dst, (CHAR16 *)L"\\loader\\loader.conf",
+	    FILE_MODE_READ | FILE_MODE_WRITE, 0) == EFI_SUCCESS)
+		dst->Delete(dst);
+	if (root->Open(root, &dst, (CHAR16 *)L"\\loader\\loader.conf",
+	    FILE_MODE_READ | FILE_MODE_WRITE | FILE_MODE_CREATE, 0) !=
+	    EFI_SUCCESS) {
+		puts16("efiboot: oneshot: cannot rewrite loader.conf\n");
+		return;
+	}
+	dst->Write(dst, &n, buf);
+	dst->Flush(dst);
+	dst->Close(dst);
+	root->Close(root);
+	puts16("efiboot: oneshot: next boot uses the previous default\n");
+}
+
+static int
+has_word(const char *s, const char *w)
+{
+	size_t l = 0;
+	while (w[l])
+		l++;
+	for (const char *p = s; *p; p++) {
+		if ((p == s || p[-1] == ' ') && p[0] == w[0]) {
+			const char *q = p;
+			size_t i = 0;
+			while (i < l && q[i] == w[i])
+				i++;
+			if (i == l && (q[l] == 0 || q[l] == ' '))
+				return 1;
+		}
+	}
+	return 0;
+}
+
 /* ---------- main ---------- */
 
 typedef void (*kentry_t)(uint64_t bootinfo_pa);
@@ -293,6 +362,9 @@ efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
 			bi->bi_cmdline[j++] = o[k] < 0x80 ? (char)o[k] : '?';
 		bi->bi_cmdline[j] = 0;
 	}
+
+	if (has_word(bi->bi_cmdline, "oneshot"))
+		oneshot_restore(image);
 
 	/* device tree: copy it next to bootinfo so it survives */
 	for (UINTN t = 0; t < systab->NumberOfTableEntries; t++) {
