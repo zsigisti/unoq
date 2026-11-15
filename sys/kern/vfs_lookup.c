@@ -20,6 +20,7 @@ ndinit(struct nameidata *ndp, int op, int flags, struct proc *p, int dirfd,
 	ndp->ni_proc = p;
 	ndp->ni_dirfd = dirfd;
 	ndp->ni_dirp = kpath;
+	ndp->ni_loopcnt = 0;	/* lives after ni_buf: not covered above */
 }
 
 void

@@ -1,4 +1,9 @@
 #!/bin/ksh
 # /etc/rc: system startup
-hostname unoq 2>/dev/null
-echo "rc: $(uname -sr) up"
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+hostname unoq
+umask 077
+pwd_mkdb -p /etc/master.passwd 2>/dev/null
+umask 022
+echo "rc: $(uname -sr) up, $(date)"
