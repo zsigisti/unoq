@@ -49,6 +49,6 @@ qcwdt_attach(struct device *self, struct fdt_attach_args *fa)
 
 static const char *const qcwdt_compat[] = { "qcom,kpss-wdt", NULL };
 static const struct cfdriver qcwdt_cd = {
-	"qcwdt", qcwdt_compat, sizeof(struct device), qcwdt_attach, 0, 0
+	"qcwdt", qcwdt_compat, sizeof(struct device), qcwdt_attach, 0, 0, 0
 };
 DRIVER(qcwdt_cd);

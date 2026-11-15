@@ -24,7 +24,7 @@ attach_cb(int node, void *arg)
 	struct fdt_attach_args fa = { node };
 	struct device *dv;
 
-	if (!OF_is_enabled(node))
+	if (!OF_is_enabled(node) && !(cd->cd_flags & CD_ANYSTATUS))
 		return 0;
 	for (const char * const *c = cd->cd_compat; *c; c++) {
 		if (!OF_is_compatible(node, *c))
