@@ -14,6 +14,7 @@
 #include <sys/fcntl.h>
 #include <sys/device.h>
 #include <machine/cpu.h>
+#include <machine/cpu.h>
 #include <machine/cpufunc.h>
 #include <uvm/uvm_extern.h>
 
@@ -235,6 +236,7 @@ main(void)
 	 * cannot take the board with it */
 	intr_enable();
 	led_rgb(0, 1, 0);	/* green: scheduler reached */
+	cpu_boot_secondaries();
 	autoconf_deferred();
 	printf("kernel: %zu KiB malloc in use, entering scheduler\n",
 	    malloc_inuse() / 1024);

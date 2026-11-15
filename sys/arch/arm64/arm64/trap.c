@@ -4,6 +4,7 @@
 #include <machine/cpufunc.h>
 #include <machine/intr.h>
 #include <machine/cpu.h>
+#include <sys/proc.h>
 
 #define ESR_EC(e)	(((e) >> 26) & 0x3f)
 #define EC_SVC64	0x15
@@ -98,10 +99,15 @@ trap_el0_sync(struct trapframe *tf)
 		syscall(tf);
 		break;
 	case EC_DABT_EL0:
-	case EC_IABT_EL0:
-		if (uvm_fault_trap(tf, 1) != 0)
+	case EC_IABT_EL0: {
+		int bad;
+		KERNEL_LOCK();
+		bad = uvm_fault_trap(tf, 1);
+		KERNEL_UNLOCK();
+		if (bad)
 			trapsignal_fault(tf, 11 /* SIGSEGV */, 0);
 		break;
+	}
 	case EC_PC_ALIGN:
 	case EC_SP_ALIGN:
 		trapsignal_fault(tf, 10 /* SIGBUS */, 0);

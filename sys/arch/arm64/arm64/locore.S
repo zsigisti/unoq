@@ -106,3 +106,85 @@ boot_stack:
 	.space	16384
 	.globl	boot_stack_top
 boot_stack_top:
+
+/*
+ * Secondary CPU entry (PSCI CPU_ON).  Runs at its physical address with
+ * the MMU off; x0 = CPU index.  Same MMU setup as _start, using the
+ * tables recorded in mp_ttbr0/mp_ttbr1, then jump high.
+ */
+	.section .text.boot, "ax"
+	.globl	mpentry
+mpentry:
+	mov	x19, x0
+	mrs	x1, CurrentEL
+	lsr	x1, x1, #2
+	cmp	x1, #2
+	b.ne	1f
+	mov	x1, #(1 << 31)
+	msr	hcr_el2, x1
+	mov	x1, #3
+	msr	cnthctl_el2, x1
+	msr	cntvoff_el2, xzr
+	mov	x1, #0x33ff
+	msr	cptr_el2, x1
+	msr	hstr_el2, xzr
+	mrs	x1, midr_el1
+	msr	vpidr_el2, x1
+	mrs	x1, mpidr_el1
+	msr	vmpidr_el2, x1
+	mov	x1, #0x3c5
+	msr	spsr_el2, x1
+	adr	x1, 1f
+	msr	elr_el2, x1
+	eret
+1:
+	mrs	x1, sctlr_el1
+	bic	x1, x1, #SCTLR_M
+	bic	x1, x1, #SCTLR_C
+	msr	sctlr_el1, x1
+	isb
+	ic	iallu
+	tlbi	vmalle1
+	dsb	sy
+	isb
+	ldr	x2, =MAIR_VALUE
+	msr	mair_el1, x2
+	ldr	x2, =TCR_VALUE
+	msr	tcr_el1, x2
+	adrp	x3, mp_ttbr1		/* PC-relative: physical address */
+	add	x3, x3, :lo12:mp_ttbr1
+	ldr	x2, [x3]
+	msr	ttbr1_el1, x2
+	adrp	x3, mp_ttbr0
+	add	x3, x3, :lo12:mp_ttbr0
+	ldr	x2, [x3]
+	msr	ttbr0_el1, x2
+	mov	x2, #(3 << 20)
+	msr	cpacr_el1, x2
+	isb
+	ldr	x2, =(SCTLR_RES1 | SCTLR_M | SCTLR_C | SCTLR_SA | SCTLR_I)
+	msr	sctlr_el1, x2
+	isb
+	ldr	x2, =mp_virtual
+	br	x2
+
+	.text
+mp_virtual:
+	adrp	x2, mp_stack
+	add	x2, x2, :lo12:mp_stack
+	ldr	x2, [x2, x19, lsl #3]
+	mov	sp, x2
+	adrp	x2, exception_vectors
+	add	x2, x2, :lo12:exception_vectors
+	msr	vbar_el1, x2
+	isb
+	mov	x0, x19
+	bl	cpu_start_secondary
+	b	.
+
+	.data
+	.balign	8
+	.globl	mp_ttbr0, mp_ttbr1, mp_stack
+mp_ttbr0:	.quad	0
+mp_ttbr1:	.quad	0
+mp_stack:	.space	8 * 8		/* MAXCPUS */
