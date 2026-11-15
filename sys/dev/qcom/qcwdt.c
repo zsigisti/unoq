@@ -31,8 +31,8 @@ qcwdt_reset(void)
 	mmio_write32(wdt + WDT_BITE_TIME, 1);
 	mmio_write32(wdt + WDT_RST, 1);
 	mmio_write32(wdt + WDT_EN, 1);
-	for (;;)
-		__asm volatile("wfi");
+	delay(2000000);
+	printf("qcwdt: no bite after 2 s (writes ignored?), trying PSCI\n");
 }
 
 void
