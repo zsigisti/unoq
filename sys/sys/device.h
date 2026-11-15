@@ -19,10 +19,12 @@ struct cfdriver {
 	int		cd_order;	/* lower attaches first */
 	int		cd_flags;
 #define CD_ANYSTATUS	0x1	/* attach even if status = "disabled" */
+#define CD_DEFER	0x2	/* attach late, from main(), interrupts on */
 };
 
 #define DRIVER(sym) \
 	static const struct cfdriver *__drv_##sym \
 	__attribute__((used, section("set_drivers"))) = &sym
 void	autoconf(void);
+void	autoconf_deferred(void);
 #endif

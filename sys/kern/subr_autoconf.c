@@ -44,8 +44,8 @@ attach_cb(int node, void *arg)
 	return 0;
 }
 
-void
-autoconf(void)
+static void
+autoconf_pass(int deferred)
 {
 	int maxorder = 0;
 
@@ -56,11 +56,25 @@ autoconf(void)
 	for (int o = 0; o <= maxorder; o++)
 		for (const struct cfdriver **p = __start_set_drivers;
 		    p < __stop_set_drivers; p++) {
-			if ((*p)->cd_order != o)
+			if ((*p)->cd_order != o ||
+			    !((*p)->cd_flags & CD_DEFER) != !deferred)
 				continue;
 			struct match m = { *p, 0 };
 			fdt_foreach(NULL, attach_cb, &m);
 		}
+}
+
+void
+autoconf(void)
+{
+	autoconf_pass(0);
+}
+
+/* Drivers that could wedge the machine attach once it can recover. */
+void
+autoconf_deferred(void)
+{
+	autoconf_pass(1);
 }
 
 int

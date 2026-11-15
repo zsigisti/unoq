@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/lock.h>
 #include <sys/fcntl.h>
+#include <sys/device.h>
 #include <machine/cpu.h>
 #include <machine/cpufunc.h>
 #include <uvm/uvm_extern.h>
@@ -229,6 +230,10 @@ main(void)
 		autoreboot_tick = (uint64_t)(secs > 0 ? secs : 60) * hz;
 	}
 
+	/* after autoreboot and with interrupts on, so a wedged driver
+	 * cannot take the board with it */
+	intr_enable();
+	autoconf_deferred();
 	printf("kernel: %zu KiB malloc in use, entering scheduler\n",
 	    malloc_inuse() / 1024);
 	intr_enable();
