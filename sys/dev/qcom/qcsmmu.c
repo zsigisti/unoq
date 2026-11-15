@@ -5,9 +5,10 @@
  * firmware's stream->context-bank mapping and program that context bank
  * with our own stage-1 identity page tables (IOVA == PA, 1 GiB blocks).
  *
- *   smmu=ident    (default) identity stage-1 tables
- *   smmu=cboff    turn the context bank's translation off
- *   smmu=s2bypass rewrite the stream mapping to bypass (crashed: hyp)
+ *   smmu=cboff    (default) turn the context bank's translation off;
+ *                 the only mode the QCM2290 hypervisor tolerates
+ *   smmu=ident    identity stage-1 tables (SoC crash dump on first DMA)
+ *   smmu=s2bypass rewrite the stream mapping to bypass (crash dump)
  */
 #include <sys/systm.h>
 #include <machine/cpufunc.h>
@@ -133,7 +134,8 @@ qcsmmu_report(void)
 {
 	if (cbr == 0)
 		return;
-	uint32_t fsr = mmio_read32(cbr + CB_FSR);
+	/* bits [10:9] are the fault format, not a fault */
+	uint32_t fsr = mmio_read32(cbr + CB_FSR) & ~(3U << 9);
 	if (fsr)
 		printf("smmu: context fault fsr %#x far %#llx\n", fsr,
 		    mmio_read64(cbr + CB_FAR));
@@ -151,7 +153,7 @@ qcsmmu_bypass(int phandle, uint32_t sid)
 	int freeidx = -1;
 
 	if (mode == NULL || *mode == 0)
-		mode = "ident";
+		mode = "cboff";
 	if (node == 0 || fdt_get_reg(fdt_node(node), 0, &reg))
 		return -1;
 	smmu = pmap_mapdev(reg.addr, reg.size);
