@@ -403,3 +403,14 @@ sys_setpriority(SYSARGS)
 	p->p_nice = n;
 	return 0;
 }
+
+/* An RTC driver tells us the wall-clock time at boot. */
+void
+clock_set_boottime(time_t now)
+{
+	struct timespec up;
+
+	kt_nanouptime(&up);
+	boottime_ts.tv_sec = now - up.tv_sec;
+	boottime_ts.tv_nsec = 0;
+}

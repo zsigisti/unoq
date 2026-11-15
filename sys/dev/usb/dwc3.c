@@ -872,6 +872,6 @@ dwc3_attach(struct device *self, struct fdt_attach_args *fa)
 
 static const char *const dwc3_compat[] = { "snps,dwc3", NULL };
 static const struct cfdriver dwc3_cd = {
-	"usbf", dwc3_compat, sizeof(struct device), dwc3_attach, 0, 5
+	"usbf", dwc3_compat, sizeof(struct device), dwc3_attach, 0, 5, 0
 };
 DRIVER(dwc3_cd);

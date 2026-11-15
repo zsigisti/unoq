@@ -17,6 +17,8 @@ struct cfdriver {
 	int		(*cd_attach)(struct device *, struct fdt_attach_args *);
 	int		cd_ndevs;
 	int		cd_order;	/* lower attaches first */
+	int		cd_flags;
+#define CD_ANYSTATUS	0x1	/* attach even if status = "disabled" */
 };
 
 #define DRIVER(sym) \
