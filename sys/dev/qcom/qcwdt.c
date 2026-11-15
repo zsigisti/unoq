@@ -19,6 +19,22 @@
 
 static vaddr_t wdt;
 
+/*
+ * Reset by letting the watchdog bite.  On the UNO Q this lands in the
+ * firmware's crash-dump mode, from which tools/sahara-dump.py reads our
+ * log and resets the board into Debian; PSCI SYSTEM_RESET just stops.
+ */
+static void
+qcwdt_reset(void)
+{
+	mmio_write32(wdt + WDT_EN, 0);
+	mmio_write32(wdt + WDT_BITE_TIME, 1);
+	mmio_write32(wdt + WDT_RST, 1);
+	mmio_write32(wdt + WDT_EN, 1);
+	for (;;)
+		__asm volatile("wfi");
+}
+
 void
 qcwdt_pet(void)
 {
@@ -43,7 +59,11 @@ qcwdt_attach(struct device *self, struct fdt_attach_args *fa)
 	mmio_write32(wdt + WDT_BARK_TIME, 0x7fffffff);	/* no bark irq */
 	mmio_write32(wdt + WDT_BITE_TIME, WDT_TIMEOUT * WDT_RATE);
 	mmio_write32(wdt + WDT_EN, 1);
-	printf("watchdog, %d s timeout\n", WDT_TIMEOUT);
+	{
+		extern void (*cpu_reset_hook)(void);
+		cpu_reset_hook = qcwdt_reset;
+	}
+	printf("watchdog, %d s timeout (also used for reset)\n", WDT_TIMEOUT);
 	return 0;
 }
 
