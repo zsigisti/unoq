@@ -16,6 +16,7 @@
 #define GICD_CTLR	0x0000
 #define  GICD_CTLR_ARE_NS	(1 << 4)
 #define  GICD_CTLR_EnG1A	(1 << 1)
+#define  GICD_CTLR_EnG1		(1 << 0)
 #define  GICD_CTLR_RWP		(1U << 31)
 #define GICD_TYPER	0x0004
 #define GICD_IGROUPR(n)	(0x0080 + 4 * (n))
@@ -134,6 +135,7 @@ gic_init(void)
 		gicr_stride = 0x20000;	/* RD + SGI frames */
 
 	nirq = 32 * ((mmio_read32(gicd + GICD_TYPER) & 0x1f) + 1);
+	printf("gic0: gicd_ctlr %#x before init\n", mmio_read32(gicd + GICD_CTLR));
 	if (nirq > MAXIRQ)
 		nirq = MAXIRQ;
 
@@ -148,11 +150,18 @@ gic_init(void)
 	for (int i = 32; i < nirq; i++)
 		mmio_write64(gicd + GICD_IROUTER(i),
 		    READ_SPECIALREG(mpidr_el1) & 0xff00ffffffULL);
-	mmio_write32(gicd + GICD_CTLR, GICD_CTLR_ARE_NS | GICD_CTLR_EnG1A);
+	/*
+	 * With GICD_CTLR.DS=0 (secure firmware owns the GIC, as on the UNO
+	 * Q) the Non-secure view has EnableGrp1 at bit 0; with DS=1 it is
+	 * EnableGrp1A at bit 1.  Set both, as Linux does.
+	 */
+	mmio_write32(gicd + GICD_CTLR, GICD_CTLR_ARE_NS | GICD_CTLR_EnG1A |
+	    GICD_CTLR_EnG1);
 	gicd_wait_rwp();
 
 	gic_cpu_setup();
-	printf("gic0: GICv3, %d interrupts\n", nirq);
+	printf("gic0: GICv3, %d interrupts, gicd_ctlr %#x\n", nirq,
+	    mmio_read32(gicd + GICD_CTLR));
 }
 
 void
