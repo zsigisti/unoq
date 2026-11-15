@@ -23,7 +23,21 @@ static const struct cdevsw *
 sw_of(struct vnode *vp)
 {
 	unsigned m = major(vp->v_rdev);
+	if (vp->v_type != VCHR)
+		return NULL;
 	return m < NCDEV ? cdevsw[m] : NULL;
+}
+
+/*
+ * Block devices: open/close/ioctl through the bdevsw; reads and writes
+ * go through the matching raw device (no buffering for user I/O).
+ */
+static const struct cdevsw *
+bsw_raw(struct vnode *vp)
+{
+	if (vp->v_type == VBLK && major(vp->v_rdev) == BDEV_DISK)
+		return cdevsw[CDEV_RDISK];
+	return NULL;
 }
 
 static int
@@ -31,9 +45,13 @@ spec_open(struct vnode *vp, int mode, struct proc *p)
 {
 	const struct cdevsw *sw = sw_of(vp);
 
-	if (vp->v_type != VCHR)
-		return ENXIO;
-	if (sw == NULL)
+	if (vp->v_type == VBLK) {
+		const struct bdevsw *bs = bdevsw_lookup(vp->v_rdev);
+		if (bs == NULL)
+			return ENXIO;
+		return bs->d_open ? bs->d_open(vp->v_rdev, mode, p) : 0;
+	}
+	if (vp->v_type != VCHR || sw == NULL)
 		return ENXIO;
 	return sw->d_open ? sw->d_open(vp->v_rdev, mode, p) : 0;
 }
@@ -42,20 +60,24 @@ static int
 spec_close(struct vnode *vp, int fflag, struct proc *p)
 {
 	const struct cdevsw *sw = sw_of(vp);
+	if (vp->v_type == VBLK) {
+		const struct bdevsw *bs = bdevsw_lookup(vp->v_rdev);
+		return bs && bs->d_close ? bs->d_close(vp->v_rdev, fflag, p) : 0;
+	}
 	return sw && sw->d_close ? sw->d_close(vp->v_rdev, fflag, p) : 0;
 }
 
 static int
 spec_read(struct vnode *vp, struct uio *uio, int ioflag)
 {
-	const struct cdevsw *sw = sw_of(vp);
+	const struct cdevsw *sw = sw_of(vp) ? sw_of(vp) : bsw_raw(vp);
 	return sw && sw->d_read ? sw->d_read(vp->v_rdev, uio, ioflag) : ENXIO;
 }
 
 static int
 spec_write(struct vnode *vp, struct uio *uio, int ioflag)
 {
-	const struct cdevsw *sw = sw_of(vp);
+	const struct cdevsw *sw = sw_of(vp) ? sw_of(vp) : bsw_raw(vp);
 	return sw && sw->d_write ? sw->d_write(vp->v_rdev, uio, ioflag) : ENXIO;
 }
 
@@ -63,6 +85,11 @@ static int
 spec_ioctl(struct vnode *vp, u_long cmd, void *data, int fflag, struct proc *p)
 {
 	const struct cdevsw *sw = sw_of(vp);
+	if (vp->v_type == VBLK) {
+		const struct bdevsw *bs = bdevsw_lookup(vp->v_rdev);
+		return bs && bs->d_ioctl ?
+		    bs->d_ioctl(vp->v_rdev, cmd, data, fflag, p) : ENOTTY;
+	}
 	return sw && sw->d_ioctl ? sw->d_ioctl(vp->v_rdev, cmd, data, fflag, p) :
 	    ENOTTY;
 }

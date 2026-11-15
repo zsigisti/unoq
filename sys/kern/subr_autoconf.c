@@ -34,7 +34,8 @@ attach_cb(int node, void *arg)
 		snprintf(dv->dv_xname, sizeof(dv->dv_xname), "%s%d",
 		    cd->cd_name, m->found);
 		dv->dv_unit = m->found++;
-		printf("%s at fdt: ", dv->dv_xname);
+		if (!(cd->cd_flags & CD_QUIET))
+			printf("%s at fdt: ", dv->dv_xname);
 		if (cd->cd_attach(dv, &fa) != 0) {
 			free(dv, M_DEVBUF, 0);
 			m->found--;

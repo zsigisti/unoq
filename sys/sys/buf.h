@@ -1,0 +1,54 @@
+/*
+ * Buffer cache.  A buffer caches one (device, block) extent of any
+ * size; blocks are in DEV_BSIZE (512-byte) units as in BSD.
+ */
+#ifndef _SYS_BUF_H_
+#define _SYS_BUF_H_
+#include <sys/param.h>
+#include <sys/queue.h>
+
+#define DEV_BSHIFT	9
+#define DEV_BSIZE	(1 << DEV_BSHIFT)
+
+struct buf {
+	LIST_ENTRY(buf)	 b_hash;
+	TAILQ_ENTRY(buf) b_lru;		/* on the free list when !B_BUSY */
+	dev_t		 b_dev;
+	daddr_t		 b_blkno;	/* DEV_BSIZE units */
+	size_t		 b_bcount;	/* valid bytes */
+	size_t		 b_bufsize;	/* allocated bytes */
+	void		*b_data;
+	volatile int	 b_flags;
+	int		 b_error;
+	size_t		 b_resid;
+	void		*b_private;	/* driver use */
+	daddr_t		 b_rawblkno;	/* absolute sector, set by the disk layer */
+};
+
+#define B_BUSY		0x0001
+#define B_DONE		0x0002
+#define B_READ		0x0004
+#define B_WRITE		0x0000
+#define B_DELWRI	0x0008		/* dirty, write later */
+#define B_INVAL		0x0010
+#define B_ERROR		0x0020
+#define B_WANTED	0x0040
+#define B_ASYNC		0x0080
+#define B_RAW		0x0100		/* uncached transfer (physio) */
+
+void		 bufinit(void);
+struct buf	*getblk(dev_t, daddr_t, size_t);
+struct buf	*geteblk(size_t);
+int		 bread(dev_t, daddr_t, size_t, struct buf **);
+int		 bwrite(struct buf *);
+void		 bdwrite(struct buf *);
+void		 bawrite(struct buf *);
+void		 brelse(struct buf *);
+int		 biowait(struct buf *);
+void		 biodone(struct buf *);
+void		 bflush(dev_t);		/* write all dirty buffers of dev */
+void		 binval(dev_t);		/* forget all buffers of dev */
+void		 bufsync(void);
+void		 bstrategy(struct buf *);
+size_t		 buf_stats(char *, size_t);
+#endif
