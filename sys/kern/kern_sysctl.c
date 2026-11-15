@@ -1,0 +1,278 @@
+/* A small sysctl: the nodes libc and the base utilities ask for. */
+#include <sys/systm.h>
+#include <sys/proc.h>
+#include <sys/msgbuf.h>
+#include <sys/malloc.h>
+#include <sys/time.h>
+#include <machine/cpu.h>
+#include <uvm/uvm_page.h>
+#include <dev/ofw/openfirm.h>
+
+#define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
+
+#define CTL_KERN	1
+#define CTL_VM		2
+#define CTL_HW		6
+#define KERN_OSTYPE	1
+#define KERN_OSRELEASE	2
+#define KERN_OSREV	3
+#define KERN_VERSION	4
+#define KERN_MAXPROC	6
+#define KERN_MAXFILES	7
+#define KERN_ARGMAX	8
+#define KERN_HOSTNAME	10
+#define KERN_CLOCKRATE	12
+#define KERN_NGROUPS	18
+#define KERN_SAVED_IDS	20
+#define KERN_BOOTTIME	21
+#define KERN_DOMAINNAME	22
+#define KERN_OSVERSION	27
+#define KERN_ARND	37
+#define KERN_MSGBUFSIZE	38
+#define KERN_MSGBUF	48
+#define KERN_CONSDEV	75
+#define VM_LOADAVG	2
+#define HW_MACHINE	1
+#define HW_MODEL	2
+#define HW_NCPU		3
+#define HW_BYTEORDER	4
+#define HW_PHYSMEM	5
+#define HW_USERMEM	6
+#define HW_PAGESIZE	7
+#define HW_MACHINE_ARCH	13
+#define HW_PHYSMEM64	19
+#define HW_USERMEM64	20
+#define HW_NCPUONLINE	25
+
+#define OSRELEASE	"0.1"
+
+static char	hostname[256] = "unoq";
+static char	domainname[256];
+extern struct timespec boottime_ts;
+static const char version[] = OSNAME " " OSRELEASE " (GENERIC) #0: "
+    __DATE__ " " __TIME__ "\n";
+
+void	arc4random_buf(void *, size_t);
+
+static int
+out_data(void *uold, size_t *oldlen, const void *v, size_t len)
+{
+	int err = 0;
+
+	if (uold) {
+		if (*oldlen < len) {
+			*oldlen = len;
+			return ENOMEM;
+		}
+		err = copyout(v, uold, len);
+	}
+	*oldlen = len;
+	return err;
+}
+
+static int
+out_int(void *uold, size_t *oldlen, int v)
+{
+	return out_data(uold, oldlen, &v, sizeof(v));
+}
+
+static int
+out_str(void *uold, size_t *oldlen, const char *s)
+{
+	return out_data(uold, oldlen, s, strlen(s) + 1);
+}
+
+static int
+rw_str(struct proc *p, void *uold, size_t *oldlen, void *unew, size_t newlen,
+    char *buf, size_t bufsz)
+{
+	int err = out_str(uold, oldlen, buf);
+
+	if (err == 0 && unew) {
+		if ((err = suser(p)) != 0)
+			return err;
+		if (newlen >= bufsz)
+			return EINVAL;
+		if ((err = copyin(unew, buf, newlen)) != 0)
+			return err;
+		buf[newlen] = 0;
+	}
+	return err;
+}
+
+int
+sys_sysctl(SYSARGS)
+{
+	int mib[8];
+	u_int namelen = (u_int)args[1];
+	void *uold = (void *)args[2];
+	size_t *uoldlenp = (size_t *)args[3], oldlen = 0;
+	void *unew = (void *)args[4];
+	size_t newlen = (size_t)args[5];
+	int err;
+
+	if (namelen < 2 || namelen > nitems(mib))
+		return EINVAL;
+	if ((err = copyin((void *)args[0], mib, namelen * sizeof(int))) != 0)
+		return err;
+	if (uoldlenp && (err = copyin(uoldlenp, &oldlen, sizeof(oldlen))))
+		return err;
+
+	size_t total, freep;
+	uvm_page_stats(&total, &freep);
+
+	switch (mib[0]) {
+	case CTL_KERN:
+		switch (mib[1]) {
+		case KERN_OSTYPE:
+			err = out_str(uold, &oldlen, OSNAME);
+			break;
+		case KERN_OSRELEASE:
+			err = out_str(uold, &oldlen, OSRELEASE);
+			break;
+		case KERN_OSREV:
+			err = out_int(uold, &oldlen, 202611);
+			break;
+		case KERN_VERSION:
+			err = out_str(uold, &oldlen, version);
+			break;
+		case KERN_OSVERSION:
+			err = out_str(uold, &oldlen, "GENERIC#0");
+			break;
+		case KERN_MAXPROC:
+			err = out_int(uold, &oldlen, 1000);
+			break;
+		case KERN_MAXFILES:
+			err = out_int(uold, &oldlen, 8192);
+			break;
+		case KERN_ARGMAX:
+			err = out_int(uold, &oldlen, 256 * 1024);
+			break;
+		case KERN_NGROUPS:
+			err = out_int(uold, &oldlen, 16);
+			break;
+		case KERN_SAVED_IDS:
+			err = out_int(uold, &oldlen, 1);
+			break;
+		case KERN_HOSTNAME:
+			err = rw_str(p, uold, &oldlen, unew, newlen, hostname,
+			    sizeof(hostname));
+			break;
+		case KERN_DOMAINNAME:
+			err = rw_str(p, uold, &oldlen, unew, newlen, domainname,
+			    sizeof(domainname));
+			break;
+		case KERN_BOOTTIME: {
+			struct timeval tv = { boottime_ts.tv_sec,
+			    boottime_ts.tv_nsec / 1000 };
+			err = out_data(uold, &oldlen, &tv, sizeof(tv));
+			break;
+		}
+		case KERN_CLOCKRATE: {
+			struct { int hz, tick, tickadj, stathz, profhz; } ci =
+			    { hz, 1000000 / hz, 0, hz, hz };
+			err = out_data(uold, &oldlen, &ci, sizeof(ci));
+			break;
+		}
+		case KERN_ARND: {
+			char buf[256];
+			size_t n = MIN(oldlen, sizeof(buf));
+			arc4random_buf(buf, n);
+			err = out_data(uold, &oldlen, buf, n);
+			break;
+		}
+		case KERN_MSGBUFSIZE:
+			err = out_int(uold, &oldlen, (int)msgbuf_len());
+			break;
+		case KERN_MSGBUF: {
+			/* OpenBSD struct msgbuf header + text */
+			size_t n = msgbuf_len();
+			struct { long magic, bufx, bufr, bufs, lost; } h =
+			    { 0x063061, (long)n, 0, (long)n, 0 };
+			size_t need = sizeof(h) + n;
+			if (uold == NULL) {
+				oldlen = need;
+				break;
+			}
+			if (oldlen < need) {
+				oldlen = need;
+				err = ENOMEM;
+				break;
+			}
+			char *kb = malloc(n + 1, M_TEMP, M_WAITOK);
+			msgbuf_read(kb, 0, n);
+			err = copyout(&h, uold, sizeof(h));
+			if (!err)
+				err = copyout(kb, (char *)uold + sizeof(h), n);
+			free(kb, M_TEMP, n + 1);
+			oldlen = need;
+			break;
+		}
+		case KERN_CONSDEV:
+			err = out_int(uold, &oldlen, 0);
+			break;
+		default:
+			err = EOPNOTSUPP;
+		}
+		break;
+	case CTL_HW: {
+		char model[64] = "unknown";
+		OF_getprop(OF_peer(0), "model", model, sizeof(model));
+		model[sizeof(model) - 1] = 0;
+		switch (mib[1]) {
+		case HW_MACHINE:
+		case HW_MACHINE_ARCH:
+			err = out_str(uold, &oldlen, mib[1] == HW_MACHINE ?
+			    "arm64" : "aarch64");
+			break;
+		case HW_MODEL:
+			err = out_str(uold, &oldlen, model);
+			break;
+		case HW_NCPU:
+		case HW_NCPUONLINE:
+			err = out_int(uold, &oldlen, ncpus);
+			break;
+		case HW_BYTEORDER:
+			err = out_int(uold, &oldlen, 1234);
+			break;
+		case HW_PAGESIZE:
+			err = out_int(uold, &oldlen, PAGE_SIZE);
+			break;
+		case HW_PHYSMEM:
+		case HW_USERMEM:
+			err = out_int(uold, &oldlen, (int)MIN(ptoa(total),
+			    0x7fffffff));
+			break;
+		case HW_PHYSMEM64: {
+			int64_t v = ptoa(total);
+			err = out_data(uold, &oldlen, &v, sizeof(v));
+			break;
+		}
+		case HW_USERMEM64: {
+			int64_t v = ptoa(freep);
+			err = out_data(uold, &oldlen, &v, sizeof(v));
+			break;
+		}
+		default:
+			err = EOPNOTSUPP;
+		}
+		break;
+	}
+	case CTL_VM:
+		if (mib[1] == VM_LOADAVG) {
+			struct { uint32_t ldavg[3]; long fscale; } la =
+			    { { 0, 0, 0 }, 2048 };
+			err = out_data(uold, &oldlen, &la, sizeof(la));
+		} else
+			err = EOPNOTSUPP;
+		break;
+	default:
+		err = EOPNOTSUPP;
+	}
+	if ((err == 0 || err == ENOMEM) && uoldlenp) {
+		int e2 = copyout(&oldlen, uoldlenp, sizeof(oldlen));
+		if (e2)
+			err = e2;
+	}
+	return err;
+}

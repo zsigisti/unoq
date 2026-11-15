@@ -1,0 +1,155 @@
+/* mmap and friends. */
+#include <sys/systm.h>
+#include <sys/proc.h>
+#include <sys/file.h>
+#include <sys/filedesc.h>
+#include <sys/vnode.h>
+#include <sys/mman.h>
+#include <machine/cpu.h>
+#include <uvm/uvm_extern.h>
+
+#define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
+
+int
+sys_mmap(SYSARGS)
+{
+	vaddr_t addr = (vaddr_t)args[0];
+	size_t len = (size_t)args[1];
+	int prot = (int)args[2], flags = (int)args[3], fd = (int)args[4];
+	off_t pos = (off_t)args[5];
+	struct vnode *vp = NULL;
+	off_t filesz = 0;
+	int me = 0, err;
+
+	if (len == 0)
+		return EINVAL;
+	if ((prot & PROT_WRITE) && (prot & PROT_EXEC))
+		return ENOTSUP;		/* W^X, as on OpenBSD */
+	if (flags & MAP_FIXED) {
+		if (addr & PAGE_MASK)
+			return EINVAL;
+	}
+	if (len > VM_MAXUSER_ADDRESS)
+		return ENOMEM;
+	if (flags & MAP_ANON) {
+		if (fd != -1 || pos != 0)
+			return EINVAL;
+		if (flags & MAP_SHARED)
+			me |= ME_SHARED;
+	} else {
+		struct file *fp = fd_getfile(p->p_fd, fd);
+		struct vattr va;
+		if (fp == NULL)
+			return EBADF;
+		if (fp->f_type != DTYPE_VNODE)
+			return ENODEV;
+		vp = fp->f_data;
+		if (vp->v_type != VREG)
+			return ENODEV;
+		if (pos & PAGE_MASK)
+			return EINVAL;
+		if (!(fp->f_flag & FREAD))
+			return EACCES;
+		if ((flags & MAP_SHARED) && (prot & PROT_WRITE) &&
+		    !(fp->f_flag & FWRITE))
+			return EACCES;
+		if ((err = VOP(vp, getattr)(vp, &va)) != 0)
+			return err;
+		filesz = va.va_size > pos ? va.va_size - pos : 0;
+		if ((off_t)len < filesz)
+			filesz = len;
+		/*
+		 * MAP_SHARED of a file is a private snapshot: writes do not
+		 * reach the file.  Enough for the base system's readers.
+		 */
+	}
+	if (flags & MAP_STACK)
+		me |= ME_STACK;
+	err = uvm_map(p->p_vmspace, &addr, len, prot, me, vp, pos, filesz,
+	    (flags & MAP_FIXED) != 0);
+	if (err)
+		return err;
+	retval[0] = addr;
+	return 0;
+}
+
+int
+sys_munmap(SYSARGS)
+{
+	vaddr_t addr = (vaddr_t)args[0];
+	size_t len = (size_t)args[1];
+
+	if ((addr & PAGE_MASK) || len == 0 || addr + len < addr ||
+	    addr + len > VM_MAXUSER_ADDRESS)
+		return EINVAL;
+	return uvm_unmap(p->p_vmspace, addr, addr + len);
+}
+
+int
+sys_mprotect(SYSARGS)
+{
+	vaddr_t addr = (vaddr_t)args[0];
+	size_t len = (size_t)args[1];
+	int prot = (int)args[2];
+
+	if (addr & PAGE_MASK)
+		return EINVAL;
+	if ((prot & PROT_WRITE) && (prot & PROT_EXEC))
+		return ENOTSUP;
+	if (addr + len < addr || addr + len > VM_MAXUSER_ADDRESS)
+		return EINVAL;
+	return uvm_protect(p->p_vmspace, addr, addr + len, prot);
+}
+
+int
+sys_madvise(SYSARGS)
+{
+	return 0;
+}
+
+int
+sys_minherit(SYSARGS)
+{
+	return 0;
+}
+
+int
+sys_msync(SYSARGS)
+{
+	return 0;
+}
+
+int
+sys_mlock(SYSARGS)
+{
+	return 0;
+}
+
+int
+sys_mimmutable(SYSARGS)
+{
+	return 0;
+}
+
+/* break(): grow/shrink the data segment. */
+int
+sys_obreak(SYSARGS)
+{
+	struct vmspace *vm = p->p_vmspace;
+	vaddr_t nend = round_page((vaddr_t)args[0]), oend = vm->vm_dend;
+	int err;
+
+	if (nend < vm->vm_daddr)
+		return EINVAL;
+	if (nend - vm->vm_daddr > p->p_rlimit[RLIMIT_DATA].rlim_cur)
+		return ENOMEM;
+	if (nend > oend) {
+		vaddr_t va = oend;
+		if ((err = uvm_map(vm, &va, nend - oend, PROT_READ | PROT_WRITE,
+		    0, NULL, 0, 0, 1)) != 0)
+			return err;
+	} else if (nend < oend)
+		uvm_unmap(vm, nend, oend);
+	vm->vm_dend = nend;
+	return 0;
+}

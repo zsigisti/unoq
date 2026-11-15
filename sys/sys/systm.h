@@ -30,8 +30,17 @@ unsigned long strtoul(const char *, char **, int);
 #define bzero(p, n)	memset((p), 0, (n))
 #define bcopy(s, d, n)	memmove((d), (s), (n))
 
+struct uio;
+int	copyin(const void *, void *, size_t);
+int	copyout(const void *, void *, size_t);
+int	copyinstr(const void *, void *, size_t, size_t *);
+int	copyoutstr(const void *, void *, size_t, size_t *);
+int	uiomove(void *, size_t, struct uio *);
+const char *cmdline_get(const char *);
+
 /* console */
 void	cnputc(int);
+void	cnputc_tty(int);
 int	cngetc(void);		/* -1 if none */
 struct consdev {
 	const char *cn_name;

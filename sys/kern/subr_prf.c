@@ -30,6 +30,21 @@ cnputc_raw(int c)
 	}
 }
 
+/* Terminal output: no newline translation (the tty does OPOST). */
+void
+cnputc_tty(int c)
+{
+	uint64_t daif = intr_disable();
+
+	while (__atomic_exchange_n(&prf_lock, 1, __ATOMIC_ACQUIRE))
+		;
+	msgbuf_putc(c);
+	for (int i = 0; i < ncons; i++)
+		cons[i]->cn_putc(cons[i]->cn_arg, c);
+	__atomic_store_n(&prf_lock, 0, __ATOMIC_RELEASE);
+	intr_restore(daif);
+}
+
 void
 cnputc(int c)
 {

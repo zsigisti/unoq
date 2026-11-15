@@ -1,0 +1,551 @@
+/*
+ * Terminal line discipline (termios).  Interrupt handlers only append
+ * raw bytes to t_rawq; a kernel thread runs the discipline under the
+ * giant lock: canonical editing, echo, ISIG signals, input mapping.
+ */
+#include <sys/systm.h>
+#include <sys/proc.h>
+#include <sys/tty.h>
+#include <sys/uio.h>
+#include <sys/file.h>
+#include <sys/fcntl.h>
+#include <sys/filio.h>
+#include <sys/poll.h>
+#include <sys/signal.h>
+#include <sys/lock.h>
+#include <sys/vnode.h>
+#include <machine/cpu.h>
+
+#define TTYDEF_CC_INIT { \
+	[VEOF] = CEOF, [VEOL] = _POSIX_VDISABLE, [VEOL2] = _POSIX_VDISABLE, \
+	[VERASE] = 0x7f, [VWERASE] = CWERASE, [VKILL] = CKILL, \
+	[VREPRINT] = CREPRINT, [VINTR] = CINTR, [VQUIT] = CQUIT, \
+	[VSUSP] = CSUSP, [VDSUSP] = CDSUSP, [VSTART] = CSTART, \
+	[VSTOP] = CSTOP, [VLNEXT] = CLNEXT, [VDISCARD] = CDISCARD, \
+	[VMIN] = CMIN, [VTIME] = CTIME, [VSTATUS] = CSTATUS }
+
+static struct tty *ttys[8];
+static int nttys;
+static int ttyd_chan;
+static int lbolt_chan;
+
+static int
+q_len(struct ttyq *q)
+{
+	return (q->tail - q->head) % TTYQ_SIZE;
+}
+
+static int
+q_put(struct ttyq *q, int c)
+{
+	unsigned n = (q->tail + 1) % TTYQ_SIZE;
+	if (n == q->head)
+		return -1;
+	q->buf[q->tail] = (char)c;
+	q->tail = n;
+	return 0;
+}
+
+static int
+q_get(struct ttyq *q)
+{
+	int c;
+	if (q->head == q->tail)
+		return -1;
+	c = (unsigned char)q->buf[q->head];
+	q->head = (q->head + 1) % TTYQ_SIZE;
+	return c;
+}
+
+void
+tty_init(struct tty *tp, const char *name, void (*oproc)(struct tty *, int))
+{
+	static const cc_t defcc[NCCS] = TTYDEF_CC_INIT;
+
+	memset(tp, 0, sizeof(*tp));
+	tp->t_name = name;
+	tp->t_oproc = oproc;
+	tp->t_iflag = TTYDEF_IFLAG;
+	tp->t_oflag = TTYDEF_OFLAG;
+	tp->t_cflag = TTYDEF_CFLAG;
+	tp->t_lflag = TTYDEF_LFLAG;
+	memcpy(tp->t_cc, defcc, sizeof(defcc));
+	tp->t_termios.c_ispeed = tp->t_termios.c_ospeed = 115200;
+	tp->t_winsize.ws_row = 24;
+	tp->t_winsize.ws_col = 80;
+	if (nttys < (int)nitems(ttys))
+		ttys[nttys++] = tp;
+}
+
+/* Interrupt context: just queue. */
+void
+tty_rint(struct tty *tp, int c)
+{
+	spin_lock(&tp->t_rawlock);
+	q_put(&tp->t_rawq, c);
+	spin_unlock(&tp->t_rawlock);
+	wakeup(&ttyd_chan);
+}
+
+static void
+tputc(struct tty *tp, int c)
+{
+	if ((tp->t_oflag & OPOST) && (tp->t_oflag & ONLCR) && c == '\n')
+		tp->t_oproc(tp, '\r');
+	tp->t_oproc(tp, c);
+}
+
+static void
+echo(struct tty *tp, int c)
+{
+	if (!(tp->t_lflag & ECHO)) {
+		if (c == '\n' && (tp->t_lflag & ECHONL))
+			tputc(tp, '\n');
+		return;
+	}
+	if ((tp->t_lflag & ECHOCTL) && c < 0x20 && c != '\n' && c != '\t') {
+		tp->t_oproc(tp, '^');
+		tp->t_oproc(tp, c + '@');
+	} else if (c == 0x7f && (tp->t_lflag & ECHOCTL)) {
+		tp->t_oproc(tp, '^');
+		tp->t_oproc(tp, '?');
+	} else
+		tputc(tp, c);
+}
+
+static void
+rubout(struct tty *tp)
+{
+	if (tp->t_linelen == 0)
+		return;
+	int c = (unsigned char)tp->t_line[--tp->t_linelen];
+	if (!(tp->t_lflag & ECHO))
+		return;
+	if (tp->t_lflag & ECHOE) {
+		int w = (c < 0x20 || c == 0x7f) && (tp->t_lflag & ECHOCTL) &&
+		    c != '\t' ? 2 : 1;
+		while (w--) {
+			tp->t_oproc(tp, '\b');
+			tp->t_oproc(tp, ' ');
+			tp->t_oproc(tp, '\b');
+		}
+	}
+}
+
+static void
+tty_signal(struct tty *tp, int sig, int c)
+{
+	if (!(tp->t_lflag & NOFLSH)) {
+		tp->t_linelen = 0;
+		tp->t_canq.head = tp->t_canq.tail;
+	}
+	echo(tp, c);
+	if (tp->t_pgrp)
+		pgsignal(tp->t_pgrp, sig, 1);
+}
+
+/* Run the discipline on one input character.  Giant lock held. */
+static void
+ttyinput(struct tty *tp, int c)
+{
+	tcflag_t lf = tp->t_lflag, iflag = tp->t_iflag;
+	cc_t *cc = tp->t_cc;
+
+	if (iflag & ISTRIP)
+		c &= 0x7f;
+	if (tp->t_lnext) {
+		tp->t_lnext = 0;
+		goto literal;
+	}
+	if ((lf & IEXTEN) && c == cc[VLNEXT] && c != _POSIX_VDISABLE) {
+		tp->t_lnext = 1;
+		if (lf & ECHO) {
+			tp->t_oproc(tp, '^');
+			tp->t_oproc(tp, '\b');
+		}
+		return;
+	}
+	if (lf & ISIG) {
+		if (c == cc[VINTR] && c != _POSIX_VDISABLE) {
+			tty_signal(tp, SIGINT, c);
+			return;
+		}
+		if (c == cc[VQUIT] && c != _POSIX_VDISABLE) {
+			tty_signal(tp, SIGQUIT, c);
+			return;
+		}
+		if (c == cc[VSUSP] && c != _POSIX_VDISABLE) {
+			tty_signal(tp, SIGTSTP, c);
+			return;
+		}
+		if (c == cc[VSTATUS] && c != _POSIX_VDISABLE) {
+			if (tp->t_pgrp)
+				pgsignal(tp->t_pgrp, SIGINFO, 1);
+			return;
+		}
+	}
+	if (iflag & IXON) {
+		if (c == cc[VSTOP] && c != _POSIX_VDISABLE) {
+			tp->t_state |= TS_STOPPED;
+			return;
+		}
+		if (c == cc[VSTART] && c != _POSIX_VDISABLE) {
+			tp->t_state &= ~TS_STOPPED;
+			return;
+		}
+	}
+	if (c == '\r') {
+		if (iflag & IGNCR)
+			return;
+		if (iflag & ICRNL)
+			c = '\n';
+	} else if (c == '\n' && (iflag & INLCR))
+		c = '\r';
+
+	if (lf & ICANON) {
+		if (c == cc[VERASE] && c != _POSIX_VDISABLE) {
+			rubout(tp);
+			return;
+		}
+		if (c == cc[VKILL] && c != _POSIX_VDISABLE) {
+			while (tp->t_linelen)
+				rubout(tp);
+			return;
+		}
+		if ((lf & IEXTEN) && c == cc[VWERASE] && c != _POSIX_VDISABLE) {
+			while (tp->t_linelen &&
+			    tp->t_line[tp->t_linelen - 1] == ' ')
+				rubout(tp);
+			while (tp->t_linelen &&
+			    tp->t_line[tp->t_linelen - 1] != ' ')
+				rubout(tp);
+			return;
+		}
+		if ((lf & IEXTEN) && c == cc[VREPRINT] &&
+		    c != _POSIX_VDISABLE) {
+			echo(tp, c);
+			tputc(tp, '\n');
+			for (int i = 0; i < tp->t_linelen; i++)
+				echo(tp, (unsigned char)tp->t_line[i]);
+			return;
+		}
+		if (c == cc[VEOF] && c != _POSIX_VDISABLE) {
+			/* flush the line without a newline; empty -> EOF */
+			for (int i = 0; i < tp->t_linelen; i++)
+				q_put(&tp->t_canq, tp->t_line[i]);
+			if (tp->t_linelen == 0)
+				tp->t_state |= TS_EOF;
+			tp->t_linelen = 0;
+			wakeup(&tp->t_canq);
+			return;
+		}
+literal:
+		if (lf & ICANON) {
+			if (tp->t_linelen < (int)sizeof(tp->t_line) - 1)
+				tp->t_line[tp->t_linelen++] = (char)c;
+			else if (iflag & IMAXBEL)
+				tp->t_oproc(tp, '\a');
+			echo(tp, c);
+			if (c == '\n' || (c == cc[VEOL] &&
+			    c != _POSIX_VDISABLE) || (c == cc[VEOL2] &&
+			    c != _POSIX_VDISABLE)) {
+				for (int i = 0; i < tp->t_linelen; i++)
+					q_put(&tp->t_canq, tp->t_line[i]);
+				tp->t_linelen = 0;
+				wakeup(&tp->t_canq);
+			}
+			return;
+		}
+	}
+	/* non-canonical */
+	if (q_put(&tp->t_canq, c) == 0)
+		echo(tp, c);
+	wakeup(&tp->t_canq);
+}
+
+void
+tty_process_input(struct tty *tp)
+{
+	int c;
+
+	for (;;) {
+		spin_lock(&tp->t_rawlock);
+		c = q_get(&tp->t_rawq);
+		spin_unlock(&tp->t_rawlock);
+		if (c < 0)
+			break;
+		ttyinput(tp, c);
+	}
+}
+
+static void
+ttyd(void *arg)
+{
+	(void)arg;
+	KERNEL_LOCK();
+	for (;;) {
+		for (int i = 0; i < nttys; i++)
+			tty_process_input(ttys[i]);
+		tsleep(&ttyd_chan, 0, "ttyin", hz / 10);
+	}
+}
+
+void
+tty_kthread_start(void)
+{
+	kthread_create(ttyd, NULL, "ttyd");
+}
+
+static int
+isbackground(struct proc *p, struct tty *tp)
+{
+	return (p->p_flag & P_CONTROLT) && p->p_pgrp &&
+	    p->p_pgrp->pg_session == tp->t_session && p->p_pgrp != tp->t_pgrp;
+}
+
+int
+ttyopen(struct tty *tp, struct proc *p, int flags)
+{
+	struct session *s = p->p_pgrp ? p->p_pgrp->pg_session : NULL;
+
+	tp->t_state |= TS_ISOPEN;
+	tp->t_openers++;
+	/* session leader without a tty acquires this one */
+	if (s && s->s_leader == p && s->s_ttyp == NULL &&
+	    tp->t_session == NULL && !(flags & O_NOCTTY)) {
+		s->s_ttyp = tp;
+		tp->t_session = s;
+		tp->t_pgrp = p->p_pgrp;
+		p->p_flag |= P_CONTROLT;
+	}
+	return 0;
+}
+
+int
+ttyclose(struct tty *tp, struct proc *p)
+{
+	if (--tp->t_openers <= 0) {
+		tp->t_openers = 0;
+		tp->t_state &= ~TS_ISOPEN;
+	}
+	return 0;
+}
+
+int
+ttread(struct tty *tp, struct uio *uio, int flag)
+{
+	struct proc *p = curproc;
+	int err, c, first = 1;
+	uint64_t deadline = 0;
+
+	for (;;) {
+		if (isbackground(p, tp)) {
+			if ((p->p_sigmask & sigmask(SIGTTIN)) ||
+			    (p->p_sigacts->ps_sigignore & sigmask(SIGTTIN)) ||
+			    p->p_pgrp->pg_jobc == 0)
+				return EIO;
+			pgsignal(p->p_pgrp, SIGTTIN, 1);
+			if ((err = tsleep(&lbolt_chan, PCATCH, "ttybg", hz)) &&
+			    err != EWOULDBLOCK)
+				return err;
+			continue;
+		}
+		tty_process_input(tp);
+		if (tp->t_state & TS_EOF) {	/* EOF marker */
+			if (q_len(&tp->t_canq) == 0) {
+				tp->t_state &= ~TS_EOF;
+				return 0;
+			}
+		}
+		if (q_len(&tp->t_canq) > 0)
+			break;
+		if (!(tp->t_lflag & ICANON)) {
+			int vmin = tp->t_cc[VMIN], vtime = tp->t_cc[VTIME];
+			if (vmin == 0 && vtime == 0)
+				return 0;
+			if (vmin == 0 && vtime > 0) {
+				if (deadline == 0)
+					deadline = ticks + vtime * hz / 10;
+				else if (ticks >= deadline)
+					return 0;
+			}
+		}
+		if (flag & IO_NDELAY)
+			return EWOULDBLOCK;
+		err = tsleep(&tp->t_canq, PCATCH, "ttyin",
+		    deadline ? MAX(1, (int)(deadline - ticks)) : 0);
+		if (err && err != EWOULDBLOCK)
+			return err;
+	}
+
+	while (uio->uio_resid > 0 && (c = q_get(&tp->t_canq)) >= 0) {
+		char ch = (char)c;
+		if ((err = uiomove(&ch, 1, uio)) != 0)
+			return err;
+		if ((tp->t_lflag & ICANON) && ch == '\n')
+			break;
+		first = 0;
+		if (!(tp->t_lflag & ICANON) && q_len(&tp->t_canq) == 0)
+			break;
+	}
+	(void)first;
+	return 0;
+}
+
+int
+ttwrite(struct tty *tp, struct uio *uio, int flag)
+{
+	struct proc *p = curproc;
+	char buf[128];
+	int err;
+
+	if (isbackground(p, tp) && (tp->t_lflag & TOSTOP) &&
+	    !(p->p_sigmask & sigmask(SIGTTOU)) &&
+	    !(p->p_sigacts->ps_sigignore & sigmask(SIGTTOU))) {
+		if (p->p_pgrp->pg_jobc == 0)
+			return EIO;
+		pgsignal(p->p_pgrp, SIGTTOU, 1);
+		return ERESTART;
+	}
+	while (uio->uio_resid > 0) {
+		size_t n = MIN(sizeof(buf), uio->uio_resid);
+		if ((err = uiomove(buf, n, uio)) != 0)
+			return err;
+		for (size_t i = 0; i < n; i++)
+			tputc(tp, (unsigned char)buf[i]);
+	}
+	return 0;
+}
+
+int
+ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
+{
+	switch (cmd) {
+	case TIOCGETA:
+		*(struct termios *)data = tp->t_termios;
+		return 0;
+	case TIOCSETA:
+	case TIOCSETAW:
+	case TIOCSETAF:
+		if (isbackground(p, tp) &&
+		    !(p->p_sigmask & sigmask(SIGTTOU)) &&
+		    !(p->p_sigacts->ps_sigignore & sigmask(SIGTTOU))) {
+			pgsignal(p->p_pgrp, SIGTTOU, 1);
+			return ERESTART;
+		}
+		if (cmd == TIOCSETAF) {
+			tp->t_canq.head = tp->t_canq.tail;
+			tp->t_linelen = 0;
+		}
+		{
+			struct termios *t = data;
+			int wascanon = tp->t_lflag & ICANON;
+			tp->t_termios = *t;
+			if (wascanon && !(t->c_lflag & ICANON)) {
+				/* pending partial line becomes readable */
+				for (int i = 0; i < tp->t_linelen; i++)
+					q_put(&tp->t_canq, tp->t_line[i]);
+				tp->t_linelen = 0;
+				wakeup(&tp->t_canq);
+			}
+		}
+		return 0;
+	case TIOCGWINSZ:
+		*(struct winsize *)data = tp->t_winsize;
+		return 0;
+	case TIOCSWINSZ:
+		if (memcmp(&tp->t_winsize, data, sizeof(struct winsize))) {
+			tp->t_winsize = *(struct winsize *)data;
+			if (tp->t_pgrp)
+				pgsignal(tp->t_pgrp, SIGWINCH, 1);
+		}
+		return 0;
+	case TIOCGPGRP:
+		if (tp->t_session == NULL || !(p->p_flag & P_CONTROLT) ||
+		    p->p_pgrp->pg_session != tp->t_session)
+			return ENOTTY;
+		*(int *)data = tp->t_pgrp ? tp->t_pgrp->pg_id : NO_PID;
+		return 0;
+	case TIOCSPGRP: {
+		struct pgrp *pg = pgfind(*(int *)data);
+		if (tp->t_session == NULL || !(p->p_flag & P_CONTROLT) ||
+		    p->p_pgrp->pg_session != tp->t_session)
+			return ENOTTY;
+		if (pg == NULL)
+			return EINVAL;
+		if (pg->pg_session != tp->t_session)
+			return EPERM;
+		tp->t_pgrp = pg;
+		return 0;
+	}
+	case TIOCGSID:
+		if (tp->t_session == NULL)
+			return ENOTTY;
+		*(int *)data = tp->t_session->s_sid;
+		return 0;
+	case TIOCSCTTY: {
+		struct session *s = p->p_pgrp->pg_session;
+		if (s->s_leader != p)
+			return EPERM;
+		if (tp->t_session && tp->t_session != s && suser(p))
+			return EPERM;
+		if (s->s_ttyp && s->s_ttyp != tp)
+			return EPERM;
+		s->s_ttyp = tp;
+		tp->t_session = s;
+		tp->t_pgrp = p->p_pgrp;
+		p->p_flag |= P_CONTROLT;
+		return 0;
+	}
+	case TIOCNOTTY:
+		if (!(p->p_flag & P_CONTROLT) ||
+		    p->p_pgrp->pg_session->s_ttyp != tp)
+			return ENOTTY;
+		if (p->p_pgrp->pg_session->s_leader == p) {
+			tp->t_session = NULL;
+			tp->t_pgrp = NULL;
+			p->p_pgrp->pg_session->s_ttyp = NULL;
+		}
+		p->p_flag &= ~P_CONTROLT;
+		return 0;
+	case TIOCFLUSH: {
+		int what = *(int *)data;
+		if (what == 0 || (what & FREAD)) {
+			tp->t_canq.head = tp->t_canq.tail;
+			tp->t_linelen = 0;
+		}
+		return 0;
+	}
+	case FIONREAD:
+		tty_process_input(tp);
+		*(int *)data = q_len(&tp->t_canq);
+		return 0;
+	case FIONBIO:
+	case FIOASYNC:
+	case TIOCEXCL:
+	case TIOCNXCL:
+	case TIOCDRAIN:
+	case TIOCSTART:
+	case TIOCSTOP:
+		return 0;
+	case TIOCOUTQ:
+		*(int *)data = 0;
+		return 0;
+	}
+	return ENOTTY;
+}
+
+int
+ttpoll(struct tty *tp, int events, struct proc *p)
+{
+	int rev = 0;
+
+	tty_process_input(tp);
+	if (events & (POLLIN | POLLRDNORM))
+		if (q_len(&tp->t_canq) > 0 || (tp->t_state & TS_EOF) ||
+		    (!(tp->t_lflag & ICANON) && tp->t_cc[VMIN] == 0))
+			rev |= events & (POLLIN | POLLRDNORM);
+	if (events & (POLLOUT | POLLWRNORM))
+		rev |= events & (POLLOUT | POLLWRNORM);
+	return rev;
+}

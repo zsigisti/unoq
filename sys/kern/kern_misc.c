@@ -1,0 +1,91 @@
+/* Assorted small system calls. */
+#include <sys/systm.h>
+#include <sys/proc.h>
+#include <sys/reboot.h>
+#include <sys/vnode.h>
+#include <machine/cpu.h>
+#include <machine/cpufunc.h>
+
+#define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
+
+void	arc4random_buf(void *, size_t);
+
+int
+sys___set_tcb(SYSARGS)
+{
+	p->p_tcb = args[0];
+	WRITE_SPECIALREG(tpidr_el0, p->p_tcb);
+	return 0;
+}
+
+int
+sys___get_tcb(SYSARGS)
+{
+	retval[0] = p->p_tcb;
+	return 0;
+}
+
+int
+sys_getentropy(SYSARGS)
+{
+	char buf[256];
+	size_t n = (size_t)args[1];
+
+	if (n > sizeof(buf))
+		return EINVAL;
+	arc4random_buf(buf, n);
+	return copyout(buf, (void *)args[0], n);
+}
+
+int
+sys_sendsyslog(SYSARGS)
+{
+	char buf[256];
+	size_t n = MIN((size_t)args[1], sizeof(buf) - 1);
+	int err;
+
+	if ((err = copyin((void *)args[0], buf, n)) != 0)
+		return err;
+	buf[n] = 0;
+	printf("syslog: %s%s", buf, (n && buf[n - 1] == '\n') ? "" : "\n");
+	return 0;
+}
+
+int
+sys_sched_yield(SYSARGS)
+{
+	yield();
+	return 0;
+}
+
+/* Security hooks that would only restrict: accepted, not enforced yet. */
+int sys_pledge(SYSARGS) { return 0; }
+int sys_unveil(SYSARGS) { return 0; }
+int sys_pinsyscalls(SYSARGS) { return 0; }
+int sys_utrace(SYSARGS) { return 0; }
+int sys_getrtable(SYSARGS) { retval[0] = 0; return 0; }
+int sys_setrtable(SYSARGS) { return 0; }
+
+int
+sys_reboot(SYSARGS)
+{
+	int opt = (int)args[0], err;
+	struct mount *mp;
+
+	if ((err = suser(p)) != 0)
+		return err;
+	if (!(opt & RB_NOSYNC))
+		TAILQ_FOREACH(mp, &mountlist, mnt_list)
+			if (mp->mnt_sync)
+				mp->mnt_sync(mp);
+	printf("\n%s\n", (opt & RB_HALT) ? ((opt & RB_POWERDOWN) ?
+	    "powering off" : "halted") : "rebooting");
+	if (opt & RB_HALT) {
+		if (opt & RB_POWERDOWN)
+			cpu_poweroff();
+		intr_disable();
+		for (;;)
+			wfi();
+	}
+	cpu_reset();
+}

@@ -1,0 +1,580 @@
+/* read/write/ioctl/fcntl/dup/poll/select. */
+#include <sys/systm.h>
+#include <sys/malloc.h>
+#include <sys/proc.h>
+#include <sys/file.h>
+#include <sys/filedesc.h>
+#include <sys/vnode.h>
+#include <sys/uio.h>
+#include <sys/ioccom.h>
+#include <sys/filio.h>
+#include <sys/fcntl.h>
+#include <sys/poll.h>
+#include <sys/select.h>
+#include <sys/time.h>
+#include <sys/termios.h>
+#include <sys/limits.h>
+#include <sys/syslimits.h>
+#include <sys/signal.h>
+#include <machine/cpu.h>
+
+#define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
+
+extern int selchan;
+
+static int
+dofileio(struct proc *p, int fd, struct iovec *iov, int iovcnt, off_t *offp,
+    int rw, register_t *retval)
+{
+	struct file *fp = fd_getfile(p->p_fd, fd);
+	struct uio uio;
+	size_t total = 0;
+	int err;
+
+	if (fp == NULL)
+		return EBADF;
+	if (!(fp->f_flag & (rw == UIO_READ ? FREAD : FWRITE)))
+		return EBADF;
+	for (int i = 0; i < iovcnt; i++) {
+		if (iov[i].iov_len > SSIZE_MAX - total)
+			return EINVAL;
+		total += iov[i].iov_len;
+	}
+	uio.uio_iov = iov;
+	uio.uio_iovcnt = iovcnt;
+	uio.uio_resid = total;
+	uio.uio_segflg = UIO_USERSPACE;
+	uio.uio_rw = rw;
+	uio.uio_procp = p;
+	if (offp) {
+		if (fp->f_type != DTYPE_VNODE ||
+		    ((struct vnode *)fp->f_data)->v_type == VFIFO)
+			return ESPIPE;
+		uio.uio_offset = *offp;
+	} else
+		uio.uio_offset = fp->f_offset;
+
+	fhold(fp);
+	err = rw == UIO_READ ? fp->f_ops->fo_read(fp, &uio, 0) :
+	    fp->f_ops->fo_write(fp, &uio, 0);
+	if (err && uio.uio_resid != total &&
+	    (err == ERESTART || err == EINTR || err == EWOULDBLOCK))
+		err = 0;	/* partial transfer */
+	if (!offp && fp->f_type == DTYPE_VNODE)
+		fp->f_offset = uio.uio_offset;
+	retval[0] = total - uio.uio_resid;
+	frele(fp, p);
+	return err;
+}
+
+int
+sys_read(SYSARGS)
+{
+	struct iovec iov = { (void *)args[1], (size_t)args[2] };
+	return dofileio(p, (int)args[0], &iov, 1, NULL, UIO_READ, retval);
+}
+
+int
+sys_write(SYSARGS)
+{
+	struct iovec iov = { (void *)args[1], (size_t)args[2] };
+	return dofileio(p, (int)args[0], &iov, 1, NULL, UIO_WRITE, retval);
+}
+
+int
+sys_pread(SYSARGS)
+{
+	struct iovec iov = { (void *)args[1], (size_t)args[2] };
+	off_t off = (off_t)args[3];
+	return dofileio(p, (int)args[0], &iov, 1, &off, UIO_READ, retval);
+}
+
+int
+sys_pwrite(SYSARGS)
+{
+	struct iovec iov = { (void *)args[1], (size_t)args[2] };
+	off_t off = (off_t)args[3];
+	return dofileio(p, (int)args[0], &iov, 1, &off, UIO_WRITE, retval);
+}
+
+static int
+iovio(struct proc *p, uint64_t *args, off_t *offp, int rw, register_t *retval)
+{
+	int cnt = (int)args[2], err;
+	struct iovec small[UIO_SMALLIOV], *iov = small;
+
+	if (cnt <= 0 || cnt > IOV_MAX)
+		return EINVAL;
+	if (cnt > UIO_SMALLIOV)
+		iov = mallocarray(cnt, sizeof(*iov), M_TEMP, M_WAITOK);
+	err = copyin((void *)args[1], iov, cnt * sizeof(*iov));
+	if (err == 0)
+		err = dofileio(p, (int)args[0], iov, cnt, offp, rw, retval);
+	if (iov != small)
+		free(iov, M_TEMP, 0);
+	return err;
+}
+
+int
+sys_readv(SYSARGS)
+{
+	return iovio(p, args, NULL, UIO_READ, retval);
+}
+
+int
+sys_writev(SYSARGS)
+{
+	return iovio(p, args, NULL, UIO_WRITE, retval);
+}
+
+int
+sys_preadv(SYSARGS)
+{
+	off_t off = (off_t)args[3];
+	return iovio(p, args, &off, UIO_READ, retval);
+}
+
+int
+sys_pwritev(SYSARGS)
+{
+	off_t off = (off_t)args[3];
+	return iovio(p, args, &off, UIO_WRITE, retval);
+}
+
+int
+sys_ioctl(SYSARGS)
+{
+	struct file *fp = fd_getfile(p->p_fd, (int)args[0]);
+	u_long cmd = (u_long)args[1];
+	void *udata = (void *)args[2];
+	size_t size = IOCPARM_LEN(cmd);
+	char stkbuf[128], *data = stkbuf;
+	int err = 0;
+
+	if (fp == NULL)
+		return EBADF;
+	if (size > IOCPARM_MAX)
+		return ENOTTY;
+	if (size > sizeof(stkbuf))
+		data = malloc(size, M_TEMP, M_WAITOK);
+	memset(data, 0, MIN(size, sizeof(stkbuf)));
+	if (cmd & IOC_IN) {
+		if (size)
+			err = copyin(udata, data, size);
+		else
+			*(void **)data = udata;
+	} else if ((cmd & IOC_OUT) && size)
+		memset(data, 0, size);
+	else if (cmd & IOC_VOID)
+		*(void **)data = udata;
+	if (err)
+		goto out;
+
+	switch (cmd) {
+	case FIOCLEX:
+		p->p_fd->fd_ofileflags[(int)args[0]] |= UF_EXCLOSE;
+		break;
+	case FIONCLEX:
+		p->p_fd->fd_ofileflags[(int)args[0]] &= ~UF_EXCLOSE;
+		break;
+	case FIONBIO:
+		if (*(int *)data)
+			fp->f_flag |= FNONBLOCK;
+		else
+			fp->f_flag &= ~FNONBLOCK;
+		err = fp->f_ops->fo_ioctl(fp, cmd, data, p);
+		if (err == ENOTTY)
+			err = 0;
+		break;
+	default:
+		err = fp->f_ops->fo_ioctl(fp, cmd, data, p);
+	}
+	if (err == 0 && (cmd & IOC_OUT) && size)
+		err = copyout(data, udata, size);
+out:
+	if (data != stkbuf)
+		free(data, M_TEMP, size);
+	return err;
+}
+
+int
+sys_fcntl(SYSARGS)
+{
+	int fd = (int)args[0], cmd = (int)args[1];
+	long arg = (long)args[2];
+	struct filedesc *fdp = p->p_fd;
+	struct file *fp = fd_getfile(fdp, fd);
+	int nfd, err;
+
+	if (fp == NULL)
+		return EBADF;
+	switch (cmd) {
+	case F_DUPFD:
+	case F_DUPFD_CLOEXEC:
+		if (arg < 0)
+			return EINVAL;
+		err = fd_dup(p, fd, (int)arg, cmd == F_DUPFD_CLOEXEC ?
+		    O_CLOEXEC : 0, 0, &nfd);
+		if (err == 0)
+			retval[0] = nfd;
+		return err;
+	case F_GETFD:
+		retval[0] = (fdp->fd_ofileflags[fd] & UF_EXCLOSE) ? FD_CLOEXEC :
+		    0;
+		return 0;
+	case F_SETFD:
+		if (arg & FD_CLOEXEC)
+			fdp->fd_ofileflags[fd] |= UF_EXCLOSE;
+		else
+			fdp->fd_ofileflags[fd] &= ~UF_EXCLOSE;
+		return 0;
+	case F_GETFL:
+		retval[0] = OFLAGS(fp->f_flag);
+		return 0;
+	case F_SETFL:
+		fp->f_flag &= ~(FNONBLOCK | FAPPEND | FASYNC);
+		fp->f_flag |= FFLAGS(arg) & (FNONBLOCK | FAPPEND | FASYNC);
+		return 0;
+	case F_GETOWN:
+		retval[0] = 0;
+		return 0;
+	case F_SETOWN:
+		return 0;
+	case F_GETLK:
+	case F_SETLK:
+	case F_SETLKW:
+		/* advisory locks: single-user box, always granted */
+		if (cmd == F_GETLK) {
+			struct flock fl;
+			if ((err = copyin((void *)arg, &fl, sizeof(fl))) != 0)
+				return err;
+			fl.l_type = F_UNLCK;
+			return copyout(&fl, (void *)arg, sizeof(fl));
+		}
+		return 0;
+	case F_ISATTY:
+		if (fp->f_type == DTYPE_VNODE &&
+		    ((struct vnode *)fp->f_data)->v_type == VCHR) {
+			struct termios t;
+			if (fp->f_ops->fo_ioctl(fp, TIOCGETA, &t, p) == 0) {
+				retval[0] = 1;
+				return 0;
+			}
+		}
+		retval[0] = 0;
+		return 0;
+	}
+	return EINVAL;
+}
+
+int
+sys_flock(SYSARGS)
+{
+	return fd_getfile(p->p_fd, (int)args[0]) ? 0 : EBADF;
+}
+
+int
+sys_dup(SYSARGS)
+{
+	int nfd, err = fd_dup(p, (int)args[0], 0, 0, 0, &nfd);
+	if (err == 0)
+		retval[0] = nfd;
+	return err;
+}
+
+int
+sys_dup2(SYSARGS)
+{
+	int nfd, err = fd_dup(p, (int)args[0], (int)args[1], 0, 1, &nfd);
+	if (err == 0)
+		retval[0] = nfd;
+	return err;
+}
+
+int
+sys_dup3(SYSARGS)
+{
+	int flags = (int)args[2], nfd, err;
+
+	if (flags & ~O_CLOEXEC)
+		return EINVAL;
+	if ((int)args[0] == (int)args[1])
+		return EINVAL;
+	err = fd_dup(p, (int)args[0], (int)args[1], flags, 1, &nfd);
+	if (err == 0)
+		retval[0] = nfd;
+	return err;
+}
+
+int
+sys_getdtablecount(SYSARGS)
+{
+	int n = 0;
+	for (int i = 0; i <= p->p_fd->fd_lastfile; i++)
+		n += p->p_fd->fd_ofiles[i] != NULL;
+	retval[0] = n;
+	return 0;
+}
+
+/* ---- poll / select ---- */
+
+static int
+pollscan(struct proc *p, struct pollfd *pfd, int n)
+{
+	int ready = 0;
+
+	for (int i = 0; i < n; i++) {
+		struct file *fp;
+		pfd[i].revents = 0;
+		if (pfd[i].fd < 0)
+			continue;
+		fp = fd_getfile(p->p_fd, pfd[i].fd);
+		if (fp == NULL) {
+			pfd[i].revents = POLLNVAL;
+			ready++;
+			continue;
+		}
+		pfd[i].revents = (short)fp->f_ops->fo_poll(fp,
+		    pfd[i].events | POLLHUP | POLLERR, p);
+		pfd[i].revents &= pfd[i].events | POLLHUP | POLLERR | POLLNVAL;
+		if (pfd[i].revents)
+			ready++;
+	}
+	return ready;
+}
+
+/* Sleep until something happens or the deadline (ns uptime, 0 = never). */
+static int
+pollsleep(uint64_t deadline)
+{
+	int timo = 0;
+
+	if (deadline) {
+		uint64_t now = nsecuptime();
+		if (now >= deadline)
+			return EWOULDBLOCK;
+		timo = (int)MAX(1, (deadline - now) * hz / 1000000000ULL);
+	}
+	/* bounded naps so devices that don't wake us still get re-polled */
+	if (timo == 0 || timo > hz / 10)
+		timo = hz / 10;
+	int err = tsleep(&selchan, PCATCH, "poll", timo);
+	return err == EWOULDBLOCK ? 0 : err;
+}
+
+static int
+dopoll(struct proc *p, struct pollfd *upfd, u_int nfds, uint64_t deadline,
+    int nowait, const sigset_t *umask, register_t *retval)
+{
+	struct pollfd small[16], *pfd = small;
+	sigset_t omask = p->p_sigmask;
+	int err, ready;
+
+	if (nfds > 1024)
+		return EINVAL;
+	if (nfds > nitems(small))
+		pfd = mallocarray(nfds, sizeof(*pfd), M_TEMP, M_WAITOK);
+	if ((err = copyin(upfd, pfd, nfds * sizeof(*pfd))) != 0)
+		goto out;
+	if (umask)
+		p->p_sigmask = *umask & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
+	for (;;) {
+		ready = pollscan(p, pfd, nfds);
+		if (ready || nowait)
+			break;
+		if ((err = pollsleep(deadline)) != 0)
+			break;
+		if (deadline && nsecuptime() >= deadline)
+			break;
+	}
+	if (err == EWOULDBLOCK)
+		err = 0;
+	if (err == ERESTART)
+		err = EINTR;
+	if (umask) {
+		if (err == EINTR) {
+			p->p_oldmask = omask;
+			p->p_flag |= P_SIGSUSPEND;
+		} else
+			p->p_sigmask = omask;
+	}
+	if (err == 0) {
+		err = copyout(pfd, upfd, nfds * sizeof(*pfd));
+		retval[0] = ready;
+	}
+out:
+	if (pfd != small)
+		free(pfd, M_TEMP, 0);
+	return err;
+}
+
+int
+sys_poll(SYSARGS)
+{
+	int timeout = (int)args[2];
+	uint64_t deadline = 0;
+
+	if (timeout > 0)
+		deadline = nsecuptime() + (uint64_t)timeout * 1000000ULL;
+	return dopoll(p, (void *)args[0], (u_int)args[1], deadline,
+	    timeout == 0, NULL, retval);
+}
+
+int
+sys_ppoll(SYSARGS)
+{
+	struct timespec ts;
+	sigset_t mask;
+	uint64_t deadline = 0;
+	int nowait = 0, err;
+
+	if (args[2]) {
+		if ((err = copyin((void *)args[2], &ts, sizeof(ts))) != 0)
+			return err;
+		if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000)
+			return EINVAL;
+		if (ts.tv_sec == 0 && ts.tv_nsec == 0)
+			nowait = 1;
+		else
+			deadline = nsecuptime() + ts.tv_sec * 1000000000ULL +
+			    ts.tv_nsec;
+	}
+	if (args[3] && (err = copyin((void *)args[3], &mask, sizeof(mask))))
+		return err;
+	return dopoll(p, (void *)args[0], (u_int)args[1], deadline, nowait,
+	    args[3] ? &mask : NULL, retval);
+}
+
+static int
+doselect(struct proc *p, int nd, fd_set *uin, fd_set *uou, fd_set *uex,
+    uint64_t deadline, int nowait, const sigset_t *umask, register_t *retval)
+{
+	fd_set in, ou, ex, rin, rou, rex;
+	sigset_t omask = p->p_sigmask;
+	int err = 0, n;
+
+	if (nd < 0)
+		return EINVAL;
+	if (nd > FD_SETSIZE)
+		nd = FD_SETSIZE;
+	size_t bytes = howmany(nd, NFDBITS) * sizeof(fd_mask);
+	FD_ZERO(&in);
+	FD_ZERO(&ou);
+	FD_ZERO(&ex);
+	if ((uin && (err = copyin(uin, &in, bytes))) ||
+	    (uou && (err = copyin(uou, &ou, bytes))) ||
+	    (uex && (err = copyin(uex, &ex, bytes))))
+		return err;
+	if (umask)
+		p->p_sigmask = *umask & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
+	for (;;) {
+		n = 0;
+		FD_ZERO(&rin);
+		FD_ZERO(&rou);
+		FD_ZERO(&rex);
+		for (int fd = 0; fd < nd; fd++) {
+			int ev = 0;
+			if (FD_ISSET(fd, &in))
+				ev |= POLLIN | POLLRDNORM;
+			if (FD_ISSET(fd, &ou))
+				ev |= POLLOUT | POLLWRNORM;
+			if (FD_ISSET(fd, &ex))
+				ev |= POLLPRI;
+			if (!ev)
+				continue;
+			struct file *fp = fd_getfile(p->p_fd, fd);
+			if (fp == NULL) {
+				err = EBADF;
+				goto done;
+			}
+			int r = fp->f_ops->fo_poll(fp, ev, p);
+			if ((r & (POLLIN | POLLRDNORM | POLLHUP)) &&
+			    FD_ISSET(fd, &in)) {
+				FD_SET(fd, &rin);
+				n++;
+			}
+			if ((r & (POLLOUT | POLLWRNORM | POLLERR)) &&
+			    FD_ISSET(fd, &ou)) {
+				FD_SET(fd, &rou);
+				n++;
+			}
+			if ((r & POLLPRI) && FD_ISSET(fd, &ex)) {
+				FD_SET(fd, &rex);
+				n++;
+			}
+		}
+		if (n || nowait)
+			break;
+		if ((err = pollsleep(deadline)) != 0)
+			break;
+		if (deadline && nsecuptime() >= deadline)
+			break;
+	}
+done:
+	if (err == EWOULDBLOCK)
+		err = 0;
+	if (err == ERESTART)
+		err = EINTR;
+	if (umask) {
+		if (err == EINTR) {
+			p->p_oldmask = omask;
+			p->p_flag |= P_SIGSUSPEND;
+		} else
+			p->p_sigmask = omask;
+	}
+	if (err)
+		return err;
+	if ((uin && (err = copyout(&rin, uin, bytes))) ||
+	    (uou && (err = copyout(&rou, uou, bytes))) ||
+	    (uex && (err = copyout(&rex, uex, bytes))))
+		return err;
+	retval[0] = n;
+	return 0;
+}
+
+int
+sys_select(SYSARGS)
+{
+	struct timeval tv;
+	uint64_t deadline = 0;
+	int nowait = 0, err;
+
+	if (args[4]) {
+		if ((err = copyin((void *)args[4], &tv, sizeof(tv))) != 0)
+			return err;
+		if (tv.tv_sec < 0 || tv.tv_usec < 0 || tv.tv_usec >= 1000000)
+			return EINVAL;
+		if (tv.tv_sec == 0 && tv.tv_usec == 0)
+			nowait = 1;
+		else
+			deadline = nsecuptime() + tv.tv_sec * 1000000000ULL +
+			    tv.tv_usec * 1000ULL;
+	}
+	return doselect(p, (int)args[0], (void *)args[1], (void *)args[2],
+	    (void *)args[3], deadline, nowait, NULL, retval);
+}
+
+int
+sys_pselect(SYSARGS)
+{
+	struct timespec ts;
+	sigset_t mask;
+	uint64_t deadline = 0;
+	int nowait = 0, err;
+
+	if (args[4]) {
+		if ((err = copyin((void *)args[4], &ts, sizeof(ts))) != 0)
+			return err;
+		if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000)
+			return EINVAL;
+		if (ts.tv_sec == 0 && ts.tv_nsec == 0)
+			nowait = 1;
+		else
+			deadline = nsecuptime() + ts.tv_sec * 1000000000ULL +
+			    ts.tv_nsec;
+	}
+	if (args[5] && (err = copyin((void *)args[5], &mask, sizeof(mask))))
+		return err;
+	return doselect(p, (int)args[0], (void *)args[1], (void *)args[2],
+	    (void *)args[3], deadline, nowait, args[5] ? &mask : NULL, retval);
+}

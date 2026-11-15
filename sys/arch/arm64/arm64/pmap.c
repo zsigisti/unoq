@@ -205,3 +205,139 @@ pmap_protect_kernel(void)
 	}
 	__asm volatile("dsb ish; tlbi vmalle1is; dsb ish; isb" ::: "memory");
 }
+
+/* ---------------- user pmaps ---------------- */
+
+static uint32_t	asid_gen = 1;
+static uint16_t	asid_next = 1;
+#define MAXASID	256
+
+pmap_t
+pmap_create(void)
+{
+	pmap_t pm = malloc(sizeof(*pm), M_DEVBUF, M_WAITOK | M_ZERO);
+
+	pm->pm_l1pa = uvm_page_alloc_pa(UVM_ZERO);
+	pm->pm_l1 = pa2va(pm->pm_l1pa);
+	pm->pm_refs = 1;
+	return pm;
+}
+
+/* Free table pages (not the mapped frames: uvm owns those). */
+void
+pmap_destroy(pmap_t pm)
+{
+	if (--pm->pm_refs > 0)
+		return;
+	for (int i1 = 0; i1 < Ln_ENTRIES; i1++) {
+		uint64_t e1 = pm->pm_l1[i1];
+		if ((e1 & ATTR_DESCR_MASK) != L1_TABLE)
+			continue;
+		uint64_t *l2 = pa2va(e1 & ATTR_ADDR_MASK);
+		for (int i2 = 0; i2 < Ln_ENTRIES; i2++)
+			if ((l2[i2] & ATTR_DESCR_MASK) == L2_TABLE)
+				uvm_page_free_pa(l2[i2] & ATTR_ADDR_MASK);
+		uvm_page_free_pa(e1 & ATTR_ADDR_MASK);
+	}
+	uvm_page_free_pa(pm->pm_l1pa);
+	if (pm->pm_asid_gen == asid_gen)
+		pmap_tlb_flush_asid(pm);
+	free(pm, M_DEVBUF, sizeof(*pm));
+}
+
+uint64_t *
+pmap_pte(pmap_t pm, vaddr_t va)
+{
+	uint64_t *pte = pte_walk(pm->pm_l1, va, 0);
+	if (pte && (*pte & ATTR_DESCR_MASK) != L3_PAGE)
+		return NULL;
+	return pte;
+}
+
+int
+pmap_enter(pmap_t pm, vaddr_t va, paddr_t pa, int prot, int flags)
+{
+	uint64_t *pte = pte_walk(pm->pm_l1, va, 1);
+	uint64_t old = *pte, e = pa | pte_attr(prot, PMAP_CACHE_WB, 1);
+
+	if (flags & PMAP_COW)
+		e = (e & ~ATTR_AP_MASK) | ATTR_AP_URO | ATTR_SW_COW;
+	if (!(old & 1))
+		pm->pm_resident++;
+	*pte = e;
+	dsb_ish();
+	if (old & 1)
+		pmap_tlb_flush_va(pm, va);
+	if (prot & PROT_EXEC) {
+		/* I/D coherence for freshly written code */
+		vaddr_t k = PHYS_TO_DMAP(pa);
+		dcache_wb_poc(k, PAGE_SIZE);
+		__asm volatile("ic ialluis; dsb ish; isb" ::: "memory");
+	}
+	return 0;
+}
+
+void
+pmap_remove(pmap_t pm, vaddr_t sva, vaddr_t eva)
+{
+	for (vaddr_t va = sva; va < eva; va += PAGE_SIZE) {
+		uint64_t *pte = pte_walk(pm->pm_l1, va, 0);
+		if (pte == NULL) {
+			/* skip to next L2 boundary */
+			va = (va | L2_OFFSET);
+			continue;
+		}
+		if (*pte & 1) {
+			*pte = 0;
+			pm->pm_resident--;
+			dsb_ish();
+			pmap_tlb_flush_va(pm, va);
+		}
+	}
+}
+
+int
+pmap_extract(pmap_t pm, vaddr_t va, paddr_t *pa)
+{
+	uint64_t *pte = pmap_pte(pm, va);
+
+	if (pte == NULL || !(*pte & 1))
+		return 0;
+	*pa = (*pte & ATTR_ADDR_MASK) | (va & PAGE_MASK);
+	return 1;
+}
+
+void
+pmap_tlb_flush_va(pmap_t pm, vaddr_t va)
+{
+	uint64_t arg = ((uint64_t)pm->pm_asid << 48) | (va >> 12);
+	__asm volatile("dsb ishst; tlbi vae1is, %0; dsb ish; isb"
+	    :: "r"(arg) : "memory");
+}
+
+void
+pmap_tlb_flush_asid(pmap_t pm)
+{
+	uint64_t arg = (uint64_t)pm->pm_asid << 48;
+	__asm volatile("dsb ishst; tlbi aside1is, %0; dsb ish; isb"
+	    :: "r"(arg) : "memory");
+}
+
+void
+pmap_activate(pmap_t pm)
+{
+	if (pm->pm_asid_gen != asid_gen) {
+		if (asid_next >= MAXASID) {
+			/* new generation: everyone gets a fresh ASID */
+			asid_gen++;
+			asid_next = 1;
+			__asm volatile("dsb ishst; tlbi vmalle1is; dsb ish; isb"
+			    ::: "memory");
+		}
+		pm->pm_asid = asid_next++;
+		pm->pm_asid_gen = asid_gen;
+	}
+	WRITE_SPECIALREG(ttbr0_el1, pm->pm_l1pa | ((uint64_t)pm->pm_asid << 48));
+	WRITE_SPECIALREG(tcr_el1, READ_SPECIALREG(tcr_el1) & ~(1ULL << 7));
+	isb();
+}

@@ -132,3 +132,17 @@ initarm(paddr_t bi_pa)
 
 	main();
 }
+
+void
+ipi_handler(int ipi, struct trapframe *tf)
+{
+	switch (ipi) {
+	case IPI_RESCHED:
+		curcpu()->ci_want_resched = 1;
+		break;
+	case IPI_HALT:
+		intr_disable();
+		for (;;)
+			wfi();
+	}
+}

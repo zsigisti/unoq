@@ -1,0 +1,427 @@
+/*
+ * execve(): static ELF64 executables (ET_EXEC, or ET_DYN static-PIE
+ * loaded at ET_DYN_BASE) and #! scripts.
+ */
+#include <sys/systm.h>
+#include <sys/malloc.h>
+#include <sys/proc.h>
+#include <sys/file.h>
+#include <sys/filedesc.h>
+#include <sys/vnode.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <sys/exec_elf.h>
+#include <sys/uio.h>
+#include <sys/syslimits.h>
+#include <sys/unistd.h>
+#include <machine/cpu.h>
+#include <machine/cpufunc.h>
+#include <uvm/uvm_extern.h>
+
+#define ET_DYN_BASE	0x0000000001000000UL
+#define ARGBUF_SIZE	(256 * 1024)
+
+struct execargs {
+	char	*buf;		/* argv strings then envp strings */
+	size_t	 used;
+	int	 argc, envc;
+};
+
+static int
+args_add(struct execargs *ea, const char *s, int user)
+{
+	size_t done;
+	int err;
+
+	if (user) {
+		err = copyinstr(s, ea->buf + ea->used, ARGBUF_SIZE - ea->used,
+		    &done);
+		if (err == ENAMETOOLONG)
+			return E2BIG;
+		if (err)
+			return err;
+	} else {
+		done = strlen(s) + 1;
+		if (done > ARGBUF_SIZE - ea->used)
+			return E2BIG;
+		memcpy(ea->buf + ea->used, s, done);
+	}
+	ea->used += done;
+	return 0;
+}
+
+static int
+args_copyin(struct execargs *ea, char *const *uv, int *count)
+{
+	char *s;
+	int err;
+
+	*count = 0;
+	if (uv == NULL)
+		return 0;
+	for (;;) {
+		if ((err = copyin(&uv[*count], &s, sizeof(s))) != 0)
+			return err;
+		if (s == NULL)
+			return 0;
+		if ((err = args_add(ea, s, 1)) != 0)
+			return err;
+		(*count)++;
+	}
+}
+
+/* Skip n strings from p. */
+static char *
+skipstr(char *p, int n)
+{
+	while (n--)
+		p += strlen(p) + 1;
+	return p;
+}
+
+/* Insert interpreter (and optional argument) in front of argv. */
+static int
+args_shebang(struct execargs *ea, const char *interp, const char *iarg,
+    const char *path)
+{
+	char *old = ea->buf, *nb = malloc(ARGBUF_SIZE, M_TEMP, M_WAITOK);
+	struct execargs n = { nb, 0, 0, ea->envc };
+	char *rest;
+	int err;
+
+	if ((err = args_add(&n, interp, 0)) != 0)
+		goto bad;
+	n.argc++;
+	if (iarg && *iarg) {
+		if ((err = args_add(&n, iarg, 0)) != 0)
+			goto bad;
+		n.argc++;
+	}
+	if ((err = args_add(&n, path, 0)) != 0)
+		goto bad;
+	n.argc++;
+	/* old argv[0] is replaced by the script path */
+	rest = ea->argc > 0 ? skipstr(old, 1) : old;
+	size_t restlen = ea->used - (rest - old);
+	if (restlen > ARGBUF_SIZE - n.used) {
+		err = E2BIG;
+		goto bad;
+	}
+	memcpy(nb + n.used, rest, restlen);
+	n.used += restlen;
+	n.argc += ea->argc > 0 ? ea->argc - 1 : 0;
+	free(old, M_TEMP, ARGBUF_SIZE);
+	*ea = n;
+	return 0;
+bad:
+	free(nb, M_TEMP, ARGBUF_SIZE);
+	return err;
+}
+
+static int
+elf_check(Elf64_Ehdr *eh)
+{
+	if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 ||
+	    eh->e_ident[EI_CLASS] != ELFCLASS64 ||
+	    eh->e_ident[EI_DATA] != ELFDATA2LSB ||
+	    eh->e_machine != EM_AARCH64 ||
+	    (eh->e_type != ET_EXEC && eh->e_type != ET_DYN) ||
+	    eh->e_phentsize != sizeof(Elf64_Phdr) ||
+	    eh->e_phnum == 0 || eh->e_phnum > 64)
+		return ENOEXEC;
+	return 0;
+}
+
+struct loadinfo {
+	vaddr_t	entry, phdr, base, dataend;
+	int	phnum;
+};
+
+static int
+elf_load(struct vmspace *vm, struct vnode *vp, Elf64_Ehdr *eh,
+    struct loadinfo *li)
+{
+	Elf64_Phdr *ph;
+	size_t phsz = eh->e_phnum * sizeof(Elf64_Phdr);
+	vaddr_t base = eh->e_type == ET_DYN ? ET_DYN_BASE : 0, lastend = 0;
+	int err;
+
+	ph = malloc(phsz, M_TEMP, M_WAITOK);
+	if ((err = vn_rdwr(UIO_READ, vp, ph, phsz, eh->e_phoff, NULL)) != 0)
+		goto out;
+
+	li->base = base;
+	li->entry = eh->e_entry + base;
+	li->phnum = eh->e_phnum;
+	li->phdr = 0;
+	li->dataend = 0;
+	for (int i = 0; i < eh->e_phnum; i++) {
+		if (ph[i].p_type == PT_INTERP) {
+			err = ENOEXEC;	/* dynamic linking: not yet */
+			goto out;
+		}
+		if (ph[i].p_type == PT_PHDR)
+			li->phdr = ph[i].p_vaddr + base;
+	}
+	for (int i = 0; i < eh->e_phnum; i++) {
+		Elf64_Phdr *p = &ph[i];
+		vaddr_t va, end;
+		off_t off, filesz;
+		int prot = 0;
+
+		if (p->p_type != PT_LOAD || p->p_memsz == 0)
+			continue;
+		if ((p->p_vaddr - p->p_offset) & PAGE_MASK ||
+		    p->p_filesz > p->p_memsz) {
+			err = ENOEXEC;
+			goto out;
+		}
+		if (p->p_flags & PF_R)
+			prot |= PROT_READ;
+		if (p->p_flags & PF_W)
+			prot |= PROT_WRITE;
+		if (p->p_flags & PF_X)
+			prot |= PROT_EXEC;
+		va = trunc_page(p->p_vaddr + base);
+		end = round_page(p->p_vaddr + base + p->p_memsz);
+		off = p->p_offset - ((p->p_vaddr + base) - va);
+		filesz = p->p_filesz + ((p->p_vaddr + base) - va);
+		if (va < lastend) {
+			/* shares a page with the previous segment */
+			off += lastend - va;
+			filesz -= lastend - va;
+			va = lastend;
+			if (filesz < 0)
+				filesz = 0;
+		}
+		if (va < VM_MIN_ADDRESS || end > MMAP_BASE) {
+			err = ENOEXEC;
+			goto out;
+		}
+		if (end > va && (err = uvm_map(vm, &va, end - va, prot, 0,
+		    filesz ? vp : NULL, off, filesz, 1)) != 0)
+			goto out;
+		if (end > lastend)
+			lastend = end;
+		if (li->phdr == 0 && p->p_offset <= eh->e_phoff &&
+		    eh->e_phoff + phsz <= p->p_offset + p->p_filesz)
+			li->phdr = p->p_vaddr + base + (eh->e_phoff -
+			    p->p_offset);
+		if (end > li->dataend)
+			li->dataend = end;
+	}
+out:
+	free(ph, M_TEMP, phsz);
+	return err;
+}
+
+/* Build argc/argv/envp/auxv at the top of the new stack. */
+static int
+copyargs(struct proc *p, struct execargs *ea, struct loadinfo *li,
+    const char *execpath, vaddr_t *spp)
+{
+	vaddr_t top = USRSTACK, strs, sp;
+	size_t pathlen = strlen(execpath) + 1;
+	int nptr = 1 + ea->argc + 1 + ea->envc + 1;
+	uint64_t aux[] = {
+		AUX_phdr, li->phdr, AUX_phent, sizeof(Elf64_Phdr),
+		AUX_phnum, li->phnum, AUX_pagesz, PAGE_SIZE,
+		AUX_base, 0, AUX_flags, 0, AUX_entry, li->entry,
+		AUX_sun_uid, p->p_ucred->cr_uid, AUX_sun_ruid, p->p_ucred->cr_ruid,
+		AUX_sun_gid, p->p_ucred->cr_gid, AUX_sun_rgid, p->p_ucred->cr_rgid,
+		AUX_openbsd_execpath, 0,
+		AUX_null, 0,
+	};
+	uint64_t *vec;
+	char *s;
+	int err, i;
+
+	strs = top - roundup(ea->used + pathlen, 16);
+	sp = strs - (nptr * 8 + sizeof(aux));
+	sp &= ~15UL;
+	if (top - sp > MAXSSIZ / 2)
+		return E2BIG;
+
+	if ((err = copyout(ea->buf, (void *)strs, ea->used)) != 0)
+		return err;
+	if ((err = copyout(execpath, (void *)(strs + ea->used), pathlen)) != 0)
+		return err;
+	aux[nitems(aux) - 3] = strs + ea->used;	/* execpath */
+
+	vec = malloc(nptr * 8 + sizeof(aux), M_TEMP, M_WAITOK);
+	vec[0] = ea->argc;
+	s = ea->buf;
+	for (i = 0; i < ea->argc; i++) {
+		vec[1 + i] = strs + (s - ea->buf);
+		s += strlen(s) + 1;
+	}
+	vec[1 + ea->argc] = 0;
+	for (i = 0; i < ea->envc; i++) {
+		vec[2 + ea->argc + i] = strs + (s - ea->buf);
+		s += strlen(s) + 1;
+	}
+	vec[2 + ea->argc + ea->envc] = 0;
+	memcpy(&vec[nptr], aux, sizeof(aux));
+	err = copyout(vec, (void *)sp, nptr * 8 + sizeof(aux));
+	free(vec, M_TEMP, 0);
+	*spp = sp;
+	return err;
+}
+
+int
+sys_execve(struct proc *p, uint64_t *args, register_t *retval)
+{
+	char *path = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+	char *hdr = malloc(PAGE_SIZE, M_TEMP, M_WAITOK);
+	struct execargs ea = { malloc(ARGBUF_SIZE, M_TEMP, M_WAITOK), 0, 0, 0 };
+	struct nameidata nd;
+	struct vnode *vp = NULL;
+	struct vmspace *vm = NULL, *oldvm;
+	struct loadinfo li;
+	struct vattr va;
+	vaddr_t sp, va_stack;
+	size_t resid;
+	int err, depth = 0, argc0;
+
+	if ((err = copyinstr((void *)args[0], path, MAXPATHLEN, NULL)) != 0)
+		goto bad;
+	if ((err = args_copyin(&ea, (char *const *)args[1], &ea.argc)) != 0)
+		goto bad;
+	argc0 = ea.argc;
+	if ((err = args_copyin(&ea, (char *const *)args[2], &ea.envc)) != 0)
+		goto bad;
+	(void)argc0;
+
+again:
+	ndinit(&nd, LOOKUP, FOLLOW, p, AT_FDCWD, path);
+	if ((err = namei(&nd)) != 0)
+		goto bad;
+	vp = nd.ni_vp;
+	nd.ni_vp = NULL;
+	if (vp->v_type != VREG) {
+		err = EACCES;
+		goto bad;
+	}
+	if ((err = vn_access(vp, X_OK, p->p_ucred)) != 0)
+		goto bad;
+	if ((err = VOP(vp, getattr)(vp, &va)) != 0)
+		goto bad;
+	memset(hdr, 0, PAGE_SIZE);
+	if ((err = vn_rdwr(UIO_READ, vp, hdr, PAGE_SIZE, 0, &resid)) != 0)
+		goto bad;
+
+	if (hdr[0] == '#' && hdr[1] == '!') {
+		char *ip, *ia = NULL, *e;
+		if (++depth > 2) {
+			err = ELOOP;
+			goto bad;
+		}
+		hdr[PAGE_SIZE - 1] = 0;
+		for (e = hdr + 2; *e && *e != '\n'; e++)
+			;
+		*e = 0;
+		for (ip = hdr + 2; *ip == ' ' || *ip == '\t'; ip++)
+			;
+		for (e = ip; *e && *e != ' ' && *e != '\t'; e++)
+			;
+		if (*e) {
+			*e++ = 0;
+			while (*e == ' ' || *e == '\t')
+				e++;
+			if (*e) {
+				ia = e;
+				/* strip trailing blanks */
+				char *t = ia + strlen(ia);
+				while (t > ia && (t[-1] == ' ' || t[-1] == '\t'))
+					*--t = 0;
+			}
+		}
+		if (*ip == 0) {
+			err = ENOEXEC;
+			goto bad;
+		}
+		char interp[MAXPATHLEN], iarg[256] = "";
+		strlcpy(interp, ip, sizeof(interp));
+		if (ia)
+			strlcpy(iarg, ia, sizeof(iarg));
+		if ((err = args_shebang(&ea, interp, iarg, path)) != 0)
+			goto bad;
+		strlcpy(path, interp, MAXPATHLEN);
+		vrele(vp);
+		vp = NULL;
+		goto again;
+	}
+
+	if ((err = elf_check((Elf64_Ehdr *)hdr)) != 0)
+		goto bad;
+
+	/* ---- point of no return is after the new image is built ---- */
+	vm = uvmspace_alloc();
+	if ((err = elf_load(vm, vp, (Elf64_Ehdr *)hdr, &li)) != 0)
+		goto bad;
+	va_stack = USRSTACK - MAXSSIZ;
+	if ((err = uvm_map(vm, &va_stack, MAXSSIZ, PROT_READ | PROT_WRITE,
+	    ME_STACK, NULL, 0, 0, 1)) != 0)
+		goto bad;
+	vm->vm_daddr = vm->vm_dend = round_page(li.dataend);
+	p->p_sigcode = uvm_sigcode_map(vm);
+
+	oldvm = p->p_vmspace;
+	p->p_vmspace = vm;
+	pmap_activate(vm->vm_pmap);
+	if ((err = copyargs(p, &ea, &li, path, &sp)) != 0) {
+		/* can't fail cleanly any more: back out */
+		p->p_vmspace = oldvm;
+		pmap_activate(oldvm->vm_pmap);
+		goto bad;
+	}
+	vm = NULL;
+	uvmspace_free(oldvm);
+
+	/* setuid/setgid */
+	if ((va.va_mode & (S_ISUID | S_ISGID)) &&
+	    !(p->p_flag & P_TRACED)) {
+		struct ucred *cr = crdup(p->p_ucred);
+		if (va.va_mode & S_ISUID)
+			cr->cr_uid = va.va_uid;
+		if (va.va_mode & S_ISGID)
+			cr->cr_gid = va.va_gid;
+		crfree(p->p_ucred);
+		p->p_ucred = cr;
+		p->p_flag |= P_SUGID;
+	}
+	p->p_ucred->cr_svuid = p->p_ucred->cr_uid;
+	p->p_ucred->cr_svgid = p->p_ucred->cr_gid;
+
+	fdcloseexec(p);
+	execsigs(p);
+	{
+		const char *b = strrchr(path, '/');
+		strlcpy(p->p_comm, b ? b + 1 : path, sizeof(p->p_comm));
+		strlcpy(p->p_execpath, path, sizeof(p->p_execpath));
+	}
+	if (p->p_textvp)
+		vrele(p->p_textvp);
+	p->p_textvp = vp;
+	vp = NULL;
+	p->p_flag |= P_EXEC;
+	if (p->p_pptr && (p->p_pptr->p_flag & P_PPWAIT)) {
+		p->p_pptr->p_flag &= ~P_PPWAIT;
+		wakeup(p->p_pptr);
+	}
+	cpu_exec_setregs(p, li.entry, sp);
+	free(path, M_TEMP, MAXPATHLEN);
+	free(hdr, M_TEMP, PAGE_SIZE);
+	free(ea.buf, M_TEMP, ARGBUF_SIZE);
+	return EJUSTRETURN;
+
+bad:
+	if (vm)
+		uvmspace_free(vm);
+	if (vp)
+		vrele(vp);
+	free(path, M_TEMP, MAXPATHLEN);
+	free(hdr, M_TEMP, PAGE_SIZE);
+	free(ea.buf, M_TEMP, ARGBUF_SIZE);
+	return err;
+}

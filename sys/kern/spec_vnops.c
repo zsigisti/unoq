@@ -1,0 +1,298 @@
+/* Character devices: vnodes that dispatch to a cdevsw. */
+#include <sys/systm.h>
+#include <sys/proc.h>
+#include <sys/vnode.h>
+#include <sys/conf.h>
+#include <sys/uio.h>
+#include <sys/tty.h>
+#include <sys/poll.h>
+#include <sys/fcntl.h>
+#include <sys/stat.h>
+#include <machine/cpu.h>
+
+const struct cdevsw *cdevsw[NCDEV];
+
+void
+cdev_register(int maj, const struct cdevsw *sw)
+{
+	if (maj >= 0 && maj < NCDEV)
+		cdevsw[maj] = sw;
+}
+
+static const struct cdevsw *
+sw_of(struct vnode *vp)
+{
+	unsigned m = major(vp->v_rdev);
+	return m < NCDEV ? cdevsw[m] : NULL;
+}
+
+static int
+spec_open(struct vnode *vp, int mode, struct proc *p)
+{
+	const struct cdevsw *sw = sw_of(vp);
+
+	if (vp->v_type != VCHR)
+		return ENXIO;
+	if (sw == NULL)
+		return ENXIO;
+	return sw->d_open ? sw->d_open(vp->v_rdev, mode, p) : 0;
+}
+
+static int
+spec_close(struct vnode *vp, int fflag, struct proc *p)
+{
+	const struct cdevsw *sw = sw_of(vp);
+	return sw && sw->d_close ? sw->d_close(vp->v_rdev, fflag, p) : 0;
+}
+
+static int
+spec_read(struct vnode *vp, struct uio *uio, int ioflag)
+{
+	const struct cdevsw *sw = sw_of(vp);
+	return sw && sw->d_read ? sw->d_read(vp->v_rdev, uio, ioflag) : ENXIO;
+}
+
+static int
+spec_write(struct vnode *vp, struct uio *uio, int ioflag)
+{
+	const struct cdevsw *sw = sw_of(vp);
+	return sw && sw->d_write ? sw->d_write(vp->v_rdev, uio, ioflag) : ENXIO;
+}
+
+static int
+spec_ioctl(struct vnode *vp, u_long cmd, void *data, int fflag, struct proc *p)
+{
+	const struct cdevsw *sw = sw_of(vp);
+	return sw && sw->d_ioctl ? sw->d_ioctl(vp->v_rdev, cmd, data, fflag, p) :
+	    ENOTTY;
+}
+
+static int
+spec_poll(struct vnode *vp, int events, struct proc *p)
+{
+	const struct cdevsw *sw = sw_of(vp);
+	if (sw && sw->d_poll)
+		return sw->d_poll(vp->v_rdev, events, p);
+	return events & (POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM);
+}
+
+static int
+spec_fsync(struct vnode *vp)
+{
+	return 0;
+}
+
+int	tmpfs_spec_getattr(struct vnode *, struct vattr *);
+int	tmpfs_spec_setattr(struct vnode *, struct vattr *);
+void	tmpfs_spec_inactive(struct vnode *);
+
+const struct vops spec_vops = {
+	.vop_open = spec_open,
+	.vop_close = spec_close,
+	.vop_read = spec_read,
+	.vop_write = spec_write,
+	.vop_ioctl = spec_ioctl,
+	.vop_poll = spec_poll,
+	.vop_fsync = spec_fsync,
+	.vop_getattr = tmpfs_spec_getattr,
+	.vop_setattr = tmpfs_spec_setattr,
+	.vop_inactive = tmpfs_spec_inactive,
+};
+
+/* ---------------- console tty ---------------- */
+
+static struct tty constty_s;
+struct tty *constty = &constty_s;
+
+static void
+cons_oproc(struct tty *tp, int c)
+{
+	(void)tp;
+	cnputc_tty(c);
+}
+
+void
+uart_rxchar(int c)
+{
+	tty_rint(constty, c);
+}
+
+static int
+cons_open(dev_t dev, int flags, struct proc *p)
+{
+	return ttyopen(constty, p, flags);
+}
+
+static int
+cons_close(dev_t dev, int flags, struct proc *p)
+{
+	return ttyclose(constty, p);
+}
+
+static int
+cons_read(dev_t dev, struct uio *uio, int ioflag)
+{
+	return ttread(constty, uio, ioflag);
+}
+
+static int
+cons_write(dev_t dev, struct uio *uio, int ioflag)
+{
+	return ttwrite(constty, uio, ioflag);
+}
+
+static int
+cons_ioctl(dev_t dev, u_long cmd, void *data, int fflag, struct proc *p)
+{
+	return ttioctl(constty, cmd, data, fflag, p);
+}
+
+static int
+cons_poll(dev_t dev, int events, struct proc *p)
+{
+	return ttpoll(constty, events, p);
+}
+
+static struct tty *
+cons_tty(dev_t dev)
+{
+	return constty;
+}
+
+static const struct cdevsw cons_sw = {
+	"cons", cons_open, cons_close, cons_read, cons_write, cons_ioctl,
+	cons_poll, cons_tty
+};
+
+/* ---------------- /dev/tty: the controlling terminal ---------------- */
+
+static struct tty *
+ctty(struct proc *p)
+{
+	if (!(p->p_flag & P_CONTROLT) || p->p_pgrp == NULL)
+		return NULL;
+	return p->p_pgrp->pg_session->s_ttyp;
+}
+
+static int
+ctty_open(dev_t dev, int flags, struct proc *p)
+{
+	return ctty(p) ? 0 : ENXIO;
+}
+
+static int
+ctty_read(dev_t dev, struct uio *uio, int ioflag)
+{
+	struct tty *tp = ctty(curproc);
+	return tp ? ttread(tp, uio, ioflag) : EIO;
+}
+
+static int
+ctty_write(dev_t dev, struct uio *uio, int ioflag)
+{
+	struct tty *tp = ctty(curproc);
+	return tp ? ttwrite(tp, uio, ioflag) : EIO;
+}
+
+static int
+ctty_ioctl(dev_t dev, u_long cmd, void *data, int fflag, struct proc *p)
+{
+	struct tty *tp = ctty(p);
+	if (tp == NULL)
+		return EIO;
+	if (cmd == TIOCSCTTY)
+		return EINVAL;
+	return ttioctl(tp, cmd, data, fflag, p);
+}
+
+static int
+ctty_poll(dev_t dev, int events, struct proc *p)
+{
+	struct tty *tp = ctty(p);
+	return tp ? ttpoll(tp, events, p) : POLLERR;
+}
+
+static const struct cdevsw ctty_sw = {
+	"ctty", ctty_open, NULL, ctty_read, ctty_write, ctty_ioctl, ctty_poll,
+	NULL
+};
+
+/* ---------------- /dev/null, /dev/zero ---------------- */
+
+static int
+mem_read(dev_t dev, struct uio *uio, int ioflag)
+{
+	static const char zeros[512];
+
+	if (minor(dev) == 2)
+		return 0;
+	while (uio->uio_resid > 0) {
+		int err = uiomove((void *)zeros, MIN(sizeof(zeros),
+		    uio->uio_resid), uio);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
+static int
+mem_write(dev_t dev, struct uio *uio, int ioflag)
+{
+	uio->uio_offset += uio->uio_resid;
+	uio->uio_resid = 0;
+	return 0;
+}
+
+static const struct cdevsw mem_sw = {
+	"mem", NULL, NULL, mem_read, mem_write, NULL, NULL, NULL
+};
+
+/* ---------------- /dev/random ---------------- */
+
+void	arc4random_buf(void *, size_t);
+
+static int
+rnd_read(dev_t dev, struct uio *uio, int ioflag)
+{
+	char buf[256];
+
+	while (uio->uio_resid > 0) {
+		size_t n = MIN(sizeof(buf), uio->uio_resid);
+		arc4random_buf(buf, n);
+		int err = uiomove(buf, n, uio);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
+void	rnd_add_entropy(const void *, size_t);
+
+static int
+rnd_write(dev_t dev, struct uio *uio, int ioflag)
+{
+	char buf[256];
+
+	while (uio->uio_resid > 0) {
+		size_t n = MIN(sizeof(buf), uio->uio_resid);
+		int err = uiomove(buf, n, uio);
+		if (err)
+			return err;
+		rnd_add_entropy(buf, n);
+	}
+	return 0;
+}
+
+static const struct cdevsw rnd_sw = {
+	"random", NULL, NULL, rnd_read, rnd_write, NULL, NULL, NULL
+};
+
+void
+cdev_init(void)
+{
+	tty_init(constty, "console", cons_oproc);
+	cdev_register(CDEV_CONS, &cons_sw);
+	cdev_register(CDEV_CTTY, &ctty_sw);
+	cdev_register(CDEV_MEM, &mem_sw);
+	cdev_register(CDEV_RANDOM, &rnd_sw);
+}
