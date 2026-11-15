@@ -63,8 +63,15 @@ hardclock(struct trapframe *tf)
 		}
 		/* in the tick, so it fires even if threads never run again */
 		if (autoreboot_tick && ticks >= autoreboot_tick) {
+			extern unsigned agtimer_virt_irqs, agtimer_phys_irqs,
+			    agtimer_soft_ticks;
+			void gic_dump(void);
 			printf("\nautoreboot: %llu s elapsed, resetting\n",
 			    autoreboot_tick / hz);
+			printf("ticks: virt irq %u, phys irq %u, polled %u\n",
+			    agtimer_virt_irqs, agtimer_phys_irqs,
+			    agtimer_soft_ticks);
+			gic_dump();
 			cpu_reset();
 		}
 		if (next_alarm && ticks >= next_alarm)

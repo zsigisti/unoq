@@ -16,6 +16,9 @@
 
 #define QUANTUM		5		/* ticks */
 
+int	agtimer_poll(void);
+void	led_rgb(int, int, int);
+
 struct spinlock		sched_lock;
 static TAILQ_HEAD(, proc) runq = TAILQ_HEAD_INITIALIZER(runq);
 static TAILQ_HEAD(, proc) sleepq = TAILQ_HEAD_INITIALIZER(sleepq);
@@ -347,6 +350,16 @@ sched_idle(void)
 			continue;
 		}
 		spin_unlock(&sched_lock);
+		if (ci->ci_cpuid == 0 && agtimer_poll()) {
+			/* no timer interrupt: cannot sleep in wfi */
+			static int shown;
+			if (!shown) {
+				shown = 1;
+				led_rgb(1, 1, 0);	/* yellow */
+			}
+			ci->ci_want_resched = 0;
+			continue;
+		}
 		if (!ci->ci_want_resched)
 			wfi();
 		ci->ci_want_resched = 0;

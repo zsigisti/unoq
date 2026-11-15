@@ -276,3 +276,29 @@ intr_stats(char *buf, size_t len)
 			    ihs[i].count, ihs[i].name ? ihs[i].name : "?");
 	return o < len ? o : len;
 }
+
+/* Diagnostic: the GIC and timer state as this CPU sees it. */
+void
+gic_dump(void)
+{
+	vaddr_t r = gicr[cpu_number()];
+	uint64_t pmr, grpen, sre, ctl, pctl;
+
+	__asm volatile("mrs %0, S3_0_C4_C6_0" : "=r"(pmr));
+	__asm volatile("mrs %0, S3_0_C12_C12_7" : "=r"(grpen));
+	__asm volatile("mrs %0, S3_0_C12_C12_5" : "=r"(sre));
+	ctl = READ_SPECIALREG(cntv_ctl_el0);
+	pctl = READ_SPECIALREG(cntp_ctl_el0);
+	printf("gic: gicd_ctlr %#x gicr_waker %#x\n",
+	    mmio_read32(gicd + GICD_CTLR), mmio_read32(r + GICR_WAKER));
+	printf("gic: ppi group %#x enable %#x pending %#x active %#x\n",
+	    mmio_read32(r + GICR_IGROUPR0), mmio_read32(r + GICR_ISENABLER0),
+	    mmio_read32(r + GICR_SGI + 0x200), mmio_read32(r + GICR_SGI + 0x300));
+	printf("gic: prio[16..19] %#x prio[24..27] %#x icfgr1 %#x\n",
+	    mmio_read32(r + GICR_IPRIORITYR(16)),
+	    mmio_read32(r + GICR_IPRIORITYR(24)), mmio_read32(r + GICR_ICFGR1));
+	printf("gic: icc_pmr %#llx igrpen1 %#llx sre %#llx daif %#llx\n",
+	    pmr, grpen, sre, READ_SPECIALREG(daif));
+	printf("timer: cntv_ctl %#llx cntp_ctl %#llx currentel %#llx\n", ctl,
+	    pctl, READ_SPECIALREG(CurrentEL) >> 2);
+}
