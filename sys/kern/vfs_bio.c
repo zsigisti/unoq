@@ -281,6 +281,30 @@ binval(dev_t dev)
 			bp->b_flags |= B_INVAL;
 }
 
+/*
+ * Forget cached data for a freed extent, dirty or not, so a stale
+ * write-back can never land on a block that has been reallocated.
+ */
+void
+bdiscard(dev_t dev, daddr_t blkno, size_t size)
+{
+	daddr_t end = blkno + (daddr_t)(size / DEV_BSIZE);
+	struct buf *bp;
+
+	TAILQ_FOREACH(bp, &freelist, b_lru) {
+		if (bp->b_dev != dev || (bp->b_flags & B_INVAL))
+			continue;
+		daddr_t bend = bp->b_blkno + (daddr_t)(bp->b_bcount / DEV_BSIZE);
+		if (bp->b_blkno < end && bend > blkno) {
+			if (bp->b_flags & B_DELWRI) {
+				bp->b_flags &= ~B_DELWRI;
+				ndirty--;
+			}
+			bp->b_flags |= B_INVAL;
+		}
+	}
+}
+
 void
 bufsync(void)
 {

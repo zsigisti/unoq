@@ -1222,6 +1222,8 @@ fill_statfs(struct mount *mp, struct statfs *sf)
 	strlcpy(sf->f_mntonname, mp->mnt_on, sizeof(sf->f_mntonname));
 	strlcpy(sf->f_mntfromname, mp->mnt_from, sizeof(sf->f_mntfromname));
 	strlcpy(sf->f_mntfromspec, mp->mnt_from, sizeof(sf->f_mntfromspec));
+	if (mp->mnt_statfs)
+		mp->mnt_statfs(mp, sf);	/* real numbers from the fs */
 }
 
 static int
