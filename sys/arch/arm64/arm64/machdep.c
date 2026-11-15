@@ -22,6 +22,8 @@ static int	panic_reboot = -1;	/* -1: default (reboot if no UART) */
 void	psci_init(void);
 void	agtimer_init(void);
 void	main(void);
+void	led_init(void);
+void	led_panic(void);
 extern char _end[];
 
 /* key=value lookup in the boot command line */
@@ -95,6 +97,7 @@ reserve_fdt_memory(void)
 void
 panic_halt(void)
 {
+	led_panic();
 	if (panic_reboot) {
 		printf("rebooting in 5 seconds\n");
 		delay(5000000);
@@ -125,6 +128,7 @@ initarm(paddr_t bi_pa)
 	if (bi->bi_fdt_pa)
 		fdt_init((void *)PHYS_TO_DMAP(bi->bi_fdt_pa));
 	console_init();
+	led_init();
 
 	printf("\n%s booting on ", "unoq");
 	{
