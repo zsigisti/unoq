@@ -32,7 +32,7 @@ ln -sf ksh $R/bin/sh
 
 BIN="cat chmod cp date dd df echo expr hostname kill ln ls mkdir mv ps pwd
     rm rmdir sleep stty sync test"
-SBIN="dmesg reboot mount"
+SBIN="dmesg reboot mount umount disklabel fdisk newfs fsck fsck_ffs mount_ffs dumpfs"
 USBIN="pwd_mkdb"
 UBIN="login su w mg top tput basename cmp cut diff dirname du env false find grep head hexdump id
     nice printf readlink sed seq sort stat tail tee time touch tr true
