@@ -6,4 +6,6 @@ hostname unoq
 umask 077
 pwd_mkdb -p /etc/master.passwd 2>/dev/null
 umask 022
+# vi(1) crash recovery area, as OpenBSD's rc creates it
+mkdir -p /tmp/vi.recover && chmod 1777 /tmp/vi.recover
 echo "rc: $(uname -sr) up, $(date)"
