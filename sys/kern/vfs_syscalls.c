@@ -1285,3 +1285,11 @@ sys_getfsstat(SYSARGS)
 	retval[0] = ubuf ? MIN(n, room) : n;
 	return 0;
 }
+
+/* OpenBSD's open for pledge-whitelisted system files; no pledge here. */
+int
+sys___pledge_open(SYSARGS)
+{
+	return do_open(p, AT_FDCWD, (void *)args[0], (int)args[1],
+	    (mode_t)args[2], retval);
+}
