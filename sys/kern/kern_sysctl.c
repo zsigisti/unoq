@@ -134,6 +134,12 @@ sys_sysctl(SYSARGS)
 			break;
 		}
 		switch (mib[1]) {
+		case 23:	/* KERN_MAXPARTITIONS */
+			err = out_int(uold, &oldlen, 16);
+			break;
+		case 24:	/* KERN_RAWPARTITION */
+			err = out_int(uold, &oldlen, 2);	/* 'c' */
+			break;
 		case 46:	/* KERN_FSCALE */
 			err = out_int(uold, &oldlen, 2048);
 			break;
