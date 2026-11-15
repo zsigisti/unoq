@@ -78,7 +78,13 @@ agtimer_poll(void)
 	static int warned;
 	uint64_t now = READ_SPECIALREG(cntvct_el0);
 
-	if (interval == 0 || now - last_tick_cnt < 3 * interval)
+	/*
+	 * Only a machine whose timer interrupt never arrived (as on the
+	 * UNO Q before the GIC fix) falls back; a busy machine that merely
+	 * missed a few ticks must not double-count them.
+	 */
+	if (agtimer_virt_irqs || agtimer_phys_irqs || interval == 0 ||
+	    now - last_tick_cnt < (uint64_t)hz * interval)
 		return agtimer_soft_ticks != 0;
 	if (!warned) {
 		warned = 1;
