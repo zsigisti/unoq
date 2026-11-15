@@ -740,8 +740,35 @@ core_init(struct dwc3 *sc)
 	wr(sc, DEVTEN, (1U << 0) | (1U << 1) | (1U << 2));
 
 	printf("dwc3: event buffer at %#lx\n", sc->evt_pa);
-	if (depcmd(sc, EP0OUT, CMD_DEPSTARTCFG, 0, 0, 0) < 0)
+	/*
+	 * DMA self-test: a command with "interrupt on completion" makes the
+	 * controller DMA one event into the buffer.  If that never shows up
+	 * in RAM, the SMMU path is wrong; stop here instead of storming.
+	 */
+	dcache_wbinv_poc((vaddr_t)sc->evt, PAGE_SIZE);
+	if (depcmd(sc, EP0OUT, CMD_DEPSTARTCFG | CMD_CMDIOC, 0, 0, 0) < 0)
 		printf("dwc3: DEPSTARTCFG failed\n");
+	{
+		uint32_t cnt = 0, e;
+		for (int i = 0; i < 100 && cnt == 0; i++) {
+			cnt = rd(sc, GEVNTCOUNT) & 0xfffc;
+			delay(100);
+		}
+		dcache_inv_poc((vaddr_t)sc->evt, 16);
+		e = *(volatile uint32_t *)sc->evt;
+		printf("dwc3: DMA self-test: GEVNTCOUNT %u, first event %#x\n",
+		    cnt, e);
+		qcsmmu_report();
+		if (cnt)
+			wr(sc, GEVNTCOUNT, cnt);
+		sc->evt_pos = cnt % EVTBUF_SIZE;
+		if (cnt == 0 || e == 0) {
+			printf("dwc3: DMA from the controller does not reach "
+			    "RAM; USB disabled\n");
+			return -1;
+		}
+		printf("dwc3: DMA works\n");
+	}
 	printf("dwc3: startcfg done\n");
 	ep_config(sc, EP0OUT, EPTYPE_CONTROL, 64, 0);
 	ep_config(sc, EP0IN, EPTYPE_CONTROL, 64, 0);
