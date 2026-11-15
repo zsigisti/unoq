@@ -48,6 +48,9 @@ fork1(struct proc *p1, int flags, struct proc **rp)
 	memcpy(p2->p_rlimit, p1->p_rlimit, sizeof(p2->p_rlimit));
 	memcpy(p2->p_comm, p1->p_comm, sizeof(p2->p_comm));
 	memcpy(p2->p_execpath, p1->p_execpath, sizeof(p2->p_execpath));
+	memcpy(p2->p_args, p1->p_args, sizeof(p2->p_args));
+	p2->p_argslen = p1->p_argslen;
+	p2->p_argc = p1->p_argc;
 	p2->p_sigcode = p1->p_sigcode;
 	p2->p_tcb = p1->p_tcb;
 	p2->p_nice = p1->p_nice;

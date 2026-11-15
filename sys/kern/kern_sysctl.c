@@ -53,6 +53,8 @@ static const char version[] = OSNAME " " OSRELEASE " (GENERIC) #0: "
     __DATE__ " " __TIME__ "\n";
 
 void	arc4random_buf(void *, size_t);
+int	sysctl_kern_proc(int *, u_int, void *, size_t *);
+int	sysctl_proc_args(int *, u_int, void *, size_t *);
 
 static int
 out_data(void *uold, size_t *oldlen, const void *v, size_t len)
@@ -123,7 +125,21 @@ sys_sysctl(SYSARGS)
 
 	switch (mib[0]) {
 	case CTL_KERN:
+		if (mib[1] == 66 /* KERN_PROC */) {
+			err = sysctl_kern_proc(mib + 1, namelen - 1, uold, &oldlen);
+			break;
+		}
+		if (mib[1] == 55 /* KERN_PROC_ARGS */) {
+			err = sysctl_proc_args(mib + 1, namelen - 1, uold, &oldlen);
+			break;
+		}
 		switch (mib[1]) {
+		case 46:	/* KERN_FSCALE */
+			err = out_int(uold, &oldlen, 2048);
+			break;
+		case 45:	/* KERN_CCPU */
+			err = out_int(uold, &oldlen, 1948);
+			break;
 		case KERN_OSTYPE:
 			err = out_str(uold, &oldlen, OSNAME);
 			break;
@@ -259,7 +275,9 @@ sys_sysctl(SYSARGS)
 		break;
 	}
 	case CTL_VM:
-		if (mib[1] == VM_LOADAVG) {
+		if (mib[1] == 10 /* VM_MAXSLP */) {
+			err = out_int(uold, &oldlen, 20);
+		} else if (mib[1] == VM_LOADAVG) {
 			struct { uint32_t ldavg[3]; long fscale; } la =
 			    { { 0, 0, 0 }, 2048 };
 			err = out_data(uold, &oldlen, &la, sizeof(la));

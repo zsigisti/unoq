@@ -109,6 +109,9 @@ struct proc {
 	uint64_t		p_tcb;		/* tpidr_el0 */
 	struct vnode		*p_textvp;
 	char			p_execpath[64];
+	char			p_args[512];	/* argv strings, NUL-separated */
+	int			p_argslen;
+	int			p_argc;
 };
 
 /* p_flag */
