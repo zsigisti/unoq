@@ -261,8 +261,7 @@ sys_fcntl(SYSARGS)
 				return 0;
 			}
 		}
-		retval[0] = 0;
-		return 0;
+		return ENOTTY;		/* libc: isatty() = (fcntl != -1) */
 	}
 	return EINVAL;
 }

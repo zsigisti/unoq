@@ -38,7 +38,8 @@ cnputc_tty(int c)
 
 	while (__atomic_exchange_n(&prf_lock, 1, __ATOMIC_ACQUIRE))
 		;
-	msgbuf_putc(c);
+	if (c != '\r')
+		msgbuf_putc(c);
 	for (int i = 0; i < ncons; i++)
 		cons[i]->cn_putc(cons[i]->cn_arg, c);
 	__atomic_store_n(&prf_lock, 0, __ATOMIC_RELEASE);

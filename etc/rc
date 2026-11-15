@@ -1,0 +1,4 @@
+#!/bin/ksh
+# /etc/rc: system startup
+hostname unoq 2>/dev/null
+echo "rc: $(uname -sr) up"

@@ -198,3 +198,10 @@ sys_pipe2(struct proc *p, uint64_t *args, register_t *retval)
 	}
 	return err;
 }
+
+int
+sys_pipe(struct proc *p, uint64_t *args, register_t *retval)
+{
+	uint64_t a[2] = { args[0], 0 };
+	return sys_pipe2(p, a, retval);
+}
