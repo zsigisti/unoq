@@ -1,0 +1,507 @@
+/*
+ * FFS2 inodes: cache, block map, allocation, truncation, file I/O.
+ *
+ * FFS layout rule kept here: every block of a file is a full block,
+ * except that a small file (all blocks direct) may end in a fragment
+ * run sized fragroundup(size % bsize).  Growing such a file first
+ * turns its tail into a full block.
+ */
+#include <sys/systm.h>
+#include <sys/malloc.h>
+#include <sys/proc.h>
+#include <sys/buf.h>
+#include <sys/vnode.h>
+#include <sys/uio.h>
+#include <sys/stat.h>
+#include <machine/cpu.h>
+#include <ufs/ffs/ffs_var.h>
+
+extern const struct vops ffs_specops_tmpl, ffs_vops;
+extern struct vops ffs_specops;
+
+/* size of logical block lbn given the current file size */
+static long
+blksz(struct inode *ip, daddr_t lbn, uint64_t size)
+{
+	struct fs *fs = ip->i_fs;
+
+	if (lbn >= NDADDR || size >= (uint64_t)(lbn + 1) << fs->fs_bshift)
+		return fs->fs_bsize;
+	return fragroundup(fs, blkoff(fs, size));
+}
+
+static enum vtype
+mode2vtype(mode_t m)
+{
+	switch (m & S_IFMT) {
+	case S_IFDIR: return VDIR;
+	case S_IFREG: return VREG;
+	case S_IFLNK: return VLNK;
+	case S_IFCHR: return VCHR;
+	case S_IFBLK: return VBLK;
+	case S_IFIFO: return VFIFO;
+	case S_IFSOCK: return VSOCK;
+	}
+	return VNON;
+}
+
+int
+ffs_iget(struct ffsmount *ump, ino_t ino, struct vnode **vpp)
+{
+	struct fs *fs = ump->um_fs;
+	struct inode *ip;
+	struct buf *bp;
+	int err;
+
+	LIST_FOREACH(ip, &ump->um_inodes, i_list)
+		if (ip->i_number == ino) {
+			vref(ip->i_vnode);
+			*vpp = ip->i_vnode;
+			return 0;
+		}
+	if (ino < ROOTINO || ino >= (ino_t)fs->fs_ipg * fs->fs_ncg)
+		return EINVAL;
+	if ((err = bread(ump->um_dev, fsbtodb(fs, ino_to_fsba(fs, ino)),
+	    fs->fs_bsize, &bp)) != 0) {
+		brelse(bp);
+		return err;
+	}
+	ip = malloc(sizeof(*ip), M_DEVBUF, M_WAITOK | M_ZERO);
+	ip->i_ump = ump;
+	ip->i_fs = fs;
+	ip->i_number = ino;
+	ip->i_din = ((struct ufs2_dinode *)bp->b_data)[ino_to_fsbo(fs, ino)];
+	brelse(bp);
+	enum vtype t = mode2vtype(ip->i_din.di_mode);
+	ip->i_vnode = vnalloc(t, (t == VCHR || t == VBLK) ? &ffs_specops :
+	    &ffs_vops, ip, ump->um_mount);
+	if (t == VCHR || t == VBLK)
+		ip->i_vnode->v_rdev = (dev_t)ip->i_din.di_db[0];
+	LIST_INSERT_HEAD(&ump->um_inodes, ip, i_list);
+	*vpp = ip->i_vnode;
+	return 0;
+}
+
+int
+ffs_iupdate(struct inode *ip)
+{
+	struct fs *fs = ip->i_fs;
+	struct buf *bp;
+	int err;
+
+	if (!(ip->i_flag & IN_MODIFIED) || ip->i_ump->um_ronly)
+		return 0;
+	if ((err = bread(ip->i_ump->um_dev, fsbtodb(fs, ino_to_fsba(fs,
+	    ip->i_number)), fs->fs_bsize, &bp)) != 0) {
+		brelse(bp);
+		return err;
+	}
+	((struct ufs2_dinode *)bp->b_data)[ino_to_fsbo(fs, ip->i_number)] =
+	    ip->i_din;
+	ip->i_flag &= ~IN_MODIFIED;
+	bdwrite(bp);
+	return 0;
+}
+
+void
+ffs_itimes(struct inode *ip, int acc, int mod, int chg)
+{
+	struct timespec ts;
+
+	vfs_timestamp(&ts);
+	if (acc) {
+		DIP(ip)->di_atime = ts.tv_sec;
+		DIP(ip)->di_atimensec = ts.tv_nsec;
+	}
+	if (mod) {
+		DIP(ip)->di_mtime = ts.tv_sec;
+		DIP(ip)->di_mtimensec = ts.tv_nsec;
+	}
+	if (chg || mod) {
+		DIP(ip)->di_ctime = ts.tv_sec;
+		DIP(ip)->di_ctimensec = ts.tv_nsec;
+	}
+	ip->i_flag |= IN_MODIFIED;
+}
+
+/* ---- block map ---- */
+
+/*
+ * Locate lbn: level -1 = direct (*slot = &di_db[lbn]); otherwise the
+ * chain of indirect levels with an index at each.
+ */
+static int
+lbn_path(struct fs *fs, daddr_t lbn, int *levels, long idx[3])
+{
+	daddr_t n = NINDIR(fs);
+
+	if (lbn < NDADDR)
+		return 0;
+	lbn -= NDADDR;
+	if (lbn < n) {
+		*levels = 1;
+		idx[0] = lbn;
+		return 1;
+	}
+	lbn -= n;
+	if (lbn < n * n) {
+		*levels = 2;
+		idx[0] = lbn / n;
+		idx[1] = lbn % n;
+		return 2;
+	}
+	lbn -= n * n;
+	*levels = 3;
+	idx[0] = lbn / (n * n);
+	idx[1] = (lbn / n) % n;
+	idx[2] = lbn % n;
+	return 3;
+}
+
+/*
+ * Map (and with alloc, create) the block for lbn; data blocks created
+ * here are full blocks (indirect range) and are zeroed.
+ */
+static int
+bmap_ind(struct inode *ip, daddr_t lbn, int alloc, daddr_t *bnp)
+{
+	struct fs *fs = ip->i_fs;
+	struct ffsmount *ump = ip->i_ump;
+	int levels, err;
+	long idx[3];
+	daddr_t bn;
+
+	lbn_path(fs, lbn, &levels, idx);
+	bn = DIP(ip)->di_ib[levels - 1];
+	if (bn == 0) {
+		if (!alloc) {
+			*bnp = 0;
+			return 0;
+		}
+		if ((err = ffs_alloc(ip, lbn, 0, fs->fs_bsize, &bn)) != 0)
+			return err;
+		struct buf *nbp = getblk(ump->um_dev, fsbtodb(fs, bn),
+		    fs->fs_bsize);
+		memset(nbp->b_data, 0, fs->fs_bsize);
+		nbp->b_flags |= B_DONE;
+		bdwrite(nbp);
+		DIP(ip)->di_ib[levels - 1] = bn;
+		ip->i_flag |= IN_MODIFIED;
+	}
+	for (int l = 0; l < levels; l++) {
+		struct buf *bp;
+		if ((err = bread(ump->um_dev, fsbtodb(fs, bn), fs->fs_bsize,
+		    &bp)) != 0) {
+			brelse(bp);
+			return err;
+		}
+		int64_t *ent = (int64_t *)bp->b_data;
+		daddr_t nb = ent[idx[l]];
+		if (nb == 0 && alloc) {
+			if ((err = ffs_alloc(ip, lbn, bn, fs->fs_bsize, &nb))) {
+				brelse(bp);
+				return err;
+			}
+			struct buf *nbp = getblk(ump->um_dev, fsbtodb(fs, nb),
+			    fs->fs_bsize);
+			memset(nbp->b_data, 0, fs->fs_bsize);
+			nbp->b_flags |= B_DONE;
+			bdwrite(nbp);
+			ent[idx[l]] = nb;
+			bdwrite(bp);
+		} else
+			brelse(bp);
+		if (nb == 0) {
+			*bnp = 0;
+			return 0;
+		}
+		bn = nb;
+	}
+	*bnp = bn;
+	return 0;
+}
+
+int
+ffs_bmap(struct inode *ip, daddr_t lbn, daddr_t *bnp)
+{
+	if (lbn < NDADDR) {
+		*bnp = DIP(ip)->di_db[lbn];
+		return 0;
+	}
+	return bmap_ind(ip, lbn, 0, bnp);
+}
+
+static int
+zero_new(struct inode *ip, daddr_t bn, long size)
+{
+	struct buf *bp = getblk(ip->i_ump->um_dev, fsbtodb(ip->i_fs, bn), size);
+
+	memset(bp->b_data, 0, size);
+	bp->b_flags |= B_DONE;
+	bdwrite(bp);
+	return 0;
+}
+
+/*
+ * Make sure the block holding [off, off+size) exists at the right size
+ * for a file that will be max(old size, off+size) long.  Does not
+ * change di_size.
+ */
+int
+ffs_balloc(struct inode *ip, off_t off, int size, int clear)
+{
+	struct fs *fs = ip->i_fs;
+	uint64_t osz = DIP(ip)->di_size;
+	uint64_t nsz = MAX(osz, (uint64_t)off + size);
+	daddr_t lbn = lblkno(fs, off), lastlbn = lblkno(fs, osz), bn;
+	int err;
+
+	/* a fragment tail that is no longer last becomes a full block */
+	if (lastlbn < NDADDR && lastlbn < lbn && blkoff(fs, osz) != 0 &&
+	    DIP(ip)->di_db[lastlbn] != 0) {
+		long os = blksz(ip, lastlbn, osz);
+		if (os < fs->fs_bsize) {
+			if ((err = ffs_realloccg(ip, lastlbn,
+			    DIP(ip)->di_db[lastlbn], os, fs->fs_bsize, &bn)))
+				return err;
+			DIP(ip)->di_db[lastlbn] = bn;
+			ip->i_flag |= IN_MODIFIED;
+		}
+	}
+	if (lbn >= NDADDR) {
+		daddr_t was;
+		if ((err = bmap_ind(ip, lbn, 0, &was)) != 0)
+			return err;
+		if (was)
+			return 0;
+		return bmap_ind(ip, lbn, 1, &bn);
+	}
+	long want = blksz(ip, lbn, nsz);
+	bn = DIP(ip)->di_db[lbn];
+	if (bn == 0) {
+		if ((err = ffs_alloc(ip, lbn, lbn > 0 ? DIP(ip)->di_db[lbn - 1] :
+		    0, want, &bn)) != 0)
+			return err;
+		DIP(ip)->di_db[lbn] = bn;
+		ip->i_flag |= IN_MODIFIED;
+		return zero_new(ip, bn, want);
+	}
+	long have = blksz(ip, lbn, osz);
+	if (have < want) {
+		if ((err = ffs_realloccg(ip, lbn, bn, have, want, &bn)) != 0)
+			return err;
+		DIP(ip)->di_db[lbn] = bn;
+		ip->i_flag |= IN_MODIFIED;
+	}
+	return 0;
+}
+
+/* ---- truncation ---- */
+
+/*
+ * Free the part of the indirect tree rooted at bn (level 0 = entries
+ * are data blocks) that lies beyond lastkeep (absolute lbn).  base is
+ * the first lbn this block covers.  Returns 1 if bn became empty.
+ */
+static int
+free_ind(struct inode *ip, daddr_t bn, int level, daddr_t base,
+    daddr_t lastkeep)
+{
+	struct fs *fs = ip->i_fs;
+	struct buf *bp;
+	daddr_t per = 1;
+	int empty = 1, dirty = 0;
+
+	for (int i = 0; i < level; i++)
+		per *= NINDIR(fs);
+	if (bread(ip->i_ump->um_dev, fsbtodb(fs, bn), fs->fs_bsize, &bp)) {
+		brelse(bp);
+		return 0;
+	}
+	int64_t *ent = (int64_t *)bp->b_data;
+	for (long i = 0; i < NINDIR(fs); i++) {
+		daddr_t first = base + i * per;
+		if (ent[i] == 0)
+			continue;
+		if (first + per - 1 <= lastkeep) {
+			empty = 0;
+			continue;
+		}
+		int gone = 1;
+		if (level > 0)
+			gone = free_ind(ip, ent[i], level - 1, first, lastkeep);
+		if (gone) {
+			ffs_blkfree(ip->i_ump, ent[i], fs->fs_bsize);
+			DIP(ip)->di_blocks -= btodb(fs->fs_bsize);
+			ent[i] = 0;
+			dirty = 1;
+		} else
+			empty = 0;
+	}
+	if (dirty && !empty)
+		bdwrite(bp);
+	else
+		brelse(bp);
+	return empty;
+}
+
+int
+ffs_truncate(struct inode *ip, off_t length)
+{
+	struct fs *fs = ip->i_fs;
+	uint64_t osz = DIP(ip)->di_size;
+	int err;
+
+	if (ip->i_ump->um_ronly)
+		return EROFS;
+	if (S_ISLNK(DIP(ip)->di_mode) && osz < (uint64_t)fs->fs_maxsymlinklen &&
+	    DIP(ip)->di_blocks == 0) {
+		/* short symlink kept in the inode */
+		memset(DIP(ip)->di_db, 0, sizeof(DIP(ip)->di_db) +
+		    sizeof(DIP(ip)->di_ib));
+		DIP(ip)->di_size = length;
+		ip->i_flag |= IN_MODIFIED;
+		return 0;
+	}
+	if ((uint64_t)length >= osz) {
+		if ((uint64_t)length > osz) {
+			/* grow: allocate the last byte's block (keeps the
+			 * fragment rule simple), the rest stays sparse */
+			if ((err = ffs_balloc(ip, length - 1, 1, 1)) != 0)
+				return err;
+			DIP(ip)->di_size = length;
+		}
+		ffs_itimes(ip, 0, 1, 1);
+		return 0;
+	}
+	daddr_t lastkeep = length > 0 ? lblkno(fs, length - 1) : -1;
+
+	/* direct blocks */
+	for (daddr_t lbn = NDADDR - 1; lbn >= 0; lbn--) {
+		daddr_t bn = DIP(ip)->di_db[lbn];
+		if (bn == 0)
+			continue;
+		long os = blksz(ip, lbn, osz);
+		if (lbn > lastkeep) {
+			ffs_blkfree(ip->i_ump, bn, os);
+			DIP(ip)->di_blocks -= btodb(os);
+			DIP(ip)->di_db[lbn] = 0;
+		} else if (lbn == lastkeep) {
+			long ns = blksz(ip, lbn, length);
+			if (ns < os) {
+				ffs_blkfree(ip->i_ump, bn + numfrags(fs, ns),
+				    os - ns);
+				DIP(ip)->di_blocks -= btodb(os - ns);
+			}
+		}
+	}
+	/* indirect trees */
+	daddr_t base = NDADDR, per = NINDIR(fs);
+	for (int l = 0; l < NIADDR; l++) {
+		daddr_t bn = DIP(ip)->di_ib[l];
+		if (bn != 0 && free_ind(ip, bn, l, base, lastkeep)) {
+			ffs_blkfree(ip->i_ump, bn, fs->fs_bsize);
+			DIP(ip)->di_blocks -= btodb(fs->fs_bsize);
+			DIP(ip)->di_ib[l] = 0;
+		}
+		base += per;
+		per *= NINDIR(fs);
+	}
+	/* zero the tail of a partial last block */
+	if (length > 0 && blkoff(fs, length) != 0) {
+		daddr_t bn;
+		if (ffs_bmap(ip, lastkeep, &bn) == 0 && bn != 0) {
+			struct buf *bp;
+			long bs = blksz(ip, lastkeep, length);
+			if (bread(ip->i_ump->um_dev, fsbtodb(fs, bn), bs, &bp) == 0) {
+				memset((char *)bp->b_data + blkoff(fs, length), 0,
+				    bs - blkoff(fs, length));
+				bdwrite(bp);
+			} else
+				brelse(bp);
+		}
+	}
+	DIP(ip)->di_size = length;
+	ffs_itimes(ip, 0, 1, 1);
+	return 0;
+}
+
+/* ---- file I/O ---- */
+
+int
+ffs_rdwr(struct inode *ip, struct uio *uio, int ioflag)
+{
+	struct fs *fs = ip->i_fs;
+	dev_t dev = ip->i_ump->um_dev;
+	int err = 0;
+
+	if (uio->uio_offset < 0)
+		return EINVAL;
+	if (uio->uio_rw == UIO_READ) {
+		while (uio->uio_resid > 0 &&
+		    (uint64_t)uio->uio_offset < DIP(ip)->di_size) {
+			daddr_t lbn = lblkno(fs, uio->uio_offset), bn;
+			long off = blkoff(fs, uio->uio_offset);
+			long bs = blksz(ip, lbn, DIP(ip)->di_size);
+			size_t n = MIN((size_t)(bs - off), uio->uio_resid);
+			n = MIN(n, DIP(ip)->di_size - uio->uio_offset);
+			if ((err = ffs_bmap(ip, lbn, &bn)) != 0)
+				break;
+			if (bn == 0) {
+				static const char zeros[512];
+				err = uiomove((void *)zeros, MIN(n, sizeof(zeros)),
+				    uio);
+			} else {
+				struct buf *bp;
+				if ((err = bread(dev, fsbtodb(fs, bn), bs, &bp))) {
+					brelse(bp);
+					break;
+				}
+				err = uiomove((char *)bp->b_data + off, n, uio);
+				brelse(bp);
+			}
+			if (err)
+				break;
+		}
+		return err;
+	}
+
+	if (ip->i_ump->um_ronly)
+		return EROFS;
+	if (ioflag & IO_APPEND)
+		uio->uio_offset = DIP(ip)->di_size;
+	while (uio->uio_resid > 0) {
+		daddr_t lbn = lblkno(fs, uio->uio_offset), bn;
+		long off = blkoff(fs, uio->uio_offset);
+		size_t n = MIN((size_t)(fs->fs_bsize - off), uio->uio_resid);
+		uint64_t end = uio->uio_offset + n;
+
+		if ((err = ffs_balloc(ip, uio->uio_offset, (int)n, 0)) != 0)
+			break;
+		if (end > DIP(ip)->di_size) {
+			DIP(ip)->di_size = end;
+			ip->i_flag |= IN_MODIFIED;
+		}
+		if ((err = ffs_bmap(ip, lbn, &bn)) != 0)
+			break;
+		long bs = blksz(ip, lbn, DIP(ip)->di_size);
+		struct buf *bp;
+		if ((err = bread(dev, fsbtodb(fs, bn), bs, &bp)) != 0) {
+			brelse(bp);
+			break;
+		}
+		err = uiomove((char *)bp->b_data + off, n, uio);
+		if (err) {
+			brelse(bp);
+			break;
+		}
+		if (ioflag & IO_SYNC)
+			bwrite(bp);
+		else
+			bdwrite(bp);
+	}
+	ffs_itimes(ip, 0, 1, 1);
+	if (ioflag & IO_SYNC)
+		ffs_iupdate(ip);
+	return err;
+}

@@ -9,6 +9,9 @@
 
 #define DEV_BSHIFT	9
 #define DEV_BSIZE	(1 << DEV_BSHIFT)
+#define MAXBSIZE	(64 * 1024)
+#define btodb(b)	((b) >> DEV_BSHIFT)
+#define dbtob(d)	((d) << DEV_BSHIFT)
 
 struct buf {
 	LIST_ENTRY(buf)	 b_hash;
@@ -48,6 +51,7 @@ int		 biowait(struct buf *);
 void		 biodone(struct buf *);
 void		 bflush(dev_t);		/* write all dirty buffers of dev */
 void		 binval(dev_t);		/* forget all buffers of dev */
+void		 bdiscard(dev_t, daddr_t, size_t); /* freed extent */
 void		 bufsync(void);
 void		 bstrategy(struct buf *);
 size_t		 buf_stats(char *, size_t);

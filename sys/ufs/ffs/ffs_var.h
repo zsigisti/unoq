@@ -1,0 +1,60 @@
+/*
+ * Native FFS2 implementation: in-core structures.  The on-disk format
+ * is OpenBSD's (ufs/ffs/fs.h, ufs/ufs/dinode.h, ufs/ufs/dir.h), so
+ * newfs, fsck_ffs, dumpfs and dump interoperate.  No soft updates, no
+ * UFS1: buffered metadata, synced by the syncer and on unmount.
+ */
+#ifndef _UFS_FFS_VAR_H_
+#define _UFS_FFS_VAR_H_
+#include <sys/param.h>
+#include <sys/queue.h>
+#include <sys/buf.h>
+#include <ufs/ffs/fs.h>
+#include <ufs/ufs/dinode.h>
+#include <ufs/ufs/dir.h>
+
+struct vnode;
+struct mount;
+
+struct ffsmount {
+	struct mount	*um_mount;
+	dev_t		 um_dev;	/* block device */
+	struct fs	*um_fs;		/* in-core superblock (fs_sbsize) */
+	int		 um_ronly;
+	LIST_HEAD(, inode) um_inodes;
+};
+
+struct inode {
+	LIST_ENTRY(inode) i_list;
+	struct ffsmount	*i_ump;
+	struct fs	*i_fs;
+	ino_t		 i_number;
+	struct ufs2_dinode i_din;
+	struct vnode	*i_vnode;
+	int		 i_flag;
+#define IN_MODIFIED	0x1		/* dinode needs writing */
+};
+
+#define VTOI(vp)	((struct inode *)(vp)->v_data)
+#define DIP(ip)		(&(ip)->i_din)
+
+/* ffs_alloc.c */
+int	ffs_alloc(struct inode *, daddr_t lbn, daddr_t pref, int size,
+	    daddr_t *bnp);
+int	ffs_realloccg(struct inode *, daddr_t lbn, daddr_t bprev, int osize,
+	    int nsize, daddr_t *bnp);
+void	ffs_blkfree(struct ffsmount *, daddr_t bno, long size);
+int	ffs_ialloc(struct inode *pip, mode_t mode, ino_t *inop);
+void	ffs_ifree(struct ffsmount *, ino_t ino, mode_t mode);
+void	ffs_cg_flush(struct ffsmount *);
+
+/* ffs_inode.c */
+int	ffs_iget(struct ffsmount *, ino_t, struct vnode **);
+int	ffs_iupdate(struct inode *);
+int	ffs_bmap(struct inode *, daddr_t lbn, daddr_t *bnp);
+int	ffs_balloc(struct inode *, off_t off, int size, int clear);
+int	ffs_truncate(struct inode *, off_t length);
+int	ffs_rdwr(struct inode *, struct uio *, int ioflag);
+void	ffs_itimes(struct inode *, int acc, int mod, int chg);
+extern const struct vops ffs_vops;
+#endif
