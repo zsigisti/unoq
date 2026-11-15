@@ -400,6 +400,22 @@ again:
 		strlcpy(p->p_comm, b ? b + 1 : path, sizeof(p->p_comm));
 		strlcpy(p->p_execpath, path, sizeof(p->p_execpath));
 	}
+	/* keep the argument strings for ps (KERN_PROC_ARGS) */
+	{
+		size_t n = 0;
+		char *q = ea.buf;
+		int c = 0;
+		for (; c < ea.argc; c++) {
+			size_t l = strlen(q) + 1;
+			if (n + l > sizeof(p->p_args))
+				break;
+			memcpy(p->p_args + n, q, l);
+			n += l;
+			q += l;
+		}
+		p->p_argslen = (int)n;
+		p->p_argc = c;
+	}
 	if (p->p_textvp)
 		vrele(p->p_textvp);
 	p->p_textvp = vp;
