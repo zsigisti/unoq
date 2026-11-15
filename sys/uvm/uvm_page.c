@@ -21,7 +21,7 @@ static size_t		 nfree, ntotal;
 static int		 ready;
 static struct spinlock	 pglock;
 
-static struct { paddr_t pa; size_t len; } reserved[16];
+static struct { paddr_t pa; size_t len; } reserved[64];
 static int nreserved;
 
 void
