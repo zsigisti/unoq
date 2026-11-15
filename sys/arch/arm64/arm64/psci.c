@@ -56,10 +56,12 @@ psci_cpu_on(uint64_t mpidr, paddr_t entry, uint64_t ctx)
 
 /* A board can supply a better reset (QCM2290: PSCI reset just stops). */
 void	(*cpu_reset_hook)(void);
+void	led_rgb(int, int, int);
 
 void
 cpu_reset(void)
 {
+	led_rgb(1, 1, 1);	/* white: reset requested */
 	if (cpu_reset_hook)
 		cpu_reset_hook();
 	psci_call(PSCI_SYSTEM_RESET, 0, 0, 0);

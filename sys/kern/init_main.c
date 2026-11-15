@@ -31,6 +31,7 @@ void		 time_init(void);
 void		 cpio_extract(const char *, size_t);
 void		 syscall_trace(int);
 size_t		 malloc_inuse(void);
+void		 led_rgb(int, int, int);
 
 static void
 make_node(const char *path, enum vtype type, mode_t mode, dev_t dev)
@@ -233,6 +234,7 @@ main(void)
 	/* after autoreboot and with interrupts on, so a wedged driver
 	 * cannot take the board with it */
 	intr_enable();
+	led_rgb(0, 1, 0);	/* green: scheduler reached */
 	autoconf_deferred();
 	printf("kernel: %zu KiB malloc in use, entering scheduler\n",
 	    malloc_inuse() / 1024);
