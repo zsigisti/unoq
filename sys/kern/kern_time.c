@@ -6,6 +6,7 @@
 #include <sys/lock.h>
 #include <machine/cpu.h>
 #include <machine/frame.h>
+#include <machine/cpufunc.h>
 #include <uvm/uvm_extern.h>
 
 #define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
@@ -13,6 +14,7 @@
 struct timespec	boottime_ts;		/* realtime at uptime 0 */
 static uint64_t	next_alarm;		/* tick of the earliest ITIMER_REAL */
 static int	alarm_chan;
+uint64_t	autoreboot_tick;	/* reset at this tick (0 = off) */
 
 void	rnd_tick(void);
 void	dwc3_tick(void);
@@ -56,6 +58,12 @@ hardclock(struct trapframe *tf)
 		dwc3_tick();
 		if (ticks % hz == 0)
 			qcwdt_pet();
+		/* in the tick, so it fires even if threads never run again */
+		if (autoreboot_tick && ticks >= autoreboot_tick) {
+			printf("\nautoreboot: %llu s elapsed, resetting\n",
+			    autoreboot_tick / hz);
+			cpu_reset();
+		}
 		if (next_alarm && ticks >= next_alarm)
 			wakeup(&alarm_chan);
 	}

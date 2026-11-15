@@ -39,7 +39,7 @@ install() {
 		case \$e in */unoq.conf) continue;; esac
 		grep -q 'mem=$LINUX_MEM' \$e || { sudo cp \$e \$e.unoq-bak; sudo sed -i 's/^options .*/& mem=$LINUX_MEM/' \$e; }
 	done
-	echo 'options ramoops mem_address=$MSGBUF_ADDR mem_size=$MSGBUF_SIZE console_size=$MSGBUF_SIZE record_size=0 ecc=0 mem_type=1' | sudo tee /etc/modprobe.d/unoq-ramoops.conf >/dev/null
+	echo 'options ramoops mem_address=$MSGBUF_ADDR mem_size=$MSGBUF_SIZE console_size=$MSGBUF_SIZE record_size=0 pmsg_size=0 ftrace_size=0 ecc=0 mem_type=1' | sudo tee /etc/modprobe.d/unoq-ramoops.conf >/dev/null
 	echo ramoops | sudo tee /etc/modules-load.d/unoq-ramoops.conf >/dev/null
 	sync"
 	echo "installed: $ESP/EFI/unoq/unoq.efi, entry unoq.conf ($OPTS)"
