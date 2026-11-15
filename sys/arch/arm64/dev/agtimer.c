@@ -63,7 +63,7 @@ agtimer_init(void)
 	interval = freq / hz;
 	intr_establish(timer_irq, IST_LEVEL, agtimer_intr, NULL, "clock");
 	arm_next();
-	printf("agtimer0: %lu Hz, tick %d Hz, irq %d\n", freq, hz, timer_irq);
+	printf("agtimer0: %llu Hz, tick %d Hz, irq %d\n", freq, hz, timer_irq);
 }
 
 void

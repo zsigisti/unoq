@@ -85,7 +85,7 @@ gic_cpu_setup(void)
 	vaddr_t r = gicr_find(mpidr);
 
 	if (r == 0)
-		panic("gicv3: no redistributor for mpidr %lx", mpidr);
+		panic("gicv3: no redistributor for mpidr %llx", mpidr);
 	gicr[cpu] = r;
 
 	/* wake the redistributor */
@@ -272,7 +272,7 @@ intr_stats(char *buf, size_t len)
 	size_t o = 0;
 	for (int i = 0; i < MAXIRQ && o < len; i++)
 		if (ihs[i].fn)
-			o += snprintf(buf + o, len - o, "%4d %12lu %s\n", i,
+			o += snprintf(buf + o, len - o, "%4d %12llu %s\n", i,
 			    ihs[i].count, ihs[i].name ? ihs[i].name : "?");
 	return o < len ? o : len;
 }

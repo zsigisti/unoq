@@ -12,7 +12,7 @@
 #define BI_TTBR0	56
 
 #ifndef __ASSEMBLER__
-#include <sys/types.h>
+#include <sys/param.h>
 #endif
 
 #define BOOTINFO_MAGIC	0x51424f4f54494e46	/* "QBOOTINF" */
