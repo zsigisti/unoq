@@ -1,0 +1,313 @@
+/*
+ * Buffer cache: hash of (dev, blkno), one LRU free list, write-behind
+ * for delayed writes flushed by the syncer thread every few seconds.
+ * The giant lock serialises users; drivers complete buffers with
+ * biodone() from interrupt context, which only touches b_flags and
+ * wakes sleepers.
+ */
+#include <sys/systm.h>
+#include <sys/malloc.h>
+#include <sys/proc.h>
+#include <sys/buf.h>
+#include <sys/conf.h>
+#include <sys/lock.h>
+
+#define NBUFHASH	256
+#define MAXBUFS		2048		/* cap on cached buffers */
+
+static LIST_HEAD(, buf)	 bufhash[NBUFHASH];
+static TAILQ_HEAD(, buf) freelist = TAILQ_HEAD_INITIALIZER(freelist);
+static int		 nbufs, ndirty;
+static struct spinlock	 biolock;	/* b_flags vs. interrupt completion */
+
+static inline unsigned
+bhash(dev_t dev, daddr_t blkno)
+{
+	return ((unsigned)dev * 31 + (unsigned)blkno) % NBUFHASH;
+}
+
+void
+bufinit(void)
+{
+	for (int i = 0; i < NBUFHASH; i++)
+		LIST_INIT(&bufhash[i]);
+}
+
+static struct buf *
+incore(dev_t dev, daddr_t blkno)
+{
+	struct buf *bp;
+
+	LIST_FOREACH(bp, &bufhash[bhash(dev, blkno)], b_hash)
+		if (bp->b_dev == dev && bp->b_blkno == blkno &&
+		    !(bp->b_flags & B_INVAL))
+			return bp;
+	return NULL;
+}
+
+static void
+bremhash(struct buf *bp)
+{
+	LIST_REMOVE(bp, b_hash);
+}
+
+static void
+bsetsize(struct buf *bp, size_t size)
+{
+	if (bp->b_bufsize < size) {
+		free(bp->b_data, M_DEVBUF, bp->b_bufsize);
+		bp->b_data = malloc(size, M_DEVBUF, M_WAITOK);
+		bp->b_bufsize = size;
+	}
+	bp->b_bcount = size;
+}
+
+/* Take a clean or flushed buffer off the free list, or make a new one. */
+static struct buf *
+getnewbuf(size_t size)
+{
+	struct buf *bp;
+
+	for (;;) {
+		if (nbufs < MAXBUFS || TAILQ_EMPTY(&freelist)) {
+			bp = malloc(sizeof(*bp), M_DEVBUF, M_WAITOK | M_ZERO);
+			nbufs++;
+			bp->b_flags = B_BUSY | B_INVAL;
+			LIST_INSERT_HEAD(&bufhash[0], bp, b_hash);
+			bsetsize(bp, size);
+			return bp;
+		}
+		bp = TAILQ_FIRST(&freelist);
+		TAILQ_REMOVE(&freelist, bp, b_lru);
+		bp->b_flags |= B_BUSY;
+		if (bp->b_flags & B_DELWRI) {
+			bwrite(bp);	/* releases it; try again */
+			continue;
+		}
+		bremhash(bp);
+		LIST_INSERT_HEAD(&bufhash[0], bp, b_hash);
+		bp->b_flags = B_BUSY | B_INVAL;
+		bp->b_error = 0;
+		bsetsize(bp, size);
+		return bp;
+	}
+}
+
+struct buf *
+getblk(dev_t dev, daddr_t blkno, size_t size)
+{
+	struct buf *bp;
+
+	for (;;) {
+		if ((bp = incore(dev, blkno)) != NULL) {
+			if (bp->b_flags & B_BUSY) {
+				bp->b_flags |= B_WANTED;
+				tsleep(bp, 0, "getblk", 0);
+				continue;
+			}
+			TAILQ_REMOVE(&freelist, bp, b_lru);
+			bp->b_flags |= B_BUSY;
+			if (bp->b_bcount != size) {
+				/* size changed (FFS fragments): flush, redo */
+				if (bp->b_flags & B_DELWRI) {
+					bwrite(bp);
+					continue;
+				}
+				bp->b_flags &= ~B_DONE;
+				bsetsize(bp, size);
+			}
+			return bp;
+		}
+		bp = getnewbuf(size);
+		bremhash(bp);
+		bp->b_dev = dev;
+		bp->b_blkno = blkno;
+		bp->b_flags = B_BUSY;
+		LIST_INSERT_HEAD(&bufhash[bhash(dev, blkno)], bp, b_hash);
+		return bp;
+	}
+}
+
+struct buf *
+geteblk(size_t size)
+{
+	struct buf *bp = getnewbuf(size);
+	bp->b_flags = B_BUSY | B_INVAL;
+	return bp;
+}
+
+/* Hand to the driver; completion arrives through biodone(). */
+void
+bstrategy(struct buf *bp)
+{
+	const struct bdevsw *bs = bdevsw_lookup(bp->b_dev);
+
+	bp->b_flags &= ~(B_DONE | B_ERROR);
+	bp->b_error = 0;
+	bp->b_resid = bp->b_bcount;
+	if (bs == NULL || bs->d_strategy == NULL) {
+		bp->b_error = ENXIO;
+		bp->b_flags |= B_ERROR;
+		biodone(bp);
+		return;
+	}
+	bs->d_strategy(bp);
+}
+
+int
+biowait(struct buf *bp)
+{
+	spin_lock(&biolock);
+	while (!(bp->b_flags & B_DONE)) {
+		spin_unlock(&biolock);
+		tsleep(bp, 0, "biowait", hz);
+		spin_lock(&biolock);
+	}
+	spin_unlock(&biolock);
+	return (bp->b_flags & B_ERROR) ? (bp->b_error ? bp->b_error : EIO) : 0;
+}
+
+void
+biodone(struct buf *bp)
+{
+	spin_lock(&biolock);
+	bp->b_flags |= B_DONE;
+	spin_unlock(&biolock);
+	if (bp->b_flags & B_ASYNC)
+		brelse(bp);	/* async writes: nobody waits */
+	else
+		wakeup(bp);
+}
+
+int
+bread(dev_t dev, daddr_t blkno, size_t size, struct buf **bpp)
+{
+	struct buf *bp = getblk(dev, blkno, size);
+	int err = 0;
+
+	if (!(bp->b_flags & B_DONE) || (bp->b_flags & B_ERROR)) {
+		bp->b_flags |= B_READ;
+		bp->b_flags &= ~B_ASYNC;
+		bstrategy(bp);
+		err = biowait(bp);
+		bp->b_flags &= ~B_READ;
+	}
+	*bpp = bp;
+	return err;
+}
+
+int
+bwrite(struct buf *bp)
+{
+	int err;
+
+	if (bp->b_flags & B_DELWRI) {
+		bp->b_flags &= ~B_DELWRI;
+		ndirty--;
+	}
+	bp->b_flags &= ~(B_READ | B_ASYNC);
+	bstrategy(bp);
+	err = biowait(bp);
+	brelse(bp);
+	return err;
+}
+
+void
+bawrite(struct buf *bp)
+{
+	/* kept synchronous for robustness; the syncer batches anyway */
+	bwrite(bp);
+}
+
+void
+bdwrite(struct buf *bp)
+{
+	if (!(bp->b_flags & B_DELWRI)) {
+		bp->b_flags |= B_DELWRI;
+		ndirty++;
+	}
+	bp->b_flags |= B_DONE;
+	brelse(bp);
+}
+
+void
+brelse(struct buf *bp)
+{
+	if (bp->b_flags & B_ERROR) {
+		/* don't keep failed contents around */
+		bp->b_flags |= B_INVAL;
+		bp->b_flags &= ~(B_DONE | B_DELWRI);
+	}
+	if (bp->b_flags & B_INVAL) {
+		bremhash(bp);
+		LIST_INSERT_HEAD(&bufhash[0], bp, b_hash);
+		bp->b_dev = NODEV;
+		TAILQ_INSERT_HEAD(&freelist, bp, b_lru);
+	} else
+		TAILQ_INSERT_TAIL(&freelist, bp, b_lru);
+	if (bp->b_flags & B_WANTED)
+		wakeup(bp);
+	bp->b_flags &= ~(B_BUSY | B_WANTED | B_ASYNC);
+}
+
+void
+bflush(dev_t dev)
+{
+	struct buf *bp;
+	int again;
+
+	do {
+		again = 0;
+		TAILQ_FOREACH(bp, &freelist, b_lru) {
+			if ((bp->b_flags & B_DELWRI) &&
+			    (dev == NODEV || bp->b_dev == dev)) {
+				TAILQ_REMOVE(&freelist, bp, b_lru);
+				bp->b_flags |= B_BUSY;
+				bwrite(bp);
+				again = 1;
+				break;	/* list changed */
+			}
+		}
+	} while (again);
+}
+
+void
+binval(dev_t dev)
+{
+	struct buf *bp;
+
+	TAILQ_FOREACH(bp, &freelist, b_lru)
+		if (bp->b_dev == dev && !(bp->b_flags & B_DELWRI))
+			bp->b_flags |= B_INVAL;
+}
+
+void
+bufsync(void)
+{
+	bflush(NODEV);
+}
+
+/* Write dirty buffers every 5 seconds (BSD's "update"/syncer). */
+static void
+syncer(void *arg)
+{
+	KERNEL_LOCK();
+	for (;;) {
+		static int chan;
+		tsleep(&chan, 0, "syncer", 5 * hz);
+		if (ndirty)
+			bufsync();
+	}
+}
+
+void
+syncer_start(void)
+{
+	kthread_create(syncer, NULL, "syncer");
+}
+
+size_t
+buf_stats(char *buf, size_t len)
+{
+	return snprintf(buf, len, "%d buffers, %d dirty\n", nbufs, ndirty);
+}

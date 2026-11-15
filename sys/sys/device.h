@@ -20,6 +20,7 @@ struct cfdriver {
 	int		cd_flags;
 #define CD_ANYSTATUS	0x1	/* attach even if status = "disabled" */
 #define CD_DEFER	0x2	/* attach late, from main(), interrupts on */
+#define CD_QUIET	0x4	/* driver prints its own line (probes many nodes) */
 };
 
 #define DRIVER(sym) \

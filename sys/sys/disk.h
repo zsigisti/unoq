@@ -1,0 +1,31 @@
+#ifndef _SYS_DISK_H_
+#define _SYS_DISK_H_
+#include <sys/param.h>
+#include <sys/disklabel.h>
+
+struct buf;
+
+/*
+ * A disk.  Drivers fill in name/unit/geometry and a strategy routine
+ * that transfers bp->b_bcount bytes at absolute sector bp->b_rawblkno
+ * (512-byte units) and calls biodone(bp).
+ */
+struct disk {
+	char		 dk_name[8];	/* "vd", "sd" */
+	int		 dk_unit;
+	u_int		 dk_secsize;	/* must be 512 for now */
+	uint64_t	 dk_nsecs;
+	void		(*dk_strategy)(struct disk *, struct buf *);
+	void		*dk_softc;
+	struct disklabel dk_label;
+	int		 dk_native;	/* label read from disk (not spoofed) */
+	uint64_t	 dk_labelsec;	/* where a native label lives/goes */
+	int		 dk_canwrite;	/* dk_labelsec is valid */
+};
+
+#define MAXDISKS	8
+
+int	disk_attach(struct disk *);
+struct disk *disk_lookup(dev_t, int *part);
+void	disk_mknodes(void);
+#endif

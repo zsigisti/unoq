@@ -1,0 +1,479 @@
+/*
+ * Disks: labels, partitions and the block/raw device entry points.
+ *
+ * Minor numbers follow OpenBSD: unit * MAXPARTITIONSUNIT + partition.
+ * A native OpenBSD disklabel is used when present (inside an OpenBSD
+ * GPT/MBR partition, or at sector 1 of an unpartitioned disk).
+ * Otherwise one is synthesised from the GPT, as OpenBSD does, so tools
+ * see every partition; 'c' is always the whole disk.
+ */
+#include <sys/systm.h>
+#include <sys/malloc.h>
+#include <sys/proc.h>
+#include <sys/buf.h>
+#include <sys/conf.h>
+#include <sys/disk.h>
+#include <sys/disklabel.h>
+#include <sys/dkio.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+#include <sys/stat.h>
+#include <sys/fcntl.h>
+
+static struct disk *disks[MAXDISKS];
+static int ndisks;
+const struct bdevsw *bdevsw[NBDEV];
+
+void
+bdev_register(int maj, const struct bdevsw *sw)
+{
+	if (maj >= 0 && maj < NBDEV)
+		bdevsw[maj] = sw;
+}
+
+const struct bdevsw *
+bdevsw_lookup(dev_t dev)
+{
+	unsigned m = major(dev);
+	return m < NBDEV ? bdevsw[m] : NULL;
+}
+
+struct disk *
+disk_lookup(dev_t dev, int *part)
+{
+	unsigned u = DISKUNIT(dev);
+
+	if (part)
+		*part = DISKPART(dev);
+	return u < (unsigned)ndisks ? disks[u] : NULL;
+}
+
+/* ---- sector I/O used by the label code (bypasses the cache) ---- */
+
+static int
+disk_rw_sec(struct disk *dk, uint64_t sec, void *data, size_t len, int rd)
+{
+	struct buf *bp = geteblk(len);
+	int err;
+
+	if (!rd)
+		memcpy(bp->b_data, data, len);
+	bp->b_flags = B_BUSY | B_RAW | (rd ? B_READ : B_WRITE);
+	bp->b_dev = NODEV;
+	bp->b_rawblkno = sec;
+	bp->b_bcount = bp->b_resid = len;
+	bp->b_error = 0;
+	dk->dk_strategy(dk, bp);
+	err = biowait(bp);
+	if (rd && err == 0)
+		memcpy(data, bp->b_data, len);
+	bp->b_flags |= B_INVAL;
+	brelse(bp);
+	return err;
+}
+
+static uint16_t
+disk_cksum(struct disklabel *lp)
+{
+	uint16_t *p = (uint16_t *)lp, sum = 0;
+	uint16_t *end = (uint16_t *)&lp->d_partitions[lp->d_npartitions];
+
+	while (p < end)
+		sum ^= *p++;
+	return sum;
+}
+
+static void
+label_defaults(struct disk *dk, struct disklabel *lp)
+{
+	memset(lp, 0, sizeof(*lp));
+	lp->d_magic = lp->d_magic2 = DISKMAGIC;
+	lp->d_version = 1;
+	lp->d_secsize = dk->dk_secsize;
+	lp->d_nsectors = 63;
+	lp->d_ntracks = 255;
+	lp->d_secpercyl = 63 * 255;
+	lp->d_ncylinders = dk->dk_nsecs / lp->d_secpercyl;
+	DL_SETDSIZE(lp, dk->dk_nsecs);
+	DL_SETBSTART(lp, 0);
+	DL_SETBEND(lp, dk->dk_nsecs);
+	strlcpy(lp->d_typename, dk->dk_name, sizeof(lp->d_typename));
+	strlcpy(lp->d_packname, "fictitious", sizeof(lp->d_packname));
+	lp->d_npartitions = MAXPARTITIONS;
+	DL_SETPSIZE(&lp->d_partitions[RAW_PART], dk->dk_nsecs);
+	lp->d_partitions[RAW_PART].p_fstype = FS_UNUSED;
+}
+
+static const uint8_t uuid_openbsd[16] = { 0xa0, 0xc7, 0x4c, 0x82, 0xa8, 0x36,
+    0xe3, 0x11, 0x89, 0x0a, 0x95, 0x25, 0x19, 0xad, 0x3f, 0x61 };
+static const uint8_t uuid_efi[16] = { 0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8,
+    0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b };
+static const uint8_t uuid_linux[16] = { 0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84,
+    0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4 };
+
+static int
+try_native(struct disk *dk, uint64_t sec, struct disklabel *out)
+{
+	char *b = malloc(dk->dk_secsize, M_TEMP, M_WAITOK);
+	struct disklabel *lp = (struct disklabel *)(b + LABELOFFSET);
+	int ok = 0;
+
+	if (disk_rw_sec(dk, sec, b, dk->dk_secsize, 1) == 0 &&
+	    lp->d_magic == DISKMAGIC && lp->d_magic2 == DISKMAGIC &&
+	    lp->d_npartitions <= MAXPARTITIONS && disk_cksum(lp) == 0) {
+		memcpy(out, lp, sizeof(*out));
+		ok = 1;
+	}
+	free(b, M_TEMP, dk->dk_secsize);
+	return ok;
+}
+
+static void
+disk_readlabel(struct disk *dk)
+{
+	struct disklabel *lp = &dk->dk_label;
+	uint8_t *s0 = malloc(512, M_TEMP, M_WAITOK);
+	uint8_t *s1 = malloc(512, M_TEMP, M_WAITOK);
+	int letter = 0, gpt = 0;
+
+	label_defaults(dk, lp);
+	dk->dk_native = dk->dk_canwrite = 0;
+	if (disk_rw_sec(dk, 0, s0, 512, 1) || disk_rw_sec(dk, 1, s1, 512, 1))
+		goto out;
+
+	struct gpt_header *gh = (struct gpt_header *)s1;
+	if (gh->gh_sig == GPTSIGNATURE) {
+		uint32_t n = MIN(gh->gh_part_num, 128), esz = gh->gh_part_size;
+		uint64_t lba = gh->gh_part_lba;
+		size_t bytes = roundup(n * esz, 512);
+		uint8_t *ents = malloc(bytes, M_TEMP, M_WAITOK);
+		gpt = 1;
+		if (esz >= sizeof(struct gpt_partition) &&
+		    disk_rw_sec(dk, lba, ents, bytes, 1) == 0) {
+			for (uint32_t i = 0; i < n; i++) {
+				struct gpt_partition *gp =
+				    (struct gpt_partition *)(ents + i * esz);
+				uint64_t st = gp->gp_lba_start;
+				uint64_t en = gp->gp_lba_end;
+				static const uint8_t zero[16];
+				if (memcmp(&gp->gp_type, zero, 16) == 0 || en < st)
+					continue;
+				if (memcmp(&gp->gp_type, uuid_openbsd, 16) == 0) {
+					dk->dk_labelsec = st + LABELSECTOR;
+					dk->dk_canwrite = 1;
+					if (try_native(dk, dk->dk_labelsec, lp)) {
+						dk->dk_native = 1;
+						free(ents, M_TEMP, bytes);
+						goto out;
+					}
+				}
+				/* spoof: next free letter, skipping 'c' */
+				if (letter == RAW_PART)
+					letter++;
+				if (letter >= MAXPARTITIONS)
+					continue;
+				struct partition *pp =
+				    &lp->d_partitions[letter++];
+				DL_SETPOFFSET(pp, st);
+				DL_SETPSIZE(pp, en - st + 1);
+				pp->p_fstype =
+				    memcmp(&gp->gp_type, uuid_efi, 16) == 0 ?
+				    FS_MSDOS :
+				    memcmp(&gp->gp_type, uuid_linux, 16) == 0 ?
+				    FS_EXT2FS :
+				    memcmp(&gp->gp_type, uuid_openbsd, 16) == 0 ?
+				    FS_BSDFFS : FS_OTHER;
+			}
+		}
+		free(ents, M_TEMP, bytes);
+	}
+	if (!gpt && s0[510] == 0x55 && s0[511] == 0xaa) {
+		/* MBR: an OpenBSD (0xA6) partition holds the label */
+		for (int i = 0; i < 4; i++) {
+			uint8_t *e = s0 + DOSPARTOFF + 16 * i;
+			uint32_t st = e[8] | e[9] << 8 | e[10] << 16 |
+			    (uint32_t)e[11] << 24;
+			uint32_t sz = e[12] | e[13] << 8 | e[14] << 16 |
+			    (uint32_t)e[15] << 24;
+			if (e[4] == DOSPTYP_OPENBSD) {
+				dk->dk_labelsec = st + LABELSECTOR;
+				dk->dk_canwrite = 1;
+				if (try_native(dk, dk->dk_labelsec, lp)) {
+					dk->dk_native = 1;
+					goto out;
+				}
+			} else if (e[4] != 0 && letter < MAXPARTITIONS) {
+				if (letter == RAW_PART)
+					letter++;
+				struct partition *pp =
+				    &lp->d_partitions[letter++];
+				DL_SETPOFFSET(pp, st);
+				DL_SETPSIZE(pp, sz);
+				pp->p_fstype = FS_OTHER;
+			}
+		}
+	} else if (!gpt) {
+		/* unpartitioned disk: label at sector 1, as on OpenBSD */
+		dk->dk_labelsec = LABELSECTOR;
+		dk->dk_canwrite = 1;
+		if (try_native(dk, LABELSECTOR, lp))
+			dk->dk_native = 1;
+	}
+out:
+	free(s0, M_TEMP, 512);
+	free(s1, M_TEMP, 512);
+	DL_SETPSIZE(&lp->d_partitions[RAW_PART], dk->dk_nsecs);
+	DL_SETPOFFSET(&lp->d_partitions[RAW_PART], 0);
+}
+
+static int
+disk_writelabel(struct disk *dk, struct disklabel *nl)
+{
+	char *b;
+	int err;
+
+	if (!dk->dk_canwrite)
+		return EINVAL;	/* needs an OpenBSD partition (or no MBR/GPT) */
+	nl->d_magic = nl->d_magic2 = DISKMAGIC;
+	nl->d_checksum = 0;
+	nl->d_checksum = disk_cksum(nl);
+	b = malloc(dk->dk_secsize, M_TEMP, M_WAITOK | M_ZERO);
+	if ((err = disk_rw_sec(dk, dk->dk_labelsec, b, dk->dk_secsize, 1)) == 0) {
+		memcpy(b + LABELOFFSET, nl, sizeof(*nl));
+		err = disk_rw_sec(dk, dk->dk_labelsec, b, dk->dk_secsize, 0);
+	}
+	free(b, M_TEMP, dk->dk_secsize);
+	if (err == 0) {
+		dk->dk_label = *nl;
+		dk->dk_native = 1;
+	}
+	return err;
+}
+
+int
+disk_attach(struct disk *dk)
+{
+	if (ndisks >= MAXDISKS)
+		return -1;
+	disks[ndisks] = dk;
+	dk->dk_unit = ndisks;	/* one namespace across drivers, keeps minors simple */
+	ndisks++;
+	disk_readlabel(dk);
+	printf("%s%d: %llu MiB, %s label", dk->dk_name, dk->dk_unit,
+	    dk->dk_nsecs / 2048, dk->dk_native ? "native" : "spoofed");
+	for (int i = 0; i < MAXPARTITIONS; i++) {
+		struct partition *pp = &dk->dk_label.d_partitions[i];
+		if (i != RAW_PART && DL_GETPSIZE(pp))
+			printf(" %c", 'a' + i);
+	}
+	printf("\n");
+	return 0;
+}
+
+/* ---- device entry points ---- */
+
+/* Translate a partition-relative request; returns 0 if done (error/EOF). */
+static int
+disk_bounds(struct disk *dk, int part, struct buf *bp)
+{
+	struct partition *pp = &dk->dk_label.d_partitions[part];
+	uint64_t size = DL_GETPSIZE(pp), nsec = howmany(bp->b_bcount, 512);
+
+	if (part >= MAXPARTITIONS || size == 0) {
+		bp->b_error = ENXIO;
+		goto bad;
+	}
+	if (bp->b_blkno < 0 || (uint64_t)bp->b_blkno + nsec > size) {
+		if ((uint64_t)bp->b_blkno == size) {
+			bp->b_resid = bp->b_bcount;	/* EOF */
+			biodone(bp);
+			return 0;
+		}
+		bp->b_error = EINVAL;
+		goto bad;
+	}
+	bp->b_rawblkno = bp->b_blkno + DL_GETPOFFSET(pp);
+	return 1;
+bad:
+	bp->b_flags |= B_ERROR;
+	biodone(bp);
+	return 0;
+}
+
+static void
+disk_strategy(struct buf *bp)
+{
+	int part;
+	struct disk *dk = disk_lookup(bp->b_dev, &part);
+
+	if (dk == NULL) {
+		bp->b_error = ENXIO;
+		bp->b_flags |= B_ERROR;
+		biodone(bp);
+		return;
+	}
+	if (disk_bounds(dk, part, bp))
+		dk->dk_strategy(dk, bp);
+}
+
+static int
+disk_open(dev_t dev, int flags, struct proc *p)
+{
+	int part;
+	struct disk *dk = disk_lookup(dev, &part);
+
+	if (dk == NULL || part >= MAXPARTITIONS)
+		return ENXIO;
+	if (part != RAW_PART &&
+	    DL_GETPSIZE(&dk->dk_label.d_partitions[part]) == 0)
+		return ENXIO;
+	return 0;
+}
+
+static int
+disk_close(dev_t dev, int flags, struct proc *p)
+{
+	bflush(makedev(BDEV_DISK, minor(dev)));
+	return 0;
+}
+
+static int
+disk_ioctl(dev_t dev, u_long cmd, void *data, int fflag, struct proc *p)
+{
+	int part, err;
+	struct disk *dk = disk_lookup(dev, &part);
+
+	if (dk == NULL)
+		return ENXIO;
+	switch (cmd) {
+	case DIOCGDINFO:
+	case DIOCGPDINFO:
+		*(struct disklabel *)data = dk->dk_label;
+		return 0;
+	case DIOCRLDINFO:
+		disk_readlabel(dk);
+		return 0;
+	case DIOCSDINFO:
+	case DIOCWDINFO:
+		if (!(fflag & FWRITE))
+			return EBADF;
+		if ((err = suser(p)) != 0)
+			return err;
+		if (cmd == DIOCSDINFO) {
+			dk->dk_label = *(struct disklabel *)data;
+			return 0;
+		}
+		return disk_writelabel(dk, (struct disklabel *)data);
+	}
+	return ENOTTY;
+}
+
+static int64_t
+disk_size(dev_t dev)
+{
+	int part;
+	struct disk *dk = disk_lookup(dev, &part);
+
+	if (dk == NULL || part >= MAXPARTITIONS)
+		return -1;
+	return DL_GETPSIZE(&dk->dk_label.d_partitions[part]);
+}
+
+/* Raw access: chunked, uncached transfers straight to the driver. */
+static int
+disk_rawio(dev_t dev, struct uio *uio, int rw)
+{
+	size_t chunk = 64 * 1024;
+	struct buf *bp;
+	int err = 0;
+
+	if (uio->uio_offset % DEV_BSIZE)
+		return EINVAL;
+	bp = geteblk(chunk);
+	while (uio->uio_resid > 0 && err == 0) {
+		size_t n = MIN(chunk, uio->uio_resid);
+		if (n % DEV_BSIZE)
+			n = roundup(n, DEV_BSIZE);
+		bp->b_flags = B_BUSY | B_RAW | (rw == UIO_READ ? B_READ : 0);
+		bp->b_dev = dev;
+		bp->b_blkno = uio->uio_offset / DEV_BSIZE;
+		bp->b_bcount = n;
+		bp->b_error = 0;
+		if (rw == UIO_WRITE) {
+			/* uiomove advances uio_offset itself */
+			if ((err = uiomove(bp->b_data, MIN(n, uio->uio_resid),
+			    uio)) != 0)
+				break;
+		}
+		disk_strategy(bp);
+		if ((err = biowait(bp)) != 0)
+			break;
+		size_t done = n - bp->b_resid;
+		if (rw == UIO_READ) {
+			if (done == 0)
+				break;	/* EOF */
+			err = uiomove(bp->b_data, MIN(done, uio->uio_resid),
+			    uio);
+		} else {
+			/* the block side may cache these sectors */
+			binval(makedev(BDEV_DISK, minor(dev)));
+		}
+	}
+	bp->b_flags |= B_INVAL;
+	brelse(bp);
+	return err;
+}
+
+static int
+rdisk_read(dev_t dev, struct uio *uio, int ioflag)
+{
+	return disk_rawio(dev, uio, UIO_READ);
+}
+
+static int
+rdisk_write(dev_t dev, struct uio *uio, int ioflag)
+{
+	return disk_rawio(dev, uio, UIO_WRITE);
+}
+
+static const struct bdevsw disk_bdevsw = {
+	"disk", disk_open, disk_close, disk_strategy, disk_ioctl, disk_size
+};
+
+static const struct cdevsw rdisk_cdevsw = {
+	"rdisk", disk_open, disk_close, rdisk_read, rdisk_write, disk_ioctl,
+	NULL, NULL
+};
+
+void
+disk_init(void)
+{
+	bufinit();
+	bdev_register(BDEV_DISK, &disk_bdevsw);
+	cdev_register(CDEV_RDISK, &rdisk_cdevsw);
+}
+
+/* /dev/<name><unit><part> and /dev/r<name><unit><part> for each disk. */
+void	make_node(const char *, enum vtype, mode_t, dev_t);
+
+void
+disk_mknodes(void)
+{
+	char path[32];
+
+	for (int u = 0; u < ndisks; u++) {
+		struct disk *dk = disks[u];
+		for (int i = 0; i < MAXPARTITIONS; i++) {
+			if (i != RAW_PART &&
+			    DL_GETPSIZE(&dk->dk_label.d_partitions[i]) == 0)
+				continue;
+			dev_t m = DISKMINOR(u, i);
+			snprintf(path, sizeof(path), "/dev/%s%d%c",
+			    dk->dk_name, u, 'a' + i);
+			make_node(path, VBLK, 0640, makedev(BDEV_DISK, m));
+			snprintf(path, sizeof(path), "/dev/r%s%d%c",
+			    dk->dk_name, u, 'a' + i);
+			make_node(path, VCHR, 0640, makedev(CDEV_RDISK, m));
+		}
+	}
+}

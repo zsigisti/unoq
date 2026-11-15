@@ -6,4 +6,7 @@ cd "$(dirname "$0")/.."
 ( sleep 6; cat "$input"; sleep "$secs" ) | timeout "$secs" \
   qemu-system-aarch64 -M virt,gic-version=3,acpi=off -cpu cortex-a53 -smp 4 \
   -m 2G -bios /usr/share/edk2/aarch64/QEMU_EFI.fd -nographic -no-reboot \
-  -drive format=raw,file=fat:rw:obj/esp -serial mon:stdio 2>&1 | tr -d '\r'
+  -drive format=raw,file=fat:rw:obj/esp -serial mon:stdio \
+  -global virtio-mmio.force-legacy=false \
+  -drive if=none,id=d0,format=raw,file=obj/disk.img \
+  -device virtio-blk-device,drive=d0 2>&1 | tr -d '\r'

@@ -8,6 +8,7 @@ typedef __intptr_t	intptr_t;
 #ifndef NULL
 #define NULL	((void *)0)
 #endif
+#define NODEV	(dev_t)(-1)
 #define true	1
 #define false	0
 #define nitems(a)	(sizeof(a) / sizeof((a)[0]))

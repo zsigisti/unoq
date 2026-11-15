@@ -16,12 +16,27 @@ struct cdevsw {
 	struct tty *(*d_tty)(dev_t);
 };
 
+struct buf;
+struct bdevsw {
+	const char *d_name;
+	int	(*d_open)(dev_t, int flags, struct proc *);
+	int	(*d_close)(dev_t, int flags, struct proc *);
+	void	(*d_strategy)(struct buf *);
+	int	(*d_ioctl)(dev_t, u_long, void *, int fflag, struct proc *);
+	int64_t	(*d_size)(dev_t);	/* DEV_BSIZE blocks */
+};
+#define NBDEV		8
+#define BDEV_DISK	0
+extern const struct bdevsw *bdevsw[NBDEV];
+void	bdev_register(int major, const struct bdevsw *);
+const struct bdevsw *bdevsw_lookup(dev_t);
+
 #define NCDEV		16
 #define CDEV_CONS	0	/* /dev/console, /dev/ttyS0 */
 #define CDEV_CTTY	1	/* /dev/tty */
 #define CDEV_MEM	2	/* minor 2 null, 12 zero */
 #define CDEV_RANDOM	3
-#define CDEV_MMC	4	/* raw eMMC (later) */
+#define CDEV_RDISK	4	/* raw disks (rvd0a, rsd0c, ...) */
 
 extern const struct cdevsw *cdevsw[NCDEV];
 void	cdev_register(int major, const struct cdevsw *);

@@ -57,6 +57,7 @@ vn_ioctl(struct file *fp, u_long cmd, void *data, struct proc *p)
 			return 0;
 		return ENOTTY;
 	case VCHR:
+	case VBLK:
 		return VOP(vp, ioctl)(vp, cmd, data, fp->f_flag, p);
 	default:
 		return ENOTTY;

@@ -28,13 +28,16 @@ extern const char ramdisk_start[], ramdisk_end[];
 struct mount	*tmpfs_mount(const char *, mode_t);
 void		 cdev_init(void);
 void		 random_init(void);
+void		 disk_init(void);
+void		 syncer_start(void);
+void		 disk_mknodes(void);
 void		 time_init(void);
 void		 cpio_extract(const char *, size_t);
 void		 syscall_trace(int);
 size_t		 malloc_inuse(void);
 void		 led_rgb(int, int, int);
 
-static void
+void
 make_node(const char *path, enum vtype type, mode_t mode, dev_t dev)
 {
 	struct nameidata nd;
@@ -217,6 +220,7 @@ main(void)
 	random_init();
 	uvm_init();
 	cdev_init();
+	disk_init();
 	sched_init();
 	vfs_init_root();
 	if (cmdline_get("strace"))
@@ -238,6 +242,8 @@ main(void)
 	led_rgb(0, 1, 0);	/* green: scheduler reached */
 	cpu_boot_secondaries();
 	autoconf_deferred();
+	disk_mknodes();
+	syncer_start();
 	printf("kernel: %zu KiB malloc in use, entering scheduler\n",
 	    malloc_inuse() / 1024);
 	intr_enable();
