@@ -40,7 +40,12 @@ def dumpvars(d, extra=()):
     v = {}
     for line in r.stdout.splitlines():
         k, _, val = line.partition('=')
-        v[k] = val.replace('\\ ', ' ').split()
+        # the :Q output is one level of shell quoting: split like a shell
+        try:
+            toks = shlex.split(val)
+        except ValueError:
+            toks = val.split()
+        v[k] = [t for t in toks if t != '']
     return v
 
 
@@ -140,6 +145,34 @@ def build(kind, d, name=None, out=None, extra=(), libs=()):
 
     jobs = []
     generated = {p.name: p for p in gen_hash_helpers(v, outdir, paths, d)}
+    allgen = list(dict.fromkeys(v.get('GENERATED', []) +
+                                v.get('BUILDFIRST', [])))
+    gens = [g for g in allgen if not g.endswith('.h')] + \
+        [g for g in allgen if g.endswith('.h')]
+    if gens:
+        # let OpenBSD's own rules generate them (awk/sh/host tools)
+        gdir = outdir / 'gen'
+        gdir.mkdir(parents=True, exist_ok=True)
+        # rules may name sources as "sibling/file" (vi: common/options.awk)
+        for sib in d.parent.iterdir():
+            link = gdir / sib.name
+            if sib.is_dir() and not link.exists():
+                link.symlink_to(sib)
+        cross = ' '.join(BASE[:5] + ['-D__OpenBSD__'])
+        env = dict(os.environ, MAKEOBJDIR=str(gdir))
+        r = subprocess.run(['bmake', '-m', str(MK), '-C', str(d),
+                            'MACHINE=arm64', 'MACHINE_ARCH=aarch64',
+                            'MACHINE_CPU=aarch64', 'CC=' + cross,
+                            'CPP=' + cross + ' -E', 'HOSTCC=cc',
+                            'AWK=awk', 'HOSTCFLAGS=-O1 -I' + str(d) +
+                            ' -I' + str(gdir), *extra, *gens],
+                           env=env, capture_output=True, text=True)
+        if r.returncode:
+            sys.exit(f'generating {gens} failed:\n{r.stdout}\n{r.stderr}')
+        for g in gens:
+            if (gdir / g).exists():
+                generated[g] = gdir / g
+        fl = fl + ['-I' + str(gdir)]
     for s in v.get('SRCS', []):
         if s.endswith('.h'):
             continue
