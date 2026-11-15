@@ -11,6 +11,7 @@
 #include <sys/resource.h>
 #include <sys/mman.h>
 #include <sys/lock.h>
+#include <sys/fcntl.h>
 #include <machine/cpu.h>
 #include <machine/cpufunc.h>
 #include <uvm/uvm_extern.h>
@@ -159,6 +160,26 @@ start_init(void *arg)
 	strlcpy(p->p_pgrp->pg_session->s_login, "root",
 	    sizeof(p->p_pgrp->pg_session->s_login));
 
+	/* fds 0-2 on the console, so init can talk before it sets up */
+	{
+		struct vnode *cvp;
+		int vn_open(struct proc *, int, const char *, int, mode_t,
+		    struct vnode **);
+		if (vn_open(p, AT_FDCWD, "/dev/console", FREAD | FWRITE, 0,
+		    &cvp) == 0) {
+			struct file *fp = falloc();
+			int fd;
+			fp->f_type = DTYPE_VNODE;
+			fp->f_ops = &vnops;
+			fp->f_data = cvp;
+			fp->f_flag = FREAD | FWRITE;
+			fd_install(p, fp, &fd, 0);
+			for (int i = 1; i < 3; i++) {
+				fhold(fp);
+				fd_install(p, fp, &fd, 0);
+			}
+		}
+	}
 	if (uvm_map(vm, &page, PAGE_SIZE, PROT_READ | PROT_WRITE, 0, NULL, 0,
 	    0, 1) != 0)
 		panic("start_init: no argument page");

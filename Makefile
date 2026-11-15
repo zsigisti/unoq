@@ -79,5 +79,5 @@ qemu: $(OBJ)/esp/EFI/BOOT/BOOTAA64.EFI
 clean:
 	rm -rf $(OBJ)
 
--include $(shell find $(OBJ) -name '*.d' 2>/dev/null)
+-include $(shell find $(OBJ)/sys -name '*.d' 2>/dev/null)
 .PHONY: all qemu clean
