@@ -19,6 +19,7 @@
 #include <uvm/uvm_extern.h>
 
 struct proc	proc0;
+static volatile int root_ready;
 static struct sigacts sigacts0;
 static struct filedesc *fd0;
 
@@ -72,11 +73,47 @@ mount_on(const char *path, struct mount *mp)
 	}
 }
 
+int	ffs_mountfs(dev_t, int, const char *, struct mount **);
+int	disk_byname(const char *, dev_t *);
+
+/* root=vd0a (or sd0a ...): FFS2 root on that partition */
+static struct mount *
+mount_disk_root(void)
+{
+	const char *r = cmdline_get("root");
+	char from[32];
+	struct mount *mp;
+	dev_t dev;
+	int err;
+
+	if (r == NULL || *r == 0 || strcmp(r, "ramdisk") == 0)
+		return NULL;
+	snprintf(from, sizeof(from), "/dev/%s", r);
+	for (char *c = from; *c; c++)
+		if (*c == ' ')
+			*c = 0;
+	if (disk_byname(from + 5, &dev) != 0) {
+		printf("root: no disk partition %s, using the ramdisk\n", from);
+		return NULL;
+	}
+	if ((err = ffs_mountfs(dev, cmdline_get("ro") != NULL, from, &mp))) {
+		printf("root: cannot mount %s (error %d), using the ramdisk\n",
+		    from, err);
+		return NULL;
+	}
+	printf("root: %s (ffs%s)\n", from,
+	    (mp->mnt_flag & 1) ? ", read-only" : "");
+	return mp;
+}
+
 static void
 vfs_init_root(void)
 {
-	struct mount *mp = tmpfs_mount("root", 0755);
+	struct mount *mp = mount_disk_root();
+	int disk = mp != NULL;
 
+	if (mp == NULL)
+		mp = tmpfs_mount("root", 0755);
 	rootvnode = mp->mnt_root;
 	strlcpy(mp->mnt_on, "/", sizeof(mp->mnt_on));
 	vfs_mount(NULL, mp);
@@ -84,7 +121,9 @@ vfs_init_root(void)
 	vref(rootvnode);
 	proc0.p_root = NULL;
 
-	if ((uintptr_t)ramdisk_end > (uintptr_t)ramdisk_start) {
+	if (disk) {
+		/* the on-disk root carries everything but /dev and /tmp */
+	} else if ((uintptr_t)ramdisk_end > (uintptr_t)ramdisk_start) {
 		cpio_extract(ramdisk_start, ramdisk_end - ramdisk_start);
 		printf("root: tmpfs, %zu KiB ramdisk unpacked\n",
 		    (size_t)(ramdisk_end - ramdisk_start) / 1024);
@@ -152,6 +191,8 @@ start_init(void *arg)
 	int err = ENOENT;
 
 	KERNEL_LOCK();
+	while (!root_ready)
+		tsleep(&root_ready, 0, "rootwait", hz);
 	p->p_flag &= ~P_SYSTEM;
 	p->p_vmspace = vm = uvmspace_alloc();
 	pmap_activate(vm->vm_pmap);
@@ -222,30 +263,31 @@ main(void)
 	cdev_init();
 	disk_init();
 	sched_init();
-	vfs_init_root();
+	/* pid 1; it waits for root_ready before touching the file system */
+	initproc = kthread_create(start_init, NULL, "init");
 	if (cmdline_get("strace"))
 		syscall_trace(1);
-
-	/* start_init turns this kernel thread into a user process */
-	initproc = kthread_create(start_init, NULL, "init");
-	tty_kthread_start();
-	time_init();
 	if (cmdline_get("autoreboot")) {
 		extern uint64_t autoreboot_tick;
 		int secs = (int)strtol(cmdline_get("autoreboot"), NULL, 0);
 		autoreboot_tick = (uint64_t)(secs > 0 ? secs : 60) * hz;
 	}
 
-	/* after autoreboot and with interrupts on, so a wedged driver
-	 * cannot take the board with it */
+	/* interrupts on and autoreboot armed before drivers that could
+	 * wedge the board; disks must exist before the root is mounted */
 	intr_enable();
 	led_rgb(0, 1, 0);	/* green: scheduler reached */
-	cpu_boot_secondaries();
 	autoconf_deferred();
+	vfs_init_root();
 	disk_mknodes();
 	syncer_start();
+	tty_kthread_start();
+	time_init();
+	cpu_boot_secondaries();
+
+	root_ready = 1;
+	wakeup(&root_ready);
 	printf("kernel: %zu KiB malloc in use, entering scheduler\n",
 	    malloc_inuse() / 1024);
-	intr_enable();
 	sched_idle();
 }

@@ -75,9 +75,12 @@ sys_reboot(SYSARGS)
 	if ((err = suser(p)) != 0)
 		return err;
 	if (!(opt & RB_NOSYNC))
-		TAILQ_FOREACH(mp, &mountlist, mnt_list)
-			if (mp->mnt_sync)
+		TAILQ_FOREACH(mp, &mountlist, mnt_list) {
+			if (mp->mnt_shutdown)
+				mp->mnt_shutdown(mp);
+			else if (mp->mnt_sync)
 				mp->mnt_sync(mp);
+		}
 	printf("\n%s\n", (opt & RB_HALT) ? ((opt & RB_POWERDOWN) ?
 	    "powering off" : "halted") : "rebooting");
 	if (opt & RB_HALT) {

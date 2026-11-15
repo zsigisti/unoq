@@ -73,6 +73,21 @@ ffs_sync(struct mount *mp)
 	return 0;
 }
 
+/* reboot/halt: write everything and mark the file system clean */
+static int
+ffs_shutdown(struct mount *mp)
+{
+	struct ffsmount *ump = mp->mnt_data;
+
+	if (ump->um_ronly)
+		return 0;
+	ffs_sync(mp);
+	ump->um_fs->fs_clean = 1;
+	ffs_sbupdate(ump);
+	bflush(ump->um_dev);
+	return 0;
+}
+
 static int
 ffs_statfs(struct mount *mp, void *arg)
 {
@@ -194,6 +209,7 @@ ffs_mountfs(dev_t dev, int ronly, const char *from, struct mount **mpp)
 	mp->mnt_statfs = ffs_statfs;
 	mp->mnt_sync = ffs_sync;
 	mp->mnt_unmount = ffs_unmount;
+	mp->mnt_shutdown = ffs_shutdown;
 	strlcpy(mp->mnt_from, from, sizeof(mp->mnt_from));
 	ump->um_mount = mp;
 	if ((err = ffs_iget(ump, ROOTINO, &mp->mnt_root)) != 0) {

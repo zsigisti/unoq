@@ -100,6 +100,7 @@ struct mount {
 	int		 (*mnt_statfs)(struct mount *, void *);
 	int		 (*mnt_sync)(struct mount *);
 	int		 (*mnt_unmount)(struct mount *);
+	int		 (*mnt_shutdown)(struct mount *);	/* reboot: leave clean */
 };
 extern TAILQ_HEAD(mntlist, mount) mountlist;
 

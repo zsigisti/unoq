@@ -1295,3 +1295,33 @@ sys___pledge_open(SYSARGS)
 	return do_open(p, AT_FDCWD, (void *)args[0], (int)args[1],
 	    (mode_t)args[2], retval);
 }
+
+/* ---- file flags (chflags) ---- */
+
+int
+sys_chflags(SYSARGS)
+{
+	struct vattr va;
+	va_null(&va);
+	va.va_flags = (u_int)args[1];
+	return setattr_path(p, AT_FDCWD, (void *)args[0], 1, &va, 1);
+}
+
+int
+sys_chflagsat(SYSARGS)
+{
+	struct vattr va;
+	va_null(&va);
+	va.va_flags = (u_int)args[2];
+	return setattr_path(p, (int)args[0], (void *)args[1],
+	    !((int)args[3] & AT_SYMLINK_NOFOLLOW), &va, 1);
+}
+
+int
+sys_fchflags(SYSARGS)
+{
+	struct vattr va;
+	va_null(&va);
+	va.va_flags = (u_int)args[1];
+	return setattr_fd(p, (int)args[0], &va, 1);
+}
