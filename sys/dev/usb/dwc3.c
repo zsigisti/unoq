@@ -389,6 +389,13 @@ handle_setup(struct dwc3 *sc)
 	dcache_inv_poc((vaddr_t)sc->setup_buf, 8);
 	memcpy(s, sc->setup_buf, sizeof(*s));
 	sc->ep0_three = s->wLength != 0;
+	{
+		static int nsetup;
+		if (nsetup++ < 16)
+			printf("dwc3: setup %02x %02x %04x %04x %04x\n",
+			    s->bmRequestType, s->bRequest, s->wValue, s->wIndex,
+			    s->wLength);
+	}
 	sc->line_coding_out = 0;
 
 	if (type == 0x20) {		/* class (CDC ACM) */
@@ -588,11 +595,20 @@ dev_event(struct dwc3 *sc, uint32_t e)
 	}
 }
 
+static unsigned	nintr, nevents, nzero, logged;
+
 static int
 dwc3_intr(void *arg, struct trapframe *tf)
 {
 	struct dwc3 *sc = arg;
 	uint32_t count;
+
+	if (++nintr > 20000 && nevents == 0) {
+		printf("dwc3: interrupt storm, no events delivered; "
+		    "GEVNTCOUNT %#x, disabling irq\n", rd(sc, GEVNTCOUNT));
+		intr_disable_irq(sc->irq);
+		return 1;
+	}
 
 	spin_lock(&sc->lock);
 	wr(sc, GEVNTSIZ, GEVNTSIZ_INTMASK | EVTBUF_SIZE);
@@ -602,6 +618,17 @@ dwc3_intr(void *arg, struct trapframe *tf)
 			uint32_t e = *(volatile uint32_t *)(sc->evt +
 			    sc->evt_pos);
 			sc->evt_pos = (sc->evt_pos + 4) % EVTBUF_SIZE;
+			if (e == 0) {
+				if (nzero++ < 4)
+					printf("dwc3: zero event: event-buffer "
+					    "DMA not reaching RAM (SMMU?)\n");
+				continue;
+			}
+			nevents++;
+			if (logged < 24) {
+				logged++;
+				printf("dwc3: evt %08x\n", e);
+			}
 			if (e & 1) {
 				if (((e >> 1) & 0x7f) == 0)
 					dev_event(sc, e);
@@ -673,16 +700,14 @@ core_init(struct dwc3 *sc)
 		printf("dwc3: unexpected id, giving up\n");
 		return -1;
 	}
-	/* core + PHY soft reset */
-	wr(sc, GCTL, rd(sc, GCTL) | GCTL_CORESOFTRESET);
-	wr(sc, GUSB3PIPECTL, rd(sc, GUSB3PIPECTL) | U3_PHYSOFTRST);
-	wr(sc, GUSB2PHYCFG, rd(sc, GUSB2PHYCFG) | U2_PHYSOFTRST);
-	delay(100000);
-	wr(sc, GUSB3PIPECTL, rd(sc, GUSB3PIPECTL) & ~U3_PHYSOFTRST);
-	wr(sc, GUSB2PHYCFG, rd(sc, GUSB2PHYCFG) & ~U2_PHYSOFTRST);
-	delay(100000);
-	wr(sc, GCTL, rd(sc, GCTL) & ~GCTL_CORESOFTRESET);
-
+	/*
+	 * No GCTL/PHY soft reset: with the USB3 PHY unpowered that hangs
+	 * the register interface (seen on the board as an SoC crash dump).
+	 * The GCC block reset already reset the controller; Linux also only
+	 * uses DCTL.CSFTRST on this core revision.
+	 */
+	printf("dwc3: gctl %#x gusb2phycfg %#x gusb3pipectl %#x\n",
+	    rd(sc, GCTL), rd(sc, GUSB2PHYCFG), rd(sc, GUSB3PIPECTL));
 	v = rd(sc, GCTL);
 	v &= ~(GCTL_SCALEDOWN_MASK | GCTL_DSBLCLKGTNG | GCTL_PRTCAP_MASK);
 	v |= GCTL_PRTCAPDIR(2);		/* device */
@@ -691,6 +716,7 @@ core_init(struct dwc3 *sc)
 	/* quirks from the board DT: no U2 PHY suspend, no ENBLSLPM */
 	wr(sc, GUSB2PHYCFG, rd(sc, GUSB2PHYCFG) & ~(U2_SUSPHY | U2_ENBLSLPM));
 
+	printf("dwc3: device mode set\n");
 	/* device soft reset */
 	wr(sc, DCTL, DCTL_CSFTRST);
 	for (int i = 0; i < 5000 && (rd(sc, DCTL) & DCTL_CSFTRST); i++)
@@ -700,6 +726,7 @@ core_init(struct dwc3 *sc)
 		return -1;
 	}
 
+	printf("dwc3: soft reset done\n");
 	/* event buffer */
 	wr(sc, GEVNTADRLO, (uint32_t)sc->evt_pa);
 	wr(sc, GEVNTADRHI, (uint32_t)(sc->evt_pa >> 32));
@@ -712,12 +739,17 @@ core_init(struct dwc3 *sc)
 	wr(sc, DCFG, v);
 	wr(sc, DEVTEN, (1U << 0) | (1U << 1) | (1U << 2));
 
-	depcmd(sc, EP0OUT, CMD_DEPSTARTCFG, 0, 0, 0);
+	printf("dwc3: event buffer at %#lx\n", sc->evt_pa);
+	if (depcmd(sc, EP0OUT, CMD_DEPSTARTCFG, 0, 0, 0) < 0)
+		printf("dwc3: DEPSTARTCFG failed\n");
+	printf("dwc3: startcfg done\n");
 	ep_config(sc, EP0OUT, EPTYPE_CONTROL, 64, 0);
 	ep_config(sc, EP0IN, EPTYPE_CONTROL, 64, 0);
+	printf("dwc3: ep0 configured\n");
 	wr(sc, DALEPENA, (1U << EP0OUT) | (1U << EP0IN));
 	ep0_setup_stage(sc);
 
+	printf("dwc3: ep0 armed, starting\n");
 	wr(sc, DCTL, rd(sc, DCTL) | DCTL_RUN_STOP);
 	for (int i = 0; i < 1000 && (rd(sc, DSTS) & DSTS_DEVCTRLHLT); i++)
 		delay(100);

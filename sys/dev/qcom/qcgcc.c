@@ -46,10 +46,11 @@ wait_clear(vaddr_t reg, uint32_t bit, const char *what)
 }
 
 static void
-branch_on(uint32_t off)
+branch_on(uint32_t off, const char *name)
 {
 	mmio_write32(gcc + off, mmio_read32(gcc + off) | CBCR_ENABLE);
-	wait_clear(gcc + off, CBCR_OFF, "branch");
+	if (wait_clear(gcc + off, CBCR_OFF, "branch"))
+		printf("qcgcc: %s stays off (non-fatal if unused)\n", name);
 }
 
 /* RCG2: src select [10:8], divider [4:0] = 2*div-1 (half-integer). */
@@ -98,14 +99,14 @@ qcgcc_usb_enable(void)
 	rcg_set(GCC_USB30_PRIM_MASTER_RCGR, 1, 9);
 	rcg_set(GCC_USB30_PRIM_MOCK_UTMI_RCGR, 0, 1);
 
-	branch_on(GCC_CFG_NOC_USB3_PRIM_AXI_CBCR);
-	branch_on(GCC_SYS_NOC_USB3_PRIM_AXI_CBCR);
-	branch_on(GCC_USB30_PRIM_MASTER_CBCR);
-	branch_on(GCC_USB30_PRIM_SLEEP_CBCR);
-	branch_on(GCC_USB30_PRIM_MOCK_UTMI_CBCR);
-	branch_on(GCC_AHB2PHY_USB_CBCR);
-	branch_on(GCC_USB3_PRIM_PHY_COM_AUX_CBCR);
-	branch_on(GCC_USB3_PRIM_CLKREF_CBCR);
+	branch_on(GCC_CFG_NOC_USB3_PRIM_AXI_CBCR, "cfg_noc_usb3_prim_axi_cbcr");
+	branch_on(GCC_SYS_NOC_USB3_PRIM_AXI_CBCR, "sys_noc_usb3_prim_axi_cbcr");
+	branch_on(GCC_USB30_PRIM_MASTER_CBCR, "usb30_prim_master_cbcr");
+	branch_on(GCC_USB30_PRIM_SLEEP_CBCR, "usb30_prim_sleep_cbcr");
+	branch_on(GCC_USB30_PRIM_MOCK_UTMI_CBCR, "usb30_prim_mock_utmi_cbcr");
+	branch_on(GCC_AHB2PHY_USB_CBCR, "ahb2phy_usb_cbcr");
+	branch_on(GCC_USB3_PRIM_PHY_COM_AUX_CBCR, "usb3_prim_phy_com_aux_cbcr");
+	branch_on(GCC_USB3_PRIM_CLKREF_CBCR, "usb3_prim_clkref_cbcr");
 
 	/* controller reset */
 	bcr_pulse(GCC_USB30_PRIM_BCR);
