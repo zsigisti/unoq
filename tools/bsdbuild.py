@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Cross-build OpenBSD userland pieces for this kernel.
+
+OpenBSD's Makefiles are evaluated by bmake with a shim mk directory
+(tools/bsdmk) that only reports variables (SRCS, .PATH, CFLAGS, LDADD,
+...).  This script then compiles with clang for aarch64-unknown-openbsd
+against obj/sysroot and archives (lib) or statically links (prog).
+
+  bsdbuild.py lib  <openbsd-dir> [--name X]
+  bsdbuild.py prog <openbsd-dir> [--out PATH]
+"""
+import argparse, concurrent.futures as cf, os, re, shlex, subprocess, sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / 'obj' / 'mirror'
+OBJ = ROOT / 'obj'
+SYSROOT = OBJ / 'sysroot'
+MK = ROOT / 'tools' / 'bsdmk'
+LIBDIR = SYSROOT / 'usr' / 'lib'
+JOBS = os.cpu_count() or 4
+
+RESDIR = subprocess.run(['clang', '-print-resource-dir'], capture_output=True,
+                        text=True).stdout.strip()
+BASE = ['clang', '--target=aarch64-unknown-openbsd', '-nostdinc',
+        '-isystem', str(SYSROOT / 'usr/include'),
+        '-idirafter', RESDIR + '/include',
+        '-fno-pic', '-fno-pie', '-mno-outline-atomics', '-mcpu=cortex-a53',
+        '-fstack-protector-strong', '-fno-common', '-D__OpenBSD__',
+        '-Wno-error', '-Wno-unused-command-line-argument']
+
+
+def dumpvars(d, extra=()):
+    r = subprocess.run(['bmake', '-m', str(MK), '-C', str(d),
+                        'MACHINE=arm64', 'MACHINE_ARCH=aarch64',
+                        'MACHINE_CPU=aarch64', *extra,
+                        'dumpvars'], capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f'bmake failed in {d}:\n{r.stderr}')
+    v = {}
+    for line in r.stdout.splitlines():
+        k, _, val = line.partition('=')
+        v[k] = val.replace('\\ ', ' ').split()
+    return v
+
+
+def find(name, paths, d):
+    for p in [d, *paths]:
+        f = Path(p) / name
+        if f.exists():
+            return f
+    return None
+
+
+def run(cmd, cwd=None):
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    if r.returncode:
+        return ' '.join(map(shlex.quote, cmd)) + '\n' + r.stderr
+    return None
+
+
+def cflags_of(v):
+    fl = v.get('CFLAGS', []) + v.get('CPPFLAGS', []) + v.get('COPTS', [])
+    # drop host-specific bits from OpenBSD's defaults
+    drop = {'-pipe', '-Werror'}
+    return [f for f in fl if f not in drop]
+
+
+def compile_one(src, out, fl):
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if src.suffix in ('.S', '.s'):
+        afl = [f for f in fl if f.startswith(('-I', '-D'))]
+        cmd = BASE + afl + ['-c', str(src), '-o', str(out)]
+    elif src.suffix in ('.cc', '.cpp', '.cxx'):
+        cmd = [BASE[0] + '++'] + BASE[1:] + fl + ['-c', str(src), '-o',
+                                                   str(out)]
+    else:
+        cmd = BASE + ['-std=gnu99'] + fl + ['-c', str(src), '-o', str(out)]
+    return run(cmd, cwd=src.parent)
+
+
+def gen_syscalls(v, outdir, fl, ainc):
+    """libc/sys/Makefile.inc stub generation."""
+    jobs = []
+    kinds = [('ASM', 'RSYSCALL({n})'),
+             ('ASM_NOERR', 'PSEUDO_NOERROR({n},{n})'),
+             ('PSEUDO', 'PSEUDO({n},{s})'),
+             ('PSEUDO_NOERR', 'PSEUDO_NOERROR({n},{s})'),
+             ('HIDDEN', 'RSYSCALL_HIDDEN({s})')]
+    for var, tmpl in kinds:
+        for o in v.get(var, []):
+            n = o[:-2]
+            s = n[1:] if n.startswith('_') else n
+            body = f'\t.file "{n}.S"\n#include "SYS.h"\n' + \
+                tmpl.format(n=n, s=s) + '\n'
+            f = outdir / 'gen' / f'{n}.S'
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(body)
+            jobs.append((f, outdir / f'{n}.o', fl + ainc))
+    return jobs
+
+
+def gen_hash_helpers(v, outdir, paths, d):
+    """libc/hash: md5hl.c etc. from helper.c."""
+    srcs = []
+    helper = find('helper.c', paths, d)
+    if not helper:
+        return srcs
+    for f in v.get('CLEANFILES', []):
+        m = re.match(r'(\w+?)hl\.c$', f)
+        if not m:
+            continue
+        h = m.group(1)
+        txt = helper.read_text()
+        up = h.upper().replace('SHA512_256', 'SHA512_256')
+        hdr = {'md5': 'md5.h', 'rmd160': 'rmd160.h', 'sha1': 'sha1.h'}.get(
+            h, 'sha2.h')
+        txt = txt.replace('hashinc', hdr).replace('HASH', up)
+        if h == 'sha512_256':
+            txt = txt.replace('SHA512_256_CTX', 'SHA2_CTX')
+        elif h.startswith('sha2') or h.startswith('sha3') or \
+                h.startswith('sha5'):
+            txt = txt.replace(f'{up}_CTX', 'SHA2_CTX')
+        out = outdir / 'gen' / f
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(txt)
+        srcs.append(out)
+    return srcs
+
+
+def build(kind, d, name=None, out=None, extra=(), libs=()):
+    d = Path(d).resolve()
+    v = dumpvars(d, extra)
+    paths = v.get('.PATH', [])
+    fl = cflags_of(v) + ['-I' + str(d)]
+    lib = name or (v['LIB'][0] if v.get('LIB') else None)
+    prog = v['PROG'][0] if v.get('PROG') else d.name
+    outdir = OBJ / 'build' / (f'lib{lib}' if kind == 'lib' else prog)
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    jobs = []
+    generated = {p.name: p for p in gen_hash_helpers(v, outdir, paths, d)}
+    for s in v.get('SRCS', []):
+        if s.endswith('.h'):
+            continue
+        if s.endswith('.y') or s.endswith('.l'):
+            src = find(s, paths, d)
+            gen = outdir / 'gen' / (Path(s).stem + '.c')
+            gen.parent.mkdir(parents=True, exist_ok=True)
+            if s.endswith('.y'):
+                e = run(['byacc', '-d', '-o', str(gen), str(src)]) if \
+                    subprocess.run(['which', 'byacc'], capture_output=True
+                                   ).returncode == 0 else \
+                    run(['bison', '-y', '-d', '-o', str(gen), str(src)])
+                hdr = gen.with_suffix('.h')
+                if hdr.exists():
+                    (outdir / 'gen' / (Path(s).stem + '.h')).write_bytes(
+                        hdr.read_bytes())
+                    (outdir / 'gen' / 'y.tab.h').write_bytes(hdr.read_bytes())
+            else:
+                e = run(['flex', '-o', str(gen), str(src)])
+            if e:
+                sys.exit(e)
+            fl = fl + ['-I' + str(outdir / 'gen')]
+            jobs.append((gen, outdir / (Path(s).stem + '.o'), None))
+            continue
+        src = generated.get(s) or find(s, paths, d)
+        if src is None:
+            print(f'warning: {s} not found', file=sys.stderr)
+            continue
+        jobs.append((src, outdir / (Path(s).stem + '.o'), None))
+    # objects listed only in OBJS (e.g. libc's _atomic_lock.o)
+    have = {o.stem for _, o, _ in jobs}
+    stubs = {o[:-2] for k in ('ASM', 'ASM_NOERR', 'PSEUDO', 'PSEUDO_NOERR',
+                              'HIDDEN') for o in v.get(k, [])}
+    for o in v.get('OBJS', []):
+        stem = o[:-2] if o.endswith('.o') else None
+        if not stem or stem in have or stem in stubs:
+            continue
+        for ext in ('.c', '.S', '.s'):
+            src = find(stem + ext, paths, d)
+            if src:
+                jobs.append((src, outdir / (stem + '.o'), None))
+                have.add(stem)
+                break
+    ainc = v.get('AINC', [])
+    jobs = [(a, b, fl + (ainc if a.suffix in ('.S', '.s') else []))
+            for a, b, _ in jobs]
+    if kind == 'lib' and v.get('ASM') is not None:
+        jobs += gen_syscalls(v, outdir, fl, v.get('AINC', []))
+
+    errors = 0
+    with cf.ThreadPoolExecutor(JOBS) as ex:
+        futs = {ex.submit(compile_one, s, o, f): s for s, o, f in jobs}
+        for fu in cf.as_completed(futs):
+            e = fu.result()
+            if e:
+                errors += 1
+                print(f'--- {futs[fu].name}\n{e}', file=sys.stderr)
+    objs = [str(o) for _, o, _ in jobs]
+    if errors:
+        sys.exit(f'{errors} compile errors in {d}')
+
+    if kind == 'lib':
+        a = out or (LIBDIR / f'lib{lib}.a')
+        Path(a).unlink(missing_ok=True)
+        e = run(['llvm-ar', 'rcs', str(a)] + objs)
+        if e:
+            sys.exit(e)
+        print(f'{a}: {len(objs)} objects')
+        return a
+
+    # program: static link
+    out = Path(out or (OBJ / 'root' / 'bin' / prog))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ldadd = []
+    for x in v.get('LDADD', []) + list(libs):
+        if x.startswith('-l') or x.startswith('-L'):
+            ldadd.append(x)
+    crt = [str(LIBDIR / f) for f in ('crt0.o', 'crtbegin.o')]
+    cmd = ['ld.lld', '-static', '--no-pie', '-z', 'max-page-size=4096',
+           '-L', str(LIBDIR), '-o', str(out)] + crt + objs + ldadd + \
+        ['-lc', '-lcompiler_rt', str(LIBDIR / 'crtend.o')]
+    e = run(cmd)
+    if e:
+        sys.exit(e)
+    print(f'{out}')
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('kind', choices=['lib', 'prog'])
+    ap.add_argument('dir')
+    ap.add_argument('--name')
+    ap.add_argument('--out')
+    ap.add_argument('-D', action='append', default=[],
+                    help='bmake variable overrides')
+    ap.add_argument('-l', action='append', default=[], dest='libs')
+    a = ap.parse_args()
+    d = Path(a.dir)
+    if not d.is_absolute():
+        d = SRC / d
+    build(a.kind, d, a.name, a.out, [f'-D{x}' if '=' not in x else x
+                                     for x in a.D],
+          [f'-l{x}' for x in a.libs])
+
+
+if __name__ == '__main__':
+    main()

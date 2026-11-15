@@ -1,0 +1,22 @@
+#!/bin/sh
+# Cross C compiler/linker for the target: OpenBSD headers + our libc,
+# static non-PIE aarch64 executables.  Usage like cc(1).
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+SR=$ROOT/obj/sysroot
+RES=$(clang -print-resource-dir)
+link=1
+for a in "$@"; do
+	case $a in -c|-S|-E|-M|-MM) link=0;; esac
+done
+set -- --target=aarch64-unknown-openbsd -nostdinc \
+	-isystem "$SR/usr/include" -idirafter "$RES/include" \
+	-fno-pic -fno-pie -mno-outline-atomics -mcpu=cortex-a53 \
+	-fstack-protector-strong -Wno-unused-command-line-argument "$@"
+if [ $link = 1 ]; then
+	exec clang "$@" -fuse-ld=lld -nostdlib -static -Wl,--no-pie \
+		-Wl,-z,max-page-size=4096 -L"$SR/usr/lib" \
+		"$SR/usr/lib/crt0.o" "$SR/usr/lib/crtbegin.o" \
+		-Wl,--start-group -lc -lcompiler_rt -Wl,--end-group \
+		"$SR/usr/lib/crtend.o"
+fi
+exec clang "$@"
