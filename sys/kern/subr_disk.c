@@ -279,6 +279,25 @@ disk_attach(struct disk *dk)
 	return 0;
 }
 
+/* "vd0a" -> block device number */
+int
+disk_byname(const char *name, dev_t *devp)
+{
+	for (int u = 0; u < ndisks; u++) {
+		size_t nl = strlen(disks[u]->dk_name);
+		if (strncmp(name, disks[u]->dk_name, nl) != 0)
+			continue;
+		char *end;
+		long unit = strtol(name + nl, &end, 10);
+		if (end == name + nl || unit != u || end[0] < 'a' ||
+		    end[0] >= 'a' + MAXPARTITIONS || end[1] != 0)
+			continue;
+		*devp = makedev(BDEV_DISK, DISKMINOR(u, end[0] - 'a'));
+		return 0;
+	}
+	return ENXIO;
+}
+
 /* ---- device entry points ---- */
 
 /* Translate a partition-relative request; returns 0 if done (error/EOF). */

@@ -252,6 +252,31 @@ oneshot_restore(EFI_HANDLE image)
 	puts16("efiboot: oneshot: next boot uses the previous default\n");
 }
 
+/* Read a small file from the boot partition; returns bytes or -1. */
+static long
+esp_read(EFI_HANDLE image, CHAR16 *path, char *buf, UINTN max)
+{
+	EFI_GUID lip = LOADED_IMAGE_GUID, fsg = SIMPLE_FS_GUID;
+	EFI_LOADED_IMAGE *li;
+	EFI_SIMPLE_FS *fs;
+	EFI_FILE *root, *f;
+	UINTN n = max;
+
+	if (BS->HandleProtocol(image, &lip, (void **)&li) != EFI_SUCCESS ||
+	    BS->HandleProtocol(li->DeviceHandle, &fsg, (void **)&fs) !=
+	    EFI_SUCCESS || fs->OpenVolume(fs, &root) != EFI_SUCCESS)
+		return -1;
+	if (root->Open(root, &f, path, FILE_MODE_READ, 0) != EFI_SUCCESS) {
+		root->Close(root);
+		return -1;
+	}
+	if (f->Read(f, &n, buf) != EFI_SUCCESS)
+		n = 0;
+	f->Close(f);
+	root->Close(root);
+	return (long)n;
+}
+
 static int
 has_word(const char *s, const char *w)
 {
@@ -363,6 +388,17 @@ efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
 		bi->bi_cmdline[j] = 0;
 	}
 
+	/* no options from a boot manager: \cmdline.txt on the ESP */
+	if (bi->bi_cmdline[0] == 0) {
+		char cb[BI_CMDLINE];
+		long n = esp_read(image, (CHAR16 *)L"\\cmdline.txt", cb,
+		    sizeof(cb) - 1);
+		for (long i = 0; i < n; i++)
+			bi->bi_cmdline[i] = (cb[i] == '\n' || cb[i] == '\r') ?
+			    ' ' : cb[i];
+		if (n > 0)
+			bi->bi_cmdline[n] = 0;
+	}
 	if (has_word(bi->bi_cmdline, "oneshot"))
 		oneshot_restore(image);
 

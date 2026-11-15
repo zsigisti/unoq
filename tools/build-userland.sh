@@ -23,7 +23,9 @@ tools/xcc -O2 -D_XOPEN_SOURCE_EXTENDED -DNDEBUG -I obj/mirror/lib/libcurses \
     -I $G -c $G/fallback.c -o obj/build/libcurses/fallback.o
 llvm-ar rcs obj/sysroot/usr/lib/libcurses.a obj/build/libcurses/fallback.o
 
-rm -rf $R; mkdir -p $R/bin $R/sbin $R/usr/bin $R/usr/sbin $R/etc $R/root $R/tmp
+rm -rf $R; mkdir -p $R/bin $R/sbin $R/usr/bin $R/usr/sbin $R/etc $R/root $R/tmp \
+    $R/var/run $R/var/log $R/var/db $R/mnt $R/dev
+: > $R/var/run/utmp; : > $R/var/log/wtmp
 tools/xcc -O2 -Wall -o $R/sbin/init userland/init/init.c
 $B prog bin/ksh --out $R/bin/ksh
 ln -sf ksh $R/bin/sh
