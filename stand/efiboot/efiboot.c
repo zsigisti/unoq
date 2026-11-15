@@ -1,0 +1,418 @@
+/*
+ * efiboot: the EFI application systemd-boot (or any UEFI) starts.
+ *
+ * It carries the kernel ELF inside itself, copies it to a 2 MiB aligned
+ * physical region, builds the kernel's first translation tables (DMAP of
+ * RAM, kernel image at KERNBASE, identity map of the image in TTBR0),
+ * records the memory map, exits boot services and jumps to the kernel's
+ * physical entry point.
+ */
+#include <sys/types.h>
+#include <machine/bootinfo.h>
+#include <machine/pte.h>
+#include "efi.h"
+
+extern const uint8_t kernel_elf[], kernel_elf_end[];
+
+static EFI_SYSTEM_TABLE		*ST;
+static EFI_BOOT_SERVICES	*BS;
+
+/* ---------- tiny libc ---------- */
+
+static void *
+memset(void *d, int c, size_t n)
+{
+	uint8_t *p = d;
+	while (n--)
+		*p++ = (uint8_t)c;
+	return d;
+}
+
+static void *
+memcpy(void *d, const void *s, size_t n)
+{
+	uint8_t *p = d;
+	const uint8_t *q = s;
+	while (n--)
+		*p++ = *q++;
+	return d;
+}
+
+/* clang may emit calls to these */
+void *__memset(void *d, int c, size_t n) __attribute__((alias("memset")));
+
+static void
+puts16(const char *s)
+{
+	CHAR16 buf[160];
+	size_t i = 0;
+
+	while (*s) {
+		if (*s == '\n' && i < nitems(buf) - 2)
+			buf[i++] = '\r';
+		buf[i++] = (CHAR16)*s++;
+		if (i >= nitems(buf) - 2) {
+			buf[i] = 0;
+			ST->ConOut->OutputString(ST->ConOut, buf);
+			i = 0;
+		}
+	}
+	buf[i] = 0;
+	ST->ConOut->OutputString(ST->ConOut, buf);
+}
+
+static void
+puthex(uint64_t v)
+{
+	char b[19];
+	int i;
+
+	b[0] = '0';
+	b[1] = 'x';
+	for (i = 0; i < 16; i++)
+		b[2 + i] = "0123456789abcdef"[(v >> (60 - 4 * i)) & 0xf];
+	b[18] = 0;
+	puts16(b);
+}
+
+static void __attribute__((noreturn))
+fail(const char *why, EFI_STATUS st)
+{
+	puts16("efiboot: ");
+	puts16(why);
+	puts16(" status=");
+	puthex(st);
+	puts16("\n");
+	for (;;)
+		BS->Stall(1000000);
+}
+
+static int
+guid_eq(const EFI_GUID *a, const EFI_GUID *b)
+{
+	const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
+	for (int i = 0; i < 16; i++)
+		if (x[i] != y[i])
+			return 0;
+	return 1;
+}
+
+/* ---------- ELF ---------- */
+
+typedef struct {
+	uint8_t		e_ident[16];
+	uint16_t	e_type, e_machine;
+	uint32_t	e_version;
+	uint64_t	e_entry, e_phoff, e_shoff;
+	uint32_t	e_flags;
+	uint16_t	e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum,
+			e_shstrndx;
+} Elf64_Ehdr;
+
+typedef struct {
+	uint32_t	p_type, p_flags;
+	uint64_t	p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align;
+} Elf64_Phdr;
+
+#define PT_LOAD	1
+
+/* ---------- page tables ---------- */
+
+static uint64_t	pt_pool, pt_pool_end, pt_next;
+
+static uint64_t *
+pt_alloc(void)
+{
+	if (pt_next >= pt_pool_end)
+		fail("page table pool exhausted", 0);
+	uint64_t *p = (uint64_t *)pt_next;
+	pt_next += PAGE_SIZE;
+	memset(p, 0, PAGE_SIZE);
+	return p;
+}
+
+/*
+ * Map [va, va+len) -> pa with the given leaf attributes, using 2M blocks
+ * where alignment allows.  39-bit VA: L1 (1G) -> L2 (2M) -> L3 (4K).
+ */
+static void
+map_range(uint64_t *l1, uint64_t va, uint64_t pa, uint64_t len, uint64_t attr)
+{
+	while (len > 0) {
+		unsigned i1 = (va >> L1_SHIFT) & Ln_ADDR_MASK;
+		unsigned i2 = (va >> L2_SHIFT) & Ln_ADDR_MASK;
+		unsigned i3 = (va >> L3_SHIFT) & Ln_ADDR_MASK;
+		uint64_t *l2, *l3;
+
+		if ((l1[i1] & ATTR_DESCR_MASK) != L1_TABLE)
+			l1[i1] = (uint64_t)pt_alloc() | L1_TABLE;
+		l2 = (uint64_t *)(l1[i1] & ATTR_ADDR_MASK);
+
+		if (((va | pa) & L2_OFFSET) == 0 && len >= L2_SIZE &&
+		    l2[i2] == 0) {
+			l2[i2] = pa | attr | L2_BLOCK;
+			va += L2_SIZE;
+			pa += L2_SIZE;
+			len -= L2_SIZE;
+			continue;
+		}
+		if ((l2[i2] & ATTR_DESCR_MASK) == L2_BLOCK) {
+			/* already covered by a block (overlapping regions) */
+			uint64_t skip = L2_SIZE - (va & L2_OFFSET);
+			if (skip > len)
+				skip = len;
+			va += skip;
+			pa += skip;
+			len -= skip;
+			continue;
+		}
+		if ((l2[i2] & ATTR_DESCR_MASK) != L2_TABLE)
+			l2[i2] = (uint64_t)pt_alloc() | L2_TABLE;
+		l3 = (uint64_t *)(l2[i2] & ATTR_ADDR_MASK);
+		l3[i3] = pa | attr | L3_PAGE;
+		va += PAGE_SIZE;
+		pa += PAGE_SIZE;
+		len -= PAGE_SIZE;
+	}
+}
+
+static void
+dcache_clean_range(uint64_t start, uint64_t len)
+{
+	uint64_t ctr, line, end = start + len;
+
+	__asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+	line = 4ULL << ((ctr >> 16) & 0xf);
+	for (start &= ~(line - 1); start < end; start += line)
+		__asm volatile("dc civac, %0" :: "r"(start) : "memory");
+	__asm volatile("dsb sy" ::: "memory");
+}
+
+static int
+is_ram(uint32_t type)
+{
+	switch (type) {
+	case EfiLoaderCode: case EfiLoaderData:
+	case EfiBootServicesCode: case EfiBootServicesData:
+	case EfiConventionalMemory: case EfiACPIReclaimMemory:
+	case EfiRuntimeServicesCode: case EfiRuntimeServicesData:
+	case EfiPersistentMemory:
+		return 1;
+	}
+	return 0;
+}
+
+/* ---------- main ---------- */
+
+typedef void (*kentry_t)(uint64_t bootinfo_pa);
+
+EFI_STATUS
+efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
+{
+	EFI_GUID lip_guid = LOADED_IMAGE_GUID, fdt_guid = FDT_TABLE_GUID;
+	EFI_LOADED_IMAGE *li = NULL;
+	const Elf64_Ehdr *eh = (const Elf64_Ehdr *)kernel_elf;
+	const Elf64_Phdr *ph;
+	struct bootinfo *bi;
+	uint64_t kva_lo = ~0ULL, kva_hi = 0, kpa, kpa_raw, kpages, kspan;
+	uint64_t bi_pa, el, map_size, desc_size, map_key;
+	uint64_t *ttbr1, *ttbr0;
+	EFI_MEMORY_DESCRIPTOR *mmap = NULL;
+	uint32_t desc_ver;
+	EFI_STATUS st;
+	int i;
+
+	ST = systab;
+	BS = systab->BootServices;
+	puts16("efiboot: starting\n");
+
+	__asm volatile("mrs %0, CurrentEL" : "=r"(el));
+	el = (el >> 2) & 3;
+
+	if (eh->e_ident[0] != 0x7f || eh->e_ident[1] != 'E' ||
+	    eh->e_machine != 183 /* EM_AARCH64 */)
+		fail("embedded kernel is not an AArch64 ELF", 0);
+
+	ph = (const Elf64_Phdr *)(kernel_elf + eh->e_phoff);
+	for (i = 0; i < eh->e_phnum; i++) {
+		if (ph[i].p_type != PT_LOAD)
+			continue;
+		if (ph[i].p_vaddr < kva_lo)
+			kva_lo = ph[i].p_vaddr;
+		if (ph[i].p_vaddr + ph[i].p_memsz > kva_hi)
+			kva_hi = ph[i].p_vaddr + ph[i].p_memsz;
+	}
+	if (kva_lo != KERNBASE)
+		fail("kernel not linked at KERNBASE", kva_lo);
+
+	/*
+	 * Image plus 2 MiB of slack the kernel uses for its boot stack and
+	 * early allocations, rounded to 2 MiB.
+	 */
+	kspan = roundup(kva_hi - kva_lo + L2_SIZE, L2_SIZE);
+	kpages = (kspan + L2_SIZE) / PAGE_SIZE;	/* extra 2M for alignment */
+	st = BS->AllocatePages(AllocateAnyPages, EfiLoaderCode, kpages,
+	    &kpa_raw);
+	if (EFI_ERROR(st))
+		fail("AllocatePages(kernel)", st);
+	kpa = roundup(kpa_raw, L2_SIZE);
+	memset((void *)kpa, 0, kspan);
+	for (i = 0; i < eh->e_phnum; i++) {
+		if (ph[i].p_type != PT_LOAD)
+			continue;
+		memcpy((void *)(kpa + ph[i].p_vaddr - KERNBASE),
+		    kernel_elf + ph[i].p_offset, ph[i].p_filesz);
+	}
+
+	/* page table pool: 4 MiB */
+	st = BS->AllocatePages(AllocateAnyPages, EfiLoaderData, 1024, &pt_pool);
+	if (EFI_ERROR(st))
+		fail("AllocatePages(pt)", st);
+	pt_next = pt_pool;
+	pt_pool_end = pt_pool + 1024 * PAGE_SIZE;
+
+	st = BS->AllocatePages(AllocateAnyPages, EfiLoaderData,
+	    howmany(sizeof(*bi), PAGE_SIZE), &bi_pa);
+	if (EFI_ERROR(st))
+		fail("AllocatePages(bootinfo)", st);
+	bi = (struct bootinfo *)bi_pa;
+	memset(bi, 0, sizeof(*bi));
+	bi->bi_magic = BOOTINFO_MAGIC;
+	bi->bi_version = BOOTINFO_VERSION;
+	bi->bi_kern_pa = kpa;
+	bi->bi_kern_size = kspan;
+	bi->bi_efi_systab = (uint64_t)systab;
+	bi->bi_entry_el = el;
+
+	/* command line: UCS-2 LoadOptions from systemd-boot */
+	if (BS->HandleProtocol(image, &lip_guid, (void **)&li) == EFI_SUCCESS &&
+	    li->LoadOptions != NULL) {
+		CHAR16 *o = li->LoadOptions;
+		size_t n = li->LoadOptionsSize / 2, j = 0;
+		for (size_t k = 0; k < n && o[k] && j < BI_CMDLINE - 1; k++)
+			bi->bi_cmdline[j++] = o[k] < 0x80 ? (char)o[k] : '?';
+		bi->bi_cmdline[j] = 0;
+	}
+
+	/* device tree: copy it next to bootinfo so it survives */
+	for (UINTN t = 0; t < systab->NumberOfTableEntries; t++) {
+		EFI_CONFIGURATION_TABLE *ct = &systab->ConfigurationTable[t];
+		if (guid_eq(&ct->VendorGuid, &fdt_guid)) {
+			const uint8_t *f = ct->VendorTable;
+			uint32_t sz = (uint32_t)f[4] << 24 | f[5] << 16 |
+			    f[6] << 8 | f[7];
+			uint64_t fpa;
+			st = BS->AllocatePages(AllocateAnyPages, EfiLoaderData,
+			    howmany(sz, PAGE_SIZE), &fpa);
+			if (EFI_ERROR(st))
+				fail("AllocatePages(fdt)", st);
+			memcpy((void *)fpa, f, sz);
+			bi->bi_fdt_pa = fpa;
+			bi->bi_fdt_size = sz;
+		}
+	}
+	if (bi->bi_fdt_pa == 0)
+		puts16("efiboot: warning: no device tree from firmware\n");
+
+	puts16("efiboot: kernel at ");
+	puthex(kpa);
+	puts16(" EL");
+	puthex(el);
+	puts16("\n");
+
+	/* memory map: size it, allocate with headroom, then ExitBootServices */
+	map_size = 0;
+	BS->GetMemoryMap(&map_size, NULL, &map_key, &desc_size, &desc_ver);
+	map_size += 16 * desc_size;
+	if (BS->AllocatePool(EfiLoaderData, map_size, (void **)&mmap))
+		fail("AllocatePool(mmap)", 0);
+
+	ttbr1 = pt_alloc();
+	ttbr0 = pt_alloc();
+
+	for (int tries = 0;; tries++) {
+		UINTN sz = map_size;
+		st = BS->GetMemoryMap(&sz, mmap, &map_key, &desc_size,
+		    &desc_ver);
+		if (EFI_ERROR(st))
+			fail("GetMemoryMap", st);
+
+		/*
+		 * Build the bootinfo memory list and the DMAP.  This must not
+		 * call boot services (it would change map_key), so only the
+		 * preallocated pool is used.
+		 */
+		bi->bi_nmem = 0;
+		for (UINTN off = 0; off < sz; off += desc_size) {
+			EFI_MEMORY_DESCRIPTOR *d = (void *)((uint8_t *)mmap +
+			    off);
+			uint64_t s = d->PhysicalStart;
+			uint64_t len = d->NumberOfPages * PAGE_SIZE;
+			uint32_t type;
+
+			if (!is_ram(d->Type))
+				continue;
+			switch (d->Type) {
+			case EfiConventionalMemory:
+			case EfiBootServicesCode:
+			case EfiBootServicesData:
+			case EfiLoaderCode:
+				type = BI_MEM_FREE;
+				break;
+			case EfiLoaderData:
+				/* ours: kernel, tables, bootinfo, fdt */
+				type = BI_MEM_KERNEL;
+				break;
+			default:
+				type = BI_MEM_RESERVED;
+			}
+			if (bi->bi_nmem < BI_MAXMEM) {
+				struct bi_mem *m = &bi->bi_mem[bi->bi_nmem];
+				if (bi->bi_nmem > 0 && m[-1].type == type &&
+				    m[-1].start + m[-1].size == s) {
+					m[-1].size += len;
+				} else {
+					m->start = s;
+					m->size = len;
+					m->type = type;
+					bi->bi_nmem++;
+				}
+			}
+			if (s + len <= DMAP_SIZE)
+				map_range(ttbr1, PHYS_TO_DMAP(s), s, len,
+				    ATTR_AF | ATTR_SH_IS | ATTR_IDX(MAIR_IDX_WB)
+				    | ATTR_AP_KRW | ATTR_UXN);
+		}
+
+		/* kernel image: RWX for now, tightened by pmap_bootstrap */
+		map_range(ttbr1, KERNBASE, kpa, kspan, ATTR_AF | ATTR_SH_IS |
+		    ATTR_IDX(MAIR_IDX_WB) | ATTR_AP_KRW | ATTR_UXN);
+		/* identity map of the image for the MMU switch */
+		map_range(ttbr0, kpa, kpa, kspan, ATTR_AF | ATTR_SH_IS |
+		    ATTR_IDX(MAIR_IDX_WB) | ATTR_AP_KRW | ATTR_UXN);
+
+		st = BS->ExitBootServices(image, map_key);
+		if (st == EFI_SUCCESS)
+			break;
+		if (tries > 4)
+			fail("ExitBootServices", st);
+		/* map changed under us: tables are idempotent, retry */
+	}
+
+	/* No boot services from here on.  ConOut is gone too. */
+	bi->bi_ttbr1 = (uint64_t)ttbr1;
+	bi->bi_ttbr0 = (uint64_t)ttbr0;
+	bi->bi_ptpool_pa = pt_next;
+	bi->bi_ptpool_npages = (pt_pool_end - pt_next) / PAGE_SIZE;
+
+	dcache_clean_range(kpa, kspan);
+	dcache_clean_range(pt_pool, pt_pool_end - pt_pool);
+	dcache_clean_range(bi_pa, sizeof(*bi));
+	if (bi->bi_fdt_pa)
+		dcache_clean_range(bi->bi_fdt_pa, bi->bi_fdt_size);
+	__asm volatile("ic iallu; dsb sy; isb" ::: "memory");
+
+	((kentry_t)(kpa + eh->e_entry - KERNBASE))(bi_pa);
+	for (;;)
+		;
+}

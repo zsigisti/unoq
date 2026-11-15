@@ -1,0 +1,38 @@
+#ifndef _MACHINE_CPU_H_
+#define _MACHINE_CPU_H_
+#include <sys/param.h>
+#include <machine/frame.h>
+
+struct proc;
+
+struct cpu_info {
+	int		ci_cpuid;	/* must be first: cpu_number() */
+	int		ci_flags;
+	uint64_t	ci_mpidr;
+	struct proc	*ci_curproc;
+	struct proc	*ci_idleproc;
+	int		ci_want_resched;
+	uint64_t	ci_ticks;
+	uint64_t	ci_idle_ticks;
+	vaddr_t		ci_boot_stack;
+	volatile int	ci_running;
+};
+#define CPUF_PRESENT	0x1
+#define CPUF_RUNNING	0x2
+
+extern struct cpu_info cpu_info[MAXCPUS];
+
+static inline struct cpu_info *
+curcpu(void)
+{
+	struct cpu_info *ci;
+	__asm volatile("mrs %0, tpidr_el1" : "=r"(ci));
+	return ci;
+}
+
+#define curproc	(curcpu()->ci_curproc)
+
+void	ipi_handler(int, struct trapframe *);
+void	cpu_boot_secondaries(void);
+void	cpu_idle(void);
+#endif

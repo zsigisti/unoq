@@ -1,0 +1,134 @@
+/* Machine-dependent startup: from locore to main(). */
+#include <sys/systm.h>
+#include <sys/malloc.h>
+#include <sys/msgbuf.h>
+#include <machine/bootinfo.h>
+#include <machine/cpufunc.h>
+#include <machine/pmap.h>
+#include <machine/intr.h>
+#include <machine/cpu.h>
+#include <dev/ofw/fdt.h>
+#include <dev/ofw/openfirm.h>
+#include <dev/uart/uart.h>
+#include <uvm/uvm_page.h>
+
+struct cpu_info	cpu_info[MAXCPUS];
+int		ncpus = 1;
+struct bootinfo	*bootinfo;
+char		boot_cmdline[BI_CMDLINE];
+static int	panic_reboot = -1;	/* -1: default (reboot if no UART) */
+
+void	psci_init(void);
+void	agtimer_init(void);
+void	main(void);
+extern char _end[];
+
+/* key=value lookup in the boot command line */
+const char *
+cmdline_get(const char *key)
+{
+	size_t kl = strlen(key);
+
+	for (const char *p = boot_cmdline; *p;) {
+		while (*p == ' ')
+			p++;
+		if (strncmp(p, key, kl) == 0 && (p[kl] == '=' || p[kl] == ' ' ||
+		    p[kl] == 0))
+			return p[kl] == '=' ? p + kl + 1 : "";
+		while (*p && *p != ' ')
+			p++;
+	}
+	return NULL;
+}
+
+static void
+setup_msgbuf(void)
+{
+	const char *v = cmdline_get("msgbuf");
+	char *end;
+
+	if (v == NULL)
+		return;
+	paddr_t pa = strtoul(v, &end, 0);
+	size_t sz = (*end == ',') ? strtoul(end + 1, NULL, 0) : 0x100000;
+	if (pa == 0 || sz < PAGE_SIZE)
+		return;
+	uvm_reserve(pa, sz);
+	msgbuf_persist(pa, sz);
+	printf("msgbuf: persistent at %#lx size %#lx\n", pa, sz);
+}
+
+void
+panic_halt(void)
+{
+	if (panic_reboot) {
+		printf("rebooting in 5 seconds\n");
+		delay(5000000);
+		cpu_reset();
+	}
+	printf("halted\n");
+	for (;;)
+		wfi();
+}
+
+void
+initarm(paddr_t bi_pa)
+{
+	struct bootinfo *bi = (struct bootinfo *)PHYS_TO_DMAP(bi_pa);
+
+	cpu_info[0].ci_cpuid = 0;
+	cpu_info[0].ci_flags = CPUF_PRESENT | CPUF_RUNNING;
+	cpu_info[0].ci_mpidr = READ_SPECIALREG(mpidr_el1) & 0xff00ffffffULL;
+	WRITE_SPECIALREG(tpidr_el1, &cpu_info[0]);
+
+	if (bi->bi_magic != BOOTINFO_MAGIC)
+		for (;;)
+			wfi();
+	bootinfo = bi;
+	strlcpy(boot_cmdline, bi->bi_cmdline, sizeof(boot_cmdline));
+
+	pmap_bootstrap(bi);
+	if (bi->bi_fdt_pa)
+		fdt_init((void *)PHYS_TO_DMAP(bi->bi_fdt_pa));
+	console_init();
+
+	printf("\n%s booting on ", "unoq");
+	{
+		char model[64] = "unknown";
+		OF_getprop(OF_peer(0), "model", model, sizeof(model));
+		model[sizeof(model) - 1] = 0;
+		printf("%s\n", model);
+	}
+	printf("cmdline: %s\n", boot_cmdline);
+	printf("entered at EL%lu, kernel at pa %#lx\n", bi->bi_entry_el,
+	    bi->bi_kern_pa);
+
+	/* keep the loader's pieces and the device tree out of the pool */
+	uvm_reserve(bi->bi_kern_pa, bi->bi_kern_size);
+	uvm_reserve(bi_pa, sizeof(*bi));
+	if (bi->bi_fdt_pa)
+		uvm_reserve(bi->bi_fdt_pa, bi->bi_fdt_size);
+	{
+		const char *v = cmdline_get("panic");
+		if (v)
+			panic_reboot = strcmp(v, "reboot") == 0;
+	}
+	setup_msgbuf();
+	uvm_page_init(bi);
+	{
+		size_t total, nfree;
+		uvm_page_stats(&total, &nfree);
+		printf("memory: %lu MiB usable, %lu MiB free\n",
+		    total >> 8, nfree >> 8);
+	}
+	if (panic_reboot == -1)
+		panic_reboot = cmdline_get("msgbuf") != NULL;
+	pmap_protect_kernel();
+
+	psci_init();
+	gic_init();
+	agtimer_init();
+	console_intr_init();
+
+	main();
+}
