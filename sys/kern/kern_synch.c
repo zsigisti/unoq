@@ -1,0 +1,364 @@
+/*
+ * Scheduler, sleep and wakeup.
+ *
+ * One global run queue under sched_lock, round-robin with a 50 ms
+ * quantum.  The kernel is not preemptive: a running thread gives up the
+ * CPU only by sleeping, or at userret() when its quantum expired.
+ * sched_lock is held across cpu_switchto() and released by whichever
+ * thread runs next (see sched_trampoline_unlock for new threads).
+ */
+#include <sys/systm.h>
+#include <sys/proc.h>
+#include <sys/lock.h>
+#include <machine/cpu.h>
+#include <machine/cpufunc.h>
+#include <machine/intr.h>
+
+#define QUANTUM		5		/* ticks */
+
+struct spinlock		sched_lock;
+static TAILQ_HEAD(, proc) runq = TAILQ_HEAD_INITIALIZER(runq);
+static TAILQ_HEAD(, proc) sleepq = TAILQ_HEAD_INITIALIZER(sleepq);
+
+/* ---- giant lock ---- */
+
+static volatile uint32_t biglock;
+static int		 biglock_owner = -1;
+static int		 biglock_depth;
+
+void
+KERNEL_LOCK(void)
+{
+	int me = cpu_number();
+
+	if (biglock_owner == me) {
+		biglock_depth++;
+		return;
+	}
+	while (__atomic_exchange_n(&biglock, 1, __ATOMIC_ACQUIRE))
+		while (biglock)
+			__asm volatile("yield");
+	biglock_owner = me;
+	biglock_depth = 1;
+}
+
+void
+KERNEL_UNLOCK(void)
+{
+	KASSERT(biglock_owner == cpu_number());
+	if (--biglock_depth == 0) {
+		biglock_owner = -1;
+		__atomic_store_n(&biglock, 0, __ATOMIC_RELEASE);
+	}
+}
+
+int
+KERNEL_LOCKED(void)
+{
+	return biglock_owner == cpu_number();
+}
+
+int
+kernel_lock_release_all(void)
+{
+	int d;
+
+	if (biglock_owner != cpu_number())
+		return 0;
+	d = biglock_depth;
+	biglock_depth = 0;
+	biglock_owner = -1;
+	__atomic_store_n(&biglock, 0, __ATOMIC_RELEASE);
+	return d;
+}
+
+void
+kernel_lock_reacquire(int depth)
+{
+	if (depth == 0)
+		return;
+	KERNEL_LOCK();
+	biglock_depth = depth;
+}
+
+/* ---- run queue ---- */
+
+void
+sched_init(void)
+{
+}
+
+/* sched_lock held */
+void
+sched_add(struct proc *p)
+{
+	p->p_stat = SRUN;
+	TAILQ_INSERT_TAIL(&runq, p, p_runq);
+	/* kick an idle CPU */
+	for (int i = 0; i < ncpus; i++) {
+		struct cpu_info *ci = &cpu_info[i];
+		if (ci != curcpu() && ci->ci_curproc == ci->ci_idleproc &&
+		    (ci->ci_flags & CPUF_RUNNING)) {
+			intr_send_ipi(i, IPI_RESCHED);
+			break;
+		}
+	}
+}
+
+void
+sched_trampoline_unlock(void)
+{
+	spin_unlock(&sched_lock);
+}
+
+/*
+ * Give up the CPU.  Caller holds sched_lock and has set curproc's state
+ * (SRUN and queued, SSLEEP, SSTOP, SZOMB...).
+ */
+void
+mi_switch(void)
+{
+	struct cpu_info *ci = curcpu();
+	struct proc *old = ci->ci_curproc, *new;
+
+	KASSERT(spin_held(&sched_lock));
+	new = TAILQ_FIRST(&runq);
+	if (new)
+		TAILQ_REMOVE(&runq, new, p_runq);
+	else
+		new = ci->ci_idleproc;
+	ci->ci_want_resched = 0;
+	if (new == old) {
+		old->p_stat = SONPROC;
+		return;
+	}
+	new->p_slice = QUANTUM;
+	cpu_switchto(old, new);
+	/* back on old; still holding sched_lock (taken by whoever switched to us) */
+}
+
+void
+yield(void)
+{
+	struct proc *p = curproc;
+	int depth = kernel_lock_release_all();
+
+	spin_lock(&sched_lock);
+	if (p != curcpu()->ci_idleproc)
+		sched_add(p);
+	mi_switch();
+	spin_unlock(&sched_lock);
+	kernel_lock_reacquire(depth);
+}
+
+void
+need_resched(void)
+{
+	curcpu()->ci_want_resched = 1;
+}
+
+/* Clock interrupt, every CPU. */
+void
+sched_tick(void)
+{
+	struct cpu_info *ci = curcpu();
+	struct proc *p = ci->ci_curproc, *q, *nq;
+
+	ci->ci_ticks++;
+	if (p && p != ci->ci_idleproc && --p->p_slice <= 0)
+		ci->ci_want_resched = 1;
+	if (p == ci->ci_idleproc)
+		ci->ci_idle_ticks++;
+
+	if (ci->ci_cpuid != 0)
+		return;
+	/* sleep timeouts */
+	spin_lock(&sched_lock);
+	for (q = TAILQ_FIRST(&sleepq); q; q = nq) {
+		nq = TAILQ_NEXT(q, p_runq);
+		if (q->p_sleepend && q->p_sleepend <= ticks) {
+			q->p_slptimeo = 1;
+			TAILQ_REMOVE(&sleepq, q, p_runq);
+			q->p_wchan = NULL;
+			sched_add(q);
+		}
+	}
+	if (TAILQ_FIRST(&runq) && ci->ci_curproc == ci->ci_idleproc)
+		ci->ci_want_resched = 1;
+	spin_unlock(&sched_lock);
+}
+
+/* ---- sleep / wakeup ---- */
+
+int
+tsleep(const volatile void *chan, int pri, const char *wmesg, int timo)
+{
+	struct proc *p = curproc;
+	int depth, sig = 0, err = 0;
+
+	KASSERT(p != curcpu()->ci_idleproc);
+	if (pri & PCATCH) {
+		/* check before sleeping so a pending signal is not lost */
+		if ((sig = cursig(p)) != 0)
+			goto signalled;
+	}
+	depth = kernel_lock_release_all();
+	spin_lock(&sched_lock);
+	if ((pri & PCATCH) && p->p_siglist & ~p->p_sigmask) {
+		spin_unlock(&sched_lock);
+		kernel_lock_reacquire(depth);
+		if ((sig = cursig(p)) != 0)
+			goto signalled;
+		depth = kernel_lock_release_all();
+		spin_lock(&sched_lock);
+	}
+	p->p_wchan = chan;
+	p->p_wmesg = wmesg;
+	p->p_slptimeo = 0;
+	p->p_sleepend = timo ? ticks + timo : 0;
+	if (pri & PCATCH)
+		p->p_flag |= P_SINTR;
+	else
+		p->p_flag &= ~P_SINTR;
+	p->p_stat = SSLEEP;
+	TAILQ_INSERT_TAIL(&sleepq, p, p_runq);
+	mi_switch();
+	p->p_flag &= ~P_SINTR;
+	p->p_wchan = NULL;
+	p->p_sleepend = 0;
+	if (p->p_slptimeo)
+		err = EWOULDBLOCK;
+	spin_unlock(&sched_lock);
+	kernel_lock_reacquire(depth);
+	if (err)
+		return err;
+	if ((pri & PCATCH) && (sig = cursig(p)) != 0)
+		goto signalled;
+	return 0;
+
+signalled:
+	if (p->p_sigacts->ps_sigact[sig].sa_flags & SA_RESTART)
+		return ERESTART;
+	return EINTR;
+}
+
+int
+tsleep_nsec(const volatile void *chan, int pri, const char *wmesg,
+    uint64_t nsec)
+{
+	uint64_t t;
+
+	if (nsec == 0)
+		return tsleep(chan, pri, wmesg, 0);
+	t = (nsec * hz + 999999999ULL) / 1000000000ULL;
+	if (t == 0)
+		t = 1;
+	if (t > 0x7fffffff)
+		t = 0;
+	return tsleep(chan, pri, wmesg, (int)t);
+}
+
+/* sched_lock held */
+static void
+wake(struct proc *p)
+{
+	TAILQ_REMOVE(&sleepq, p, p_runq);
+	p->p_wchan = NULL;
+	if (p->p_stat == SSLEEP)
+		sched_add(p);
+}
+
+/*
+ * poll/select sleep on selchan; any wakeup may have made a descriptor
+ * ready, so they are woken too and re-scan (cheap on a small system).
+ */
+int selchan;
+
+void
+wakeup(const volatile void *chan)
+{
+	struct proc *p, *np;
+
+	spin_lock(&sched_lock);
+	for (p = TAILQ_FIRST(&sleepq); p; p = np) {
+		np = TAILQ_NEXT(p, p_runq);
+		if (p->p_wchan == chan || p->p_wchan == &selchan)
+			wake(p);
+	}
+	spin_unlock(&sched_lock);
+}
+
+void
+wakeup_one(const volatile void *chan)
+{
+	struct proc *p;
+
+	spin_lock(&sched_lock);
+	TAILQ_FOREACH(p, &sleepq, p_runq)
+		if (p->p_wchan == chan) {
+			wake(p);
+			break;
+		}
+	spin_unlock(&sched_lock);
+}
+
+/* Interrupt an interruptible sleep (signal delivery). sched_lock held. */
+void
+unsleep(struct proc *p)
+{
+	if (p->p_stat == SSLEEP && p->p_wchan)
+		wake(p);
+}
+
+/* Make a stopped or sleeping process runnable. */
+void
+setrunnable(struct proc *p)
+{
+	spin_lock(&sched_lock);
+	switch (p->p_stat) {
+	case SSLEEP:
+		if (p->p_wchan)
+			wake(p);
+		break;
+	case SSTOP:
+		if (p->p_wchan) {
+			/* stopped while asleep: back to sleep state */
+			p->p_stat = SSLEEP;
+		} else
+			sched_add(p);
+		break;
+	default:
+		break;
+	}
+	spin_unlock(&sched_lock);
+}
+
+void
+sched_idle(void)
+{
+	struct cpu_info *ci = curcpu();
+
+	for (;;) {
+		intr_enable();
+		spin_lock(&sched_lock);
+		if (TAILQ_FIRST(&runq)) {
+			mi_switch();
+			spin_unlock(&sched_lock);
+			continue;
+		}
+		spin_unlock(&sched_lock);
+		if (!ci->ci_want_resched)
+			wfi();
+		ci->ci_want_resched = 0;
+	}
+}
+
+size_t
+sched_stat(char *buf, size_t len)
+{
+	size_t o = 0;
+	for (int i = 0; i < ncpus && o < len; i++)
+		o += snprintf(buf + o, len - o, "cpu%d %llu %llu\n", i,
+		    cpu_info[i].ci_ticks, cpu_info[i].ci_idle_ticks);
+	return o < len ? o : len;
+}

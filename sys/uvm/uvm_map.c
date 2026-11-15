@@ -1,0 +1,412 @@
+/*
+ * Address spaces.  A vmspace is a sorted list of map entries over a
+ * pmap.  Pages appear on first touch: anonymous memory is zero-filled,
+ * file-backed private mappings are copied from the vnode (bytes past
+ * e_filesz read as zero, which gives ELF .bss for free).  fork() shares
+ * every resident private page read-only and marks it COW.
+ */
+#include <sys/systm.h>
+#include <sys/malloc.h>
+#include <sys/proc.h>
+#include <sys/vnode.h>
+#include <sys/mman.h>
+#include <sys/uio.h>
+#include <machine/cpu.h>
+#include <machine/frame.h>
+#include <machine/cpufunc.h>
+#include <uvm/uvm_extern.h>
+
+static paddr_t	sigcode_pa;
+extern char	sigcode[], esigcode[];
+
+static struct vm_map_entry *
+entry_alloc(void)
+{
+	return malloc(sizeof(struct vm_map_entry), M_DEVBUF, M_WAITOK | M_ZERO);
+}
+
+static void
+entry_free(struct vm_map_entry *e)
+{
+	if (e->e_vp)
+		vrele(e->e_vp);
+	free(e, M_DEVBUF, sizeof(*e));
+}
+
+void
+uvm_init(void)
+{
+	sigcode_pa = uvm_page_alloc_pa(UVM_ZERO);
+	memcpy((void *)PHYS_TO_DMAP(sigcode_pa), sigcode, esigcode - sigcode);
+	dcache_wb_poc(PHYS_TO_DMAP(sigcode_pa), PAGE_SIZE);
+	icache_sync();
+}
+
+struct vmspace *
+uvmspace_alloc(void)
+{
+	struct vmspace *vm = malloc(sizeof(*vm), M_DEVBUF, M_WAITOK | M_ZERO);
+
+	vm->vm_refs = 1;
+	vm->vm_pmap = pmap_create();
+	TAILQ_INIT(&vm->vm_entries);
+	return vm;
+}
+
+struct vm_map_entry *
+uvm_lookup(struct vmspace *vm, vaddr_t va)
+{
+	struct vm_map_entry *e;
+
+	TAILQ_FOREACH(e, &vm->vm_entries, e_list) {
+		if (va < e->e_start)
+			return NULL;
+		if (va < e->e_end)
+			return e;
+	}
+	return NULL;
+}
+
+/* Drop the frames of [s, e) from the pmap. */
+static void
+release_range(struct vmspace *vm, struct vm_map_entry *ent, vaddr_t s,
+    vaddr_t e)
+{
+	for (vaddr_t va = s; va < e; va += PAGE_SIZE) {
+		paddr_t pa;
+		if (!pmap_extract(vm->vm_pmap, va, &pa))
+			continue;
+		pmap_remove(vm->vm_pmap, va, va + PAGE_SIZE);
+		if (!(ent->e_flags & ME_SIGCODE))
+			uvm_page_unref(trunc_page(pa));
+	}
+}
+
+/* Split so that an entry boundary exists at va. */
+static void
+clip(struct vmspace *vm, vaddr_t va)
+{
+	struct vm_map_entry *e = uvm_lookup(vm, va), *n;
+
+	if (e == NULL || e->e_start == va)
+		return;
+	n = entry_alloc();
+	*n = *e;
+	n->e_start = va;
+	if (n->e_vp) {
+		vref(n->e_vp);
+		off_t adv = va - e->e_start;
+		n->e_off += adv;
+		n->e_filesz = n->e_filesz > adv ? n->e_filesz - adv : 0;
+	}
+	e->e_end = va;
+	if (e->e_vp && e->e_filesz > (off_t)(va - e->e_start))
+		e->e_filesz = va - e->e_start;
+	TAILQ_INSERT_AFTER(&vm->vm_entries, e, n, e_list);
+}
+
+int
+uvm_unmap(struct vmspace *vm, vaddr_t s, vaddr_t e)
+{
+	struct vm_map_entry *ent, *next;
+
+	s = trunc_page(s);
+	e = round_page(e);
+	for (ent = TAILQ_FIRST(&vm->vm_entries); ent; ent = ent->e_list.tqe_next)
+		if (ent->e_end > s && ent->e_start < e &&
+		    (ent->e_flags & ME_IMMUTABLE))
+			return EPERM;
+	clip(vm, s);
+	clip(vm, e);
+	for (ent = TAILQ_FIRST(&vm->vm_entries); ent; ent = next) {
+		next = TAILQ_NEXT(ent, e_list);
+		if (ent->e_start >= e)
+			break;
+		if (ent->e_end <= s)
+			continue;
+		release_range(vm, ent, ent->e_start, ent->e_end);
+		TAILQ_REMOVE(&vm->vm_entries, ent, e_list);
+		entry_free(ent);
+	}
+	return 0;
+}
+
+static int
+range_free(struct vmspace *vm, vaddr_t s, vaddr_t e)
+{
+	struct vm_map_entry *ent;
+
+	TAILQ_FOREACH(ent, &vm->vm_entries, e_list)
+		if (ent->e_end > s && ent->e_start < e)
+			return 0;
+	return 1;
+}
+
+static vaddr_t
+find_space(struct vmspace *vm, vaddr_t hint, size_t len)
+{
+	struct vm_map_entry *ent;
+	vaddr_t va = hint ? round_page(hint) : MMAP_BASE;
+
+	if (va < VM_MIN_ADDRESS)
+		va = VM_MIN_ADDRESS;
+	TAILQ_FOREACH(ent, &vm->vm_entries, e_list) {
+		if (ent->e_end <= va)
+			continue;
+		if (ent->e_start >= va + len)
+			break;
+		va = ent->e_end;
+	}
+	if (va + len > USRSTACK - MAXSSIZ)
+		return 0;
+	return va;
+}
+
+int
+uvm_map(struct vmspace *vm, vaddr_t *vap, size_t len, int prot, int flags,
+    struct vnode *vp, off_t off, off_t filesz, int fixed)
+{
+	struct vm_map_entry *n, *ent;
+	vaddr_t va;
+	int err;
+
+	len = round_page(len);
+	if (len == 0)
+		return EINVAL;
+	if (fixed) {
+		va = *vap;
+		if ((va & PAGE_MASK) || va < VM_MIN_ADDRESS ||
+		    va + len > VM_MAXUSER_ADDRESS || va + len < va)
+			return EINVAL;
+		if (!range_free(vm, va, va + len) &&
+		    (err = uvm_unmap(vm, va, va + len)) != 0)
+			return err;
+	} else {
+		va = find_space(vm, *vap, len);
+		if (va == 0)
+			return ENOMEM;
+	}
+	n = entry_alloc();
+	n->e_start = va;
+	n->e_end = va + len;
+	n->e_prot = prot;
+	n->e_maxprot = PROT_READ | PROT_WRITE | PROT_EXEC;
+	n->e_flags = flags;
+	n->e_vp = vp;
+	if (vp)
+		vref(vp);
+	n->e_off = off;
+	n->e_filesz = filesz;
+	TAILQ_FOREACH(ent, &vm->vm_entries, e_list)
+		if (ent->e_start >= n->e_end)
+			break;
+	if (ent)
+		TAILQ_INSERT_BEFORE(ent, n, e_list);
+	else
+		TAILQ_INSERT_TAIL(&vm->vm_entries, n, e_list);
+	*vap = va;
+	return 0;
+}
+
+int
+uvm_protect(struct vmspace *vm, vaddr_t s, vaddr_t e, int prot)
+{
+	struct vm_map_entry *ent;
+
+	s = trunc_page(s);
+	e = round_page(e);
+	clip(vm, s);
+	clip(vm, e);
+	TAILQ_FOREACH(ent, &vm->vm_entries, e_list) {
+		if (ent->e_start >= e)
+			break;
+		if (ent->e_end <= s)
+			continue;
+		if (ent->e_flags & ME_IMMUTABLE)
+			return EPERM;
+		ent->e_prot = prot;
+		/* re-enter resident pages with the new protection */
+		for (vaddr_t va = ent->e_start; va < ent->e_end;
+		    va += PAGE_SIZE) {
+			uint64_t *pte = pmap_pte(vm->vm_pmap, va);
+			if (pte == NULL || !(*pte & 1))
+				continue;
+			paddr_t pa = *pte & ATTR_ADDR_MASK;
+			int cow = (*pte & ATTR_SW_COW) != 0;
+			pmap_enter(vm->vm_pmap, va, pa, prot,
+			    cow && (prot & PROT_WRITE) ? PMAP_COW : 0);
+		}
+	}
+	return 0;
+}
+
+vaddr_t
+uvm_sigcode_map(struct vmspace *vm)
+{
+	vaddr_t va = SIGCODE_VA;
+
+	uvm_map(vm, &va, PAGE_SIZE, PROT_READ | PROT_EXEC,
+	    ME_SIGCODE | ME_IMMUTABLE, NULL, 0, 0, 1);
+	uvm_page_ref(sigcode_pa);
+	pmap_enter(vm->vm_pmap, va, sigcode_pa, PROT_READ | PROT_EXEC, 0);
+	return va;
+}
+
+int
+uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
+{
+	struct vm_map_entry *e;
+	uint64_t *pte;
+	paddr_t pa, npa;
+
+	va = trunc_page(va);
+	e = uvm_lookup(vm, va);
+	if (e == NULL || (e->e_flags & ME_GUARD))
+		return EFAULT;
+	if ((write && !(e->e_prot & PROT_WRITE)) ||
+	    (exec && !(e->e_prot & PROT_EXEC)) ||
+	    (!write && !exec && !(e->e_prot & (PROT_READ | PROT_EXEC))))
+		return EACCES;
+
+	pte = pmap_pte(vm->vm_pmap, va);
+	if (pte && (*pte & 1)) {
+		/* present: must be a write to a COW page */
+		if (!write || !(*pte & ATTR_SW_COW))
+			return 0;	/* spurious (another CPU fixed it) */
+		pa = *pte & ATTR_ADDR_MASK;
+		struct vm_page *pg = PHYS_TO_VM_PAGE(pa);
+		if (pg && pg->refs == 1) {
+			pmap_enter(vm->vm_pmap, va, pa, e->e_prot, 0);
+			return 0;
+		}
+		npa = uvm_page_alloc_pa(0);
+		memcpy((void *)PHYS_TO_DMAP(npa), (void *)PHYS_TO_DMAP(pa),
+		    PAGE_SIZE);
+		pmap_enter(vm->vm_pmap, va, npa, e->e_prot, 0);
+		uvm_page_unref(pa);
+		return 0;
+	}
+
+	npa = uvm_page_alloc_pa(UVM_ZERO);
+	if (e->e_vp) {
+		off_t rel = va - e->e_start;
+		if (rel < e->e_filesz) {
+			size_t n = MIN((off_t)PAGE_SIZE, e->e_filesz - rel);
+			size_t resid;
+			int err = vn_rdwr(UIO_READ, e->e_vp,
+			    (void *)PHYS_TO_DMAP(npa), n, e->e_off + rel,
+			    &resid);
+			if (err) {
+				uvm_page_free_pa(npa);
+				return err;
+			}
+		}
+	}
+	pmap_enter(vm->vm_pmap, va, npa, e->e_prot, 0);
+	vm->vm_rss++;
+	return 0;
+}
+
+struct vmspace *
+uvmspace_fork(struct vmspace *old)
+{
+	struct vmspace *vm = uvmspace_alloc();
+	struct vm_map_entry *e, *n;
+
+	vm->vm_daddr = old->vm_daddr;
+	vm->vm_dend = old->vm_dend;
+	vm->vm_taddr = old->vm_taddr;
+	TAILQ_FOREACH(e, &old->vm_entries, e_list) {
+		n = entry_alloc();
+		*n = *e;
+		if (n->e_vp)
+			vref(n->e_vp);
+		TAILQ_INSERT_TAIL(&vm->vm_entries, n, e_list);
+		if (e->e_flags & ME_SIGCODE) {
+			uvm_page_ref(sigcode_pa);
+			pmap_enter(vm->vm_pmap, n->e_start, sigcode_pa,
+			    PROT_READ | PROT_EXEC, 0);
+			continue;
+		}
+		if (e->e_flags & ME_SHARED) {
+			/* populate fully so both sides share every frame */
+			for (vaddr_t va = e->e_start; va < e->e_end;
+			    va += PAGE_SIZE) {
+				paddr_t pa;
+				if (!pmap_extract(old->vm_pmap, va, &pa)) {
+					uvm_fault(old, va, 0, 0);
+					pmap_extract(old->vm_pmap, va, &pa);
+				}
+				pa = trunc_page(pa);
+				uvm_page_ref(pa);
+				pmap_enter(vm->vm_pmap, va, pa, e->e_prot, 0);
+			}
+			continue;
+		}
+		for (vaddr_t va = e->e_start; va < e->e_end; va += PAGE_SIZE) {
+			uint64_t *pte = pmap_pte(old->vm_pmap, va);
+			if (pte == NULL || !(*pte & 1))
+				continue;
+			paddr_t pa = *pte & ATTR_ADDR_MASK;
+			uvm_page_ref(pa);
+			if (e->e_prot & PROT_WRITE) {
+				pmap_enter(old->vm_pmap, va, pa, e->e_prot,
+				    PMAP_COW);
+				pmap_enter(vm->vm_pmap, va, pa, e->e_prot,
+				    PMAP_COW);
+			} else
+				pmap_enter(vm->vm_pmap, va, pa, e->e_prot, 0);
+		}
+	}
+	return vm;
+}
+
+void
+uvmspace_free(struct vmspace *vm)
+{
+	struct vm_map_entry *e;
+
+	if (--vm->vm_refs > 0)
+		return;
+	while ((e = TAILQ_FIRST(&vm->vm_entries)) != NULL) {
+		release_range(vm, e, e->e_start, e->e_end);
+		if (e->e_flags & ME_SIGCODE)
+			uvm_page_unref(sigcode_pa);
+		TAILQ_REMOVE(&vm->vm_entries, e, e_list);
+		entry_free(e);
+	}
+	pmap_destroy(vm->vm_pmap);
+	free(vm, M_DEVBUF, sizeof(*vm));
+}
+
+/*
+ * Kernel-mode fault on a user address (copyin/copyout through
+ * ldtr/sttr).  Returns 0 if resolved.
+ */
+int
+uvm_fault_trap(struct trapframe *tf, int user)
+{
+	struct proc *p = curproc;
+	uint32_t esr = (uint32_t)tf->tf_esr;
+	uint32_t ec = (esr >> 26) & 0x3f;
+	int write = (ec == 0x24 || ec == 0x25) && (esr & (1 << 6)) &&
+	    !(esr & (1 << 8) /* cache maintenance */);
+	int exec = (ec == 0x20 || ec == 0x21);
+	vaddr_t far = tf->tf_far;
+	int err;
+
+	if (p == NULL || (p->p_flag & P_SYSTEM) || p->p_vmspace == NULL ||
+	    far >= VM_MAXUSER_ADDRESS)
+		goto bad;
+	err = uvm_fault(p->p_vmspace, far, write, exec);
+	if (err == 0)
+		return 0;
+bad:
+	if (!user && p && p->p_onfault) {
+		tf->tf_elr = p->p_onfault;
+		p->p_onfault = 0;
+		tf->tf_x[0] = EFAULT;
+		return 0;
+	}
+	return -1;
+}

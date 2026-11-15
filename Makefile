@@ -15,7 +15,8 @@ KCFLAGS	 = --target=aarch64-none-elf -ffreestanding -fno-builtin -nostdinc \
 	   -D_KERNEL -DOSNAME=\"$(OSNAME)\"
 
 KSRCS	 = $(shell find sys -name '*.c' -o -name '*.S' | grep -v '/userland/' | sort)
-KOBJS	 = $(patsubst %,$(OBJ)/%.o,$(KSRCS))
+KOBJS	 = $(patsubst %,$(OBJ)/%.o,$(KSRCS)) $(OBJ)/syscalls.c.o
+SYSSRCS	 = $(filter %.c,$(KSRCS))
 
 ECFLAGS	 = -Istand/efiboot/include --target=aarch64-unknown-windows -ffreestanding -fshort-wchar \
 	   -mgeneral-regs-only -fno-stack-protector -fno-builtin -nostdinc \
@@ -23,7 +24,7 @@ ECFLAGS	 = -Istand/efiboot/include --target=aarch64-unknown-windows -ffreestandi
 
 QEMU_EFI = /usr/share/edk2/aarch64/QEMU_EFI.fd
 
-all: $(OBJ)/efiboot.efi
+all: $(OBJ)/efiboot.efi $(OBJ)/esp/EFI/BOOT/BOOTAA64.EFI
 
 # <machine/...> resolves to sys/arch/arm64/include
 $(OBJ)/include/machine:
@@ -37,6 +38,19 @@ $(OBJ)/%.c.o: %.c | $(OBJ)/include/machine
 $(OBJ)/%.S.o: %.S | $(OBJ)/include/machine
 	@mkdir -p $(dir $@)
 	@echo "  CC  $<"; $(CC) $(KCFLAGS) -D__ASSEMBLER__ -MMD -c $< -o $@
+
+$(OBJ)/syscalls.c: tools/mksyscalls.py sys/sys/syscall.h $(SYSSRCS)
+	@mkdir -p $(OBJ)
+	python3 tools/mksyscalls.py sys/sys/syscall.h $@ $(SYSSRCS)
+
+$(OBJ)/syscalls.c.o: $(OBJ)/syscalls.c | $(OBJ)/include/machine
+	@echo "  CC  $<"; $(CC) $(KCFLAGS) -c $< -o $@
+
+RAMDISK	?= $(OBJ)/ramdisk.cpio
+
+$(OBJ)/sys/arch/arm64/arm64/ramdisk.S.o: sys/arch/arm64/arm64/ramdisk.S $(RAMDISK)
+	@mkdir -p $(dir $@)
+	$(CC) $(KCFLAGS) -D__ASSEMBLER__ -DRAMDISK_FILE=\"$(RAMDISK)\" -c $< -o $@
 
 $(OBJ)/kernel.elf: $(KOBJS) sys/arch/arm64/conf/kern.ld
 	$(LD) -nostdlib -static -T sys/arch/arm64/conf/kern.ld \

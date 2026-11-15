@@ -1,0 +1,392 @@
+/* Clocks, sleeping, interval timers, the clock interrupt. */
+#include <sys/systm.h>
+#include <sys/proc.h>
+#include <sys/time.h>
+#include <sys/resource.h>
+#include <sys/lock.h>
+#include <machine/cpu.h>
+#include <machine/frame.h>
+#include <uvm/uvm_extern.h>
+
+#define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
+
+struct timespec	boottime_ts;		/* realtime at uptime 0 */
+static uint64_t	next_alarm;		/* tick of the earliest ITIMER_REAL */
+static int	alarm_chan;
+
+void	rnd_tick(void);
+
+static void
+kt_nanouptime(struct timespec *ts)
+{
+	uint64_t ns = nsecuptime();
+	ts->tv_sec = ns / 1000000000ULL;
+	ts->tv_nsec = ns % 1000000000ULL;
+}
+
+static void
+kt_nanotime(struct timespec *ts)
+{
+	kt_nanouptime(ts);
+	ts->tv_sec += boottime_ts.tv_sec;
+	ts->tv_nsec += boottime_ts.tv_nsec;
+	if (ts->tv_nsec >= 1000000000) {
+		ts->tv_nsec -= 1000000000;
+		ts->tv_sec++;
+	}
+}
+
+/* Clock interrupt (every CPU). */
+void
+hardclock(struct trapframe *tf)
+{
+	struct proc *p = curproc;
+
+	if (p && !(p->p_flag & P_SYSTEM)) {
+		if (TRAPF_USERMODE(tf))
+			p->p_uticks++;
+		else
+			p->p_sticks++;
+	}
+	sched_tick();
+	if (cpu_number() == 0) {
+		rnd_tick();
+		if (next_alarm && ticks >= next_alarm)
+			wakeup(&alarm_chan);
+	}
+}
+
+static uint64_t
+tv2ticks(const struct timeval *tv)
+{
+	uint64_t t = tv->tv_sec * (uint64_t)hz +
+	    (tv->tv_usec * (uint64_t)hz + 999999) / 1000000;
+	return t ? t : (tv->tv_usec ? 1 : 0);
+}
+
+static void
+recompute_next(void)
+{
+	struct proc *p;
+	uint64_t n = 0;
+
+	LIST_FOREACH(p, &allproc, p_list)
+		if (p->p_alarm_tick && (n == 0 || p->p_alarm_tick < n))
+			n = p->p_alarm_tick;
+	next_alarm = n;
+}
+
+static void
+alarmd(void *arg)
+{
+	struct proc *p;
+
+	KERNEL_LOCK();
+	for (;;) {
+		LIST_FOREACH(p, &allproc, p_list) {
+			if (!p->p_alarm_tick || p->p_alarm_tick > ticks)
+				continue;
+			psignal(p, SIGALRM);
+			uint64_t iv = tv2ticks(&p->p_itimer.it_interval);
+			if (iv)
+				p->p_alarm_tick = ticks + iv;
+			else {
+				p->p_alarm_tick = 0;
+				timerclear(&p->p_itimer.it_value);
+			}
+		}
+		recompute_next();
+		tsleep(&alarm_chan, 0, "alarm", 0);
+	}
+}
+
+void
+time_init(void)
+{
+	kthread_create(alarmd, NULL, "alarmd");
+}
+
+int
+sys_clock_gettime(SYSARGS)
+{
+	struct timespec ts;
+
+	switch ((int)args[0]) {
+	case CLOCK_REALTIME:
+		kt_nanotime(&ts);
+		break;
+	case CLOCK_MONOTONIC:
+	case CLOCK_UPTIME:
+	case CLOCK_BOOTTIME:
+		kt_nanouptime(&ts);
+		break;
+	case CLOCK_PROCESS_CPUTIME_ID:
+	case CLOCK_THREAD_CPUTIME_ID: {
+		uint64_t t = p->p_uticks + p->p_sticks;
+		ts.tv_sec = t / hz;
+		ts.tv_nsec = (t % hz) * (1000000000 / hz);
+		break;
+	}
+	default:
+		return EINVAL;
+	}
+	return copyout(&ts, (void *)args[1], sizeof(ts));
+}
+
+int
+sys_clock_getres(SYSARGS)
+{
+	struct timespec ts = { 0, 1 };
+
+	if ((int)args[0] == CLOCK_PROCESS_CPUTIME_ID ||
+	    (int)args[0] == CLOCK_THREAD_CPUTIME_ID)
+		ts.tv_nsec = 1000000000 / hz;
+	if (args[1])
+		return copyout(&ts, (void *)args[1], sizeof(ts));
+	return 0;
+}
+
+static int
+kt_settime(struct proc *p, const struct timespec *ts)
+{
+	struct timespec up;
+	int err;
+
+	if ((err = suser(p)) != 0)
+		return err;
+	kt_nanouptime(&up);
+	boottime_ts.tv_sec = ts->tv_sec - up.tv_sec;
+	boottime_ts.tv_nsec = ts->tv_nsec - up.tv_nsec;
+	if (boottime_ts.tv_nsec < 0) {
+		boottime_ts.tv_nsec += 1000000000;
+		boottime_ts.tv_sec--;
+	}
+	return 0;
+}
+
+int
+sys_clock_settime(SYSARGS)
+{
+	struct timespec ts;
+	int err;
+
+	if ((int)args[0] != CLOCK_REALTIME)
+		return EINVAL;
+	if ((err = copyin((void *)args[1], &ts, sizeof(ts))) != 0)
+		return err;
+	return kt_settime(p, &ts);
+}
+
+int
+sys_gettimeofday(SYSARGS)
+{
+	struct timespec ts;
+	struct timeval tv;
+	struct timezone tz = { 0, 0 };
+	int err = 0;
+
+	kt_nanotime(&ts);
+	tv.tv_sec = ts.tv_sec;
+	tv.tv_usec = ts.tv_nsec / 1000;
+	if (args[0])
+		err = copyout(&tv, (void *)args[0], sizeof(tv));
+	if (!err && args[1])
+		err = copyout(&tz, (void *)args[1], sizeof(tz));
+	return err;
+}
+
+int
+sys_settimeofday(SYSARGS)
+{
+	struct timeval tv;
+	struct timespec ts;
+	int err;
+
+	if (args[0] == 0)
+		return 0;
+	if ((err = copyin((void *)args[0], &tv, sizeof(tv))) != 0)
+		return err;
+	ts.tv_sec = tv.tv_sec;
+	ts.tv_nsec = tv.tv_usec * 1000;
+	return kt_settime(p, &ts);
+}
+
+int
+sys_nanosleep(SYSARGS)
+{
+	struct timespec ts, rem;
+	uint64_t start, end, now;
+	int err;
+
+	if ((err = copyin((void *)args[0], &ts, sizeof(ts))) != 0)
+		return err;
+	if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000)
+		return EINVAL;
+	start = nsecuptime();
+	end = start + ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+	for (;;) {
+		now = nsecuptime();
+		if (now >= end) {
+			err = 0;
+			break;
+		}
+		err = tsleep_nsec(&p->p_sleepend, PCATCH, "nanoslp", end - now);
+		if (err == EWOULDBLOCK)
+			continue;
+		if (err)
+			break;
+	}
+	if (err == ERESTART)
+		err = EINTR;
+	if (err == EINTR && args[1]) {
+		now = nsecuptime();
+		uint64_t left = end > now ? end - now : 0;
+		rem.tv_sec = left / 1000000000ULL;
+		rem.tv_nsec = left % 1000000000ULL;
+		copyout(&rem, (void *)args[1], sizeof(rem));
+	}
+	return err;
+}
+
+static void
+itimer_get(struct proc *p, struct itimerval *itv)
+{
+	*itv = p->p_itimer;
+	if (p->p_alarm_tick) {
+		uint64_t left = p->p_alarm_tick > ticks ?
+		    p->p_alarm_tick - ticks : 1;
+		itv->it_value.tv_sec = left / hz;
+		itv->it_value.tv_usec = (left % hz) * (1000000 / hz);
+	} else
+		timerclear(&itv->it_value);
+}
+
+int
+sys_getitimer(SYSARGS)
+{
+	struct itimerval itv;
+
+	if ((int)args[0] != ITIMER_REAL) {
+		memset(&itv, 0, sizeof(itv));
+	} else
+		itimer_get(p, &itv);
+	return copyout(&itv, (void *)args[1], sizeof(itv));
+}
+
+int
+sys_setitimer(SYSARGS)
+{
+	struct itimerval itv, old;
+	int err;
+
+	if ((int)args[0] < 0 || (int)args[0] > ITIMER_PROF)
+		return EINVAL;
+	if ((int)args[0] != ITIMER_REAL) {
+		/* virtual/prof timers are accepted but never fire */
+		if (args[2]) {
+			memset(&old, 0, sizeof(old));
+			return copyout(&old, (void *)args[2], sizeof(old));
+		}
+		return 0;
+	}
+	itimer_get(p, &old);
+	if (args[1]) {
+		if ((err = copyin((void *)args[1], &itv, sizeof(itv))) != 0)
+			return err;
+		if (itv.it_value.tv_usec < 0 || itv.it_value.tv_usec >= 1000000 ||
+		    itv.it_interval.tv_usec < 0 ||
+		    itv.it_interval.tv_usec >= 1000000)
+			return EINVAL;
+		p->p_itimer = itv;
+		if (timerisset(&itv.it_value)) {
+			p->p_alarm_tick = ticks + tv2ticks(&itv.it_value);
+			if (next_alarm == 0 || p->p_alarm_tick < next_alarm)
+				next_alarm = p->p_alarm_tick;
+		} else
+			p->p_alarm_tick = 0;
+	}
+	if (args[2])
+		return copyout(&old, (void *)args[2], sizeof(old));
+	return 0;
+}
+
+/* ---- resources ---- */
+
+int
+sys_getrlimit(SYSARGS)
+{
+	int r = (int)args[0];
+
+	if (r < 0 || r >= RLIM_NLIMITS)
+		return EINVAL;
+	return copyout(&p->p_rlimit[r], (void *)args[1], sizeof(struct rlimit));
+}
+
+int
+sys_setrlimit(SYSARGS)
+{
+	int r = (int)args[0], err;
+	struct rlimit rl;
+
+	if (r < 0 || r >= RLIM_NLIMITS)
+		return EINVAL;
+	if ((err = copyin((void *)args[1], &rl, sizeof(rl))) != 0)
+		return err;
+	if (rl.rlim_cur > rl.rlim_max)
+		return EINVAL;
+	if (rl.rlim_max > p->p_rlimit[r].rlim_max && suser(p))
+		return EPERM;
+	p->p_rlimit[r] = rl;
+	return 0;
+}
+
+int
+sys_getrusage(SYSARGS)
+{
+	struct rusage ru;
+	uint64_t u, s;
+
+	memset(&ru, 0, sizeof(ru));
+	switch ((int)args[0]) {
+	case RUSAGE_SELF:
+	case RUSAGE_THREAD:
+		u = p->p_uticks;
+		s = p->p_sticks;
+		break;
+	case RUSAGE_CHILDREN:
+		u = p->p_cuticks;
+		s = p->p_csticks;
+		break;
+	default:
+		return EINVAL;
+	}
+	ru.ru_utime.tv_sec = u / hz;
+	ru.ru_utime.tv_usec = (u % hz) * (1000000 / hz);
+	ru.ru_stime.tv_sec = s / hz;
+	ru.ru_stime.tv_usec = (s % hz) * (1000000 / hz);
+	if (p->p_vmspace)
+		ru.ru_maxrss = p->p_vmspace->vm_pmap->pm_resident * 4;
+	return copyout(&ru, (void *)args[1], sizeof(ru));
+}
+
+int
+sys_getpriority(SYSARGS)
+{
+	retval[0] = p->p_nice;
+	return 0;
+}
+
+int
+sys_setpriority(SYSARGS)
+{
+	int n = (int)args[2];
+
+	if (n < PRIO_MIN)
+		n = PRIO_MIN;
+	if (n > PRIO_MAX)
+		n = PRIO_MAX;
+	if (n < p->p_nice && suser(p))
+		return EACCES;
+	p->p_nice = n;
+	return 0;
+}

@@ -21,7 +21,6 @@ typedef __intptr_t	intptr_t;
 #define MAXCPUS		8
 #define MAXPATHLEN	1024
 #define MAXCOMLEN	24
-#define NBBY		8
 #define atop(x)		((x) >> PAGE_SHIFT)
 #define ptoa(x)		((paddr_t)(x) << PAGE_SHIFT)
 #define trunc_page(x)	((x) & ~PAGE_MASK)

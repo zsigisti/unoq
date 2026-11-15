@@ -8,15 +8,13 @@ struct pmap {
 	paddr_t		pm_l1pa;	/* root table (TTBR0) */
 	uint64_t	*pm_l1;		/* DMAP view */
 	uint16_t	pm_asid;
+	uint32_t	pm_asid_gen;
 	int		pm_refs;
 	size_t		pm_resident;
 };
 typedef struct pmap *pmap_t;
 
-#define PROT_NONE	0
-#define PROT_READ	1
-#define PROT_WRITE	2
-#define PROT_EXEC	4
+#include <sys/mman.h>
 
 #define PMAP_CACHE_WB	0
 #define PMAP_CACHE_DEV	1

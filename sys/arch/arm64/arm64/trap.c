@@ -64,6 +64,8 @@ trap_el1_sync(struct trapframe *tf)
 {
 	uint32_t ec = ESR_EC(tf->tf_esr);
 
+	if (!(tf->tf_spsr & PSR_I))
+		intr_enable();
 	if ((ec == EC_DABT_EL1 || ec == EC_IABT_EL1) &&
 	    uvm_fault_trap(tf, 0) == 0)
 		return;

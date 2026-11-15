@@ -1,15 +1,210 @@
-/* Machine-independent startup. */
+/* Machine-independent startup: from initarm() to init(8). */
 #include <sys/systm.h>
+#include <sys/malloc.h>
+#include <sys/proc.h>
+#include <sys/file.h>
+#include <sys/filedesc.h>
+#include <sys/vnode.h>
+#include <sys/conf.h>
+#include <sys/tty.h>
+#include <sys/stat.h>
+#include <sys/resource.h>
+#include <sys/mman.h>
+#include <sys/lock.h>
+#include <machine/cpu.h>
 #include <machine/cpufunc.h>
+#include <uvm/uvm_extern.h>
+
+struct proc	proc0;
+static struct sigacts sigacts0;
+static struct filedesc *fd0;
+
+extern char	boot_stack[];
+extern const char ramdisk_start[], ramdisk_end[];
+
+struct mount	*tmpfs_mount(const char *, mode_t);
+void		 cdev_init(void);
+void		 random_init(void);
+void		 time_init(void);
+void		 cpio_extract(const char *, size_t);
+void		 syscall_trace(int);
+size_t		 malloc_inuse(void);
+
+static void
+make_node(const char *path, enum vtype type, mode_t mode, dev_t dev)
+{
+	struct nameidata nd;
+	struct vattr va;
+	struct vnode *vp;
+
+	ndinit(&nd, CREATE, 0, &proc0, AT_FDCWD, path);
+	if (namei(&nd) != 0)
+		return;
+	if (nd.ni_vp == NULL) {
+		memset(&va, 0xff, sizeof(va));
+		va.va_type = type;
+		va.va_mode = mode;
+		va.va_rdev = dev;
+		if (VOP(nd.ni_dvp, create)(nd.ni_dvp, &nd.ni_cnd, &va, &vp) == 0)
+			vrele(vp);
+	}
+	nddone(&nd);
+}
+
+static void
+mount_on(const char *path, struct mount *mp)
+{
+	struct nameidata nd;
+
+	make_node(path, VDIR, 0755, 0);
+	ndinit(&nd, LOOKUP, FOLLOW, &proc0, AT_FDCWD, path);
+	if (namei(&nd) == 0) {
+		strlcpy(mp->mnt_on, path, sizeof(mp->mnt_on));
+		vfs_mount(nd.ni_vp, mp);
+		nddone(&nd);
+	}
+}
+
+static void
+vfs_init_root(void)
+{
+	struct mount *mp = tmpfs_mount("root", 0755);
+
+	rootvnode = mp->mnt_root;
+	strlcpy(mp->mnt_on, "/", sizeof(mp->mnt_on));
+	vfs_mount(NULL, mp);
+	proc0.p_cwd = rootvnode;
+	vref(rootvnode);
+	proc0.p_root = NULL;
+
+	if ((uintptr_t)ramdisk_end > (uintptr_t)ramdisk_start) {
+		cpio_extract(ramdisk_start, ramdisk_end - ramdisk_start);
+		printf("root: tmpfs, %zu KiB ramdisk unpacked\n",
+		    (size_t)(ramdisk_end - ramdisk_start) / 1024);
+	} else
+		printf("root: empty tmpfs (no ramdisk)\n");
+
+	mount_on("/dev", tmpfs_mount("dev", 0755));
+	make_node("/dev/console", VCHR, 0600, makedev(CDEV_CONS, 0));
+	make_node("/dev/ttyS0", VCHR, 0600, makedev(CDEV_CONS, 0));
+	make_node("/dev/tty", VCHR, 0666, makedev(CDEV_CTTY, 0));
+	make_node("/dev/null", VCHR, 0666, makedev(CDEV_MEM, 2));
+	make_node("/dev/zero", VCHR, 0666, makedev(CDEV_MEM, 12));
+	make_node("/dev/random", VCHR, 0644, makedev(CDEV_RANDOM, 0));
+	make_node("/dev/urandom", VCHR, 0644, makedev(CDEV_RANDOM, 0));
+	make_node("/dev/arandom", VCHR, 0644, makedev(CDEV_RANDOM, 0));
+	mount_on("/tmp", tmpfs_mount("tmp", 01777));
+}
+
+static void
+proc0_init(void)
+{
+	struct proc *p = &proc0;
+
+	p->p_pid = 0;
+	p->p_stat = SONPROC;
+	p->p_flag = P_SYSTEM;
+	p->p_kstack = (vaddr_t)boot_stack;
+	strlcpy(p->p_comm, "swapper", sizeof(p->p_comm));
+	LIST_INIT(&p->p_children);
+	p->p_ucred = crget();
+	p->p_sigacts = &sigacts0;
+	siginit(p);
+	for (int i = 0; i < RLIM_NLIMITS; i++)
+		p->p_rlimit[i].rlim_cur = p->p_rlimit[i].rlim_max =
+		    RLIM_INFINITY;
+	p->p_rlimit[RLIMIT_NOFILE].rlim_cur = 512;
+	p->p_rlimit[RLIMIT_NOFILE].rlim_max = 4096;
+	p->p_rlimit[RLIMIT_STACK].rlim_cur = MAXSSIZ;
+	p->p_rlimit[RLIMIT_STACK].rlim_max = MAXSSIZ;
+	p->p_umask = 022;
+	fd0 = fdinit();
+	p->p_fd = fd0;
+	LIST_INSERT_HEAD(&allproc, p, p_list);
+	nprocs = 1;
+	curcpu()->ci_curproc = p;
+	curcpu()->ci_idleproc = p;
+}
+
+int	sys_execve(struct proc *, uint64_t *, register_t *);
+
+/*
+ * pid 1 starts as a kernel thread, grows a user address space, and
+ * execs init from it; its first return to EL0 is through the
+ * trampoline into exception_return.
+ */
+static void
+start_init(void *arg)
+{
+	static const char *const paths[] = { "/sbin/init", "/bin/init",
+	    "/bin/sh", NULL };
+	struct proc *p = curproc;
+	struct vmspace *vm;
+	vaddr_t page = USRSTACK - MAXSSIZ - 0x100000;
+	register_t rv[2];
+	int err = ENOENT;
+
+	KERNEL_LOCK();
+	p->p_flag &= ~P_SYSTEM;
+	p->p_vmspace = vm = uvmspace_alloc();
+	pmap_activate(vm->vm_pmap);
+	p->p_fd = fdinit();
+	p->p_cwd = rootvnode;
+	vref(rootvnode);
+	p->p_sigacts = malloc(sizeof(struct sigacts), M_DEVBUF, M_WAITOK);
+	siginit(p);
+	memcpy(p->p_rlimit, proc0.p_rlimit, sizeof(p->p_rlimit));
+	p->p_umask = 022;
+	enterpgrp(p, p->p_pid, 1);
+	strlcpy(p->p_pgrp->pg_session->s_login, "root",
+	    sizeof(p->p_pgrp->pg_session->s_login));
+
+	if (uvm_map(vm, &page, PAGE_SIZE, PROT_READ | PROT_WRITE, 0, NULL, 0,
+	    0, 1) != 0)
+		panic("start_init: no argument page");
+	for (int i = 0; paths[i]; i++) {
+		char buf[64];
+		uint64_t a[3], argv[3];
+		size_t n = strlen(paths[i]) + 1;
+
+		memcpy(buf, paths[i], n);
+		copyout(buf, (void *)page, n);
+		argv[0] = page;
+		argv[1] = 0;
+		copyout(argv, (void *)(page + 128), sizeof(argv));
+		a[0] = page;
+		a[1] = page + 128;
+		a[2] = 0;
+		err = sys_execve(p, a, rv);
+		if (err == EJUSTRETURN) {
+			printf("init: %s\n", paths[i]);
+			KERNEL_UNLOCK();
+			return;		/* to user mode */
+		}
+		printf("init: %s: error %d\n", paths[i], err);
+	}
+	panic("no init");
+}
 
 void
 main(void)
 {
-	printf("main: interrupts on\n");
+	proc0_init();
+	random_init();
+	uvm_init();
+	cdev_init();
+	sched_init();
+	vfs_init_root();
+	if (cmdline_get("strace"))
+		syscall_trace(1);
+
+	/* start_init turns this kernel thread into a user process */
+	initproc = kthread_create(start_init, NULL, "init");
+	tty_kthread_start();
+	time_init();
+
+	printf("kernel: %zu KiB malloc in use, entering scheduler\n",
+	    malloc_inuse() / 1024);
 	intr_enable();
-	uint64_t t0 = ticks;
-	while (ticks < t0 + 100)
-		wfi();
-	printf("main: 1 second of ticks seen (%llu)\n", ticks);
-	panic("nothing more to do yet");
+	sched_idle();
 }
