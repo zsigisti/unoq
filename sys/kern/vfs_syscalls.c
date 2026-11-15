@@ -1197,3 +1197,91 @@ done:
 	pathfree(out);
 	return err;
 }
+
+/* ---- file system statistics ---- */
+#include <sys/statfs.h>
+#include <uvm/uvm_page.h>
+
+static void
+fill_statfs(struct mount *mp, struct statfs *sf)
+{
+	size_t total, freep;
+
+	memset(sf, 0, sizeof(*sf));
+	uvm_page_stats(&total, &freep);
+	sf->f_flags = MNT_LOCAL;
+	sf->f_bsize = sf->f_iosize = PAGE_SIZE;
+	/* memory file systems share RAM: report it */
+	sf->f_blocks = total;
+	sf->f_bfree = sf->f_bavail = freep;
+	sf->f_files = 1 << 20;
+	sf->f_ffree = sf->f_favail = (1 << 20) - 1000;
+	sf->f_fsid[0] = (int32_t)mp->mnt_dev;
+	sf->f_namemax = 255;
+	strlcpy(sf->f_fstypename, mp->mnt_type, sizeof(sf->f_fstypename));
+	strlcpy(sf->f_mntonname, mp->mnt_on, sizeof(sf->f_mntonname));
+	strlcpy(sf->f_mntfromname, mp->mnt_from, sizeof(sf->f_mntfromname));
+	strlcpy(sf->f_mntfromspec, mp->mnt_from, sizeof(sf->f_mntfromspec));
+}
+
+static int
+statfs_vnode(struct vnode *vp, void *ubuf)
+{
+	struct statfs sf;
+
+	if (vp->v_mount == NULL)
+		return EINVAL;
+	fill_statfs(vp->v_mount, &sf);
+	return copyout(&sf, ubuf, sizeof(sf));
+}
+
+int
+sys_statfs(SYSARGS)
+{
+	char *path = pathbuf();
+	struct nameidata nd;
+	int err;
+
+	if ((err = copyinstr((void *)args[0], path, MAXPATHLEN, NULL)) == 0) {
+		ndinit(&nd, LOOKUP, FOLLOW, p, AT_FDCWD, path);
+		if ((err = namei(&nd)) == 0) {
+			err = statfs_vnode(nd.ni_vp, (void *)args[1]);
+			nddone(&nd);
+		}
+	}
+	pathfree(path);
+	return err;
+}
+
+int
+sys_fstatfs(SYSARGS)
+{
+	struct file *fp;
+	int err;
+
+	if ((err = getvnode(p, (int)args[0], &fp)) != 0)
+		return err;
+	return statfs_vnode(fp->f_data, (void *)args[1]);
+}
+
+int
+sys_getfsstat(SYSARGS)
+{
+	char *ubuf = (char *)args[0];
+	size_t room = (size_t)args[1] / sizeof(struct statfs), n = 0;
+	struct mount *mp;
+	struct statfs sf;
+	int err;
+
+	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
+		if (ubuf && n < room) {
+			fill_statfs(mp, &sf);
+			if ((err = copyout(&sf, ubuf + n * sizeof(sf),
+			    sizeof(sf))) != 0)
+				return err;
+		}
+		n++;
+	}
+	retval[0] = ubuf ? MIN(n, room) : n;
+	return 0;
+}
