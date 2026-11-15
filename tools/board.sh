@@ -77,7 +77,39 @@ uninstall() {
 	echo "uninstalled (Debian boots without mem= after its next reboot)"
 }
 
+# One full cycle, whatever happens: console, crash dump, or autoreboot.
+test_cycle() {
+	echo "board: waiting for Debian (adb)..."
+	adb wait-for-device
+	install
+	boot
+	sleep 10
+	for i in $(seq 1 90); do
+		u=$(lsusb)
+		case "$u" in
+		*1209:0001*)
+			echo "board: USB console is up:"; ls -l /dev/ttyACM* 2>/dev/null
+			echo "  attach with:  screen /dev/ttyACM0 115200"
+			return 0 ;;
+		*05c6:900e*)
+			echo "board: crash dump mode; reading the kernel log over Sahara"
+			sudo python3 tools/sahara-dump.py --usbreset --len 0x8000 --reset |
+			    sed -n '/----- kernel log/,/----- end/p'
+			return 0 ;;
+		*2341:*)
+			if adb shell true 2>/dev/null; then
+				echo "board: back in Debian (autoreboot); pstore log:"
+				sleep 8; log; return 0
+			fi ;;
+		esac
+		sleep 3
+	done
+	echo "board: no console, no dump, no Debian after 5 min; power-cycle it"
+	sudo dmesg | tail -6
+}
+
 case "$1" in
+test) test_cycle ;;
 install) install ;;
 boot) boot ;;
 log) log ;;
