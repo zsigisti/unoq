@@ -104,6 +104,10 @@ label_defaults(struct disk *dk, struct disklabel *lp)
 	lp->d_partitions[RAW_PART].p_fstype = FS_UNUSED;
 }
 
+/* bytes of a label on disk: the header plus MAXPARTITIONS entries */
+#define LABEL_ONDISK	offsetof(struct disklabel, d_partitions[MAXPARTITIONS])
+_Static_assert(LABEL_ONDISK + LABELOFFSET <= 512, "label fits a sector");
+
 static const uint8_t uuid_openbsd[16] = { 0xa0, 0xc7, 0x4c, 0x82, 0xa8, 0x36,
     0xe3, 0x11, 0x89, 0x0a, 0x95, 0x25, 0x19, 0xad, 0x3f, 0x61 };
 static const uint8_t uuid_efi[16] = { 0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8,
@@ -121,7 +125,8 @@ try_native(struct disk *dk, uint64_t sec, struct disklabel *out)
 	if (disk_rw_sec(dk, sec, b, dk->dk_secsize, 1) == 0 &&
 	    lp->d_magic == DISKMAGIC && lp->d_magic2 == DISKMAGIC &&
 	    lp->d_npartitions <= MAXPARTITIONS && disk_cksum(lp) == 0) {
-		memcpy(out, lp, sizeof(*out));
+		memset(out, 0, sizeof(*out));
+		memcpy(out, lp, LABEL_ONDISK);
 		ok = 1;
 	}
 	free(b, M_TEMP, dk->dk_secsize);
@@ -239,7 +244,11 @@ disk_writelabel(struct disk *dk, struct disklabel *nl)
 	nl->d_checksum = disk_cksum(nl);
 	b = malloc(dk->dk_secsize, M_TEMP, M_WAITOK | M_ZERO);
 	if ((err = disk_rw_sec(dk, dk->dk_labelsec, b, dk->dk_secsize, 1)) == 0) {
-		memcpy(b + LABELOFFSET, nl, sizeof(*nl));
+		if (nl->d_npartitions > MAXPARTITIONS)
+			nl->d_npartitions = MAXPARTITIONS;
+		nl->d_checksum = 0;
+		nl->d_checksum = disk_cksum(nl);
+		memcpy(b + LABELOFFSET, nl, LABEL_ONDISK);
 		err = disk_rw_sec(dk, dk->dk_labelsec, b, dk->dk_secsize, 0);
 	}
 	free(b, M_TEMP, dk->dk_secsize);
@@ -464,9 +473,7 @@ disk_mknodes(void)
 	for (int u = 0; u < ndisks; u++) {
 		struct disk *dk = disks[u];
 		for (int i = 0; i < MAXPARTITIONS; i++) {
-			if (i != RAW_PART &&
-			    DL_GETPSIZE(&dk->dk_label.d_partitions[i]) == 0)
-				continue;
+			/* all of a-p, as MAKEDEV does: labels change */
 			dev_t m = DISKMINOR(u, i);
 			snprintf(path, sizeof(path), "/dev/%s%d%c",
 			    dk->dk_name, u, 'a' + i);

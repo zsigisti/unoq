@@ -200,6 +200,13 @@ def build(kind, d, name=None, out=None, extra=(), libs=()):
             jobs.append((gen, outdir / (Path(s).stem + '.o'), None))
             continue
         src = generated.get(s) or find(s, paths, d)
+        if src is None and s == 'manual.c':
+            # disklabel/fdisk embed their man page (needs mandoc): stub it
+            src = outdir / 'gen' / 'manual.c'
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.write_text('const unsigned char manpage[] = "see the '
+                           'manual page\\n";\nconst int manpage_sz = '
+                           'sizeof(manpage);\n')
         if src is None:
             print(f'warning: {s} not found', file=sys.stderr)
             continue
