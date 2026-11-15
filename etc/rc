@@ -3,6 +3,21 @@
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export PATH
 hostname unoq
+
+# A root file system that was not unmounted cleanly is mounted
+# read-only by the kernel: repair it and boot again.
+set -- $(mount | grep ' on / ')
+case "$*" in
+*ffs*read-only*)
+	rootdev=$1
+	echo "rc: root $rootdev was not clean, checking"
+	if fsck_ffs -y "${rootdev%/*}/r${rootdev##*/}"; then
+		echo "rc: repaired, rebooting"
+		reboot
+	fi
+	echo "rc: fsck failed; continuing read-only"
+	;;
+esac
 umask 077
 pwd_mkdb -p /etc/master.passwd 2>/dev/null
 umask 022
