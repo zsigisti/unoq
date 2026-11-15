@@ -216,6 +216,7 @@ struct dwc3 {
 };
 
 static struct dwc3 *sc0;
+static int	usbdebug;	/* "usbdebug" on the command line */
 
 static inline uint32_t rd(struct dwc3 *sc, uint32_t r) { return mmio_read32(sc->base + r); }
 static inline void wr(struct dwc3 *sc, uint32_t r, uint32_t v) { mmio_write32(sc->base + r, v); }
@@ -391,7 +392,7 @@ handle_setup(struct dwc3 *sc)
 	sc->ep0_three = s->wLength != 0;
 	{
 		static int nsetup;
-		if (nsetup++ < 16)
+		if (usbdebug && nsetup++ < 16)
 			printf("dwc3: setup %02x %02x %04x %04x %04x\n",
 			    s->bmRequestType, s->bRequest, s->wValue, s->wIndex,
 			    s->wLength);
@@ -625,7 +626,7 @@ dwc3_intr(void *arg, struct trapframe *tf)
 				continue;
 			}
 			nevents++;
-			if (logged < 24) {
+			if (usbdebug && logged < 24) {
 				logged++;
 				printf("dwc3: evt %08x\n", e);
 			}
@@ -795,6 +796,7 @@ dwc3_attach(struct device *self, struct fdt_attach_args *fa)
 		printf("not on a Qualcomm glue, skipped\n");
 		return -1;
 	}
+	usbdebug = cmdline_get("usbdebug") != NULL;
 	if (cmdline_get("nousb")) {
 		printf("disabled by nousb\n");
 		return -1;
