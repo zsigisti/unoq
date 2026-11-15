@@ -1,0 +1,23 @@
+#ifndef _SYS_DEVICE_H_
+#define _SYS_DEVICE_H_
+/* Autoconf-lite: drivers attach to FDT nodes by compatible string. */
+struct device {
+	char		dv_xname[16];
+	struct device	*dv_parent;
+	int		dv_unit;
+};
+
+struct fdt_attach_args;
+struct cfdriver {
+	const char	*cd_name;
+	const char * const *cd_compat;	/* NULL-terminated */
+	size_t		cd_softc_size;
+	int		(*cd_attach)(struct device *, struct fdt_attach_args *);
+	int		cd_ndevs;
+	int		cd_order;	/* lower attaches first */
+};
+
+#define DRIVER(sym) \
+	static const struct cfdriver *__drv_##sym \
+	__attribute__((used, section("set_drivers"))) = &sym
+#endif

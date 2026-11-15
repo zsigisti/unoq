@@ -1,0 +1,254 @@
+/*
+ * Physical page allocator: a binary buddy over one vm_page array that
+ * spans all usable RAM.  Frames carry a reference count so the VM layer
+ * can share them copy-on-write after fork().
+ */
+#include <sys/systm.h>
+#include <machine/bootinfo.h>
+#include <machine/cpufunc.h>
+#include <machine/pmap.h>
+#include <uvm/uvm_page.h>
+#include <sys/lock.h>
+
+#define MAXORDER	10		/* 4 MiB */
+#define NIL		0xffffffffU
+
+static struct vm_page	*pages;
+static paddr_t		 pbase;
+static size_t		 npages;
+static uint32_t		 freelist[MAXORDER + 1];
+static size_t		 nfree, ntotal;
+static int		 ready;
+static struct spinlock	 pglock;
+
+static struct { paddr_t pa; size_t len; } reserved[16];
+static int nreserved;
+
+void
+uvm_reserve(paddr_t pa, size_t len)
+{
+	if (nreserved < (int)nitems(reserved)) {
+		reserved[nreserved].pa = trunc_page(pa);
+		reserved[nreserved].len = round_page(pa + len) - trunc_page(pa);
+		nreserved++;
+	}
+}
+
+static int
+is_reserved(paddr_t pa)
+{
+	for (int i = 0; i < nreserved; i++)
+		if (pa >= reserved[i].pa && pa < reserved[i].pa +
+		    reserved[i].len)
+			return 1;
+	return 0;
+}
+
+int
+uvm_page_ready(void)
+{
+	return ready;
+}
+
+struct vm_page *
+PHYS_TO_VM_PAGE(paddr_t pa)
+{
+	if (pa < pbase || pa >= pbase + ptoa(npages))
+		return NULL;
+	return &pages[atop(pa - pbase)];
+}
+
+static void
+fl_remove(uint32_t i, int order)
+{
+	struct vm_page *p = &pages[i];
+
+	if (p->prev != NIL)
+		pages[p->prev].next = p->next;
+	else
+		freelist[order] = p->next;
+	if (p->next != NIL)
+		pages[p->next].prev = p->prev;
+	p->flags &= ~PG_FREE;
+}
+
+static void
+fl_insert(uint32_t i, int order)
+{
+	struct vm_page *p = &pages[i];
+
+	p->order = order;
+	p->flags = PG_FREE | PG_HEAD;
+	p->prev = NIL;
+	p->next = freelist[order];
+	if (p->next != NIL)
+		pages[p->next].prev = i;
+	freelist[order] = i;
+}
+
+static void
+free_block(uint32_t i, int order)
+{
+	while (order < MAXORDER) {
+		uint32_t buddy = i ^ (1U << order);
+		if (buddy >= npages || !(pages[buddy].flags & PG_FREE) ||
+		    pages[buddy].order != order)
+			break;
+		fl_remove(buddy, order);
+		pages[buddy].flags = 0;
+		i &= ~(1U << order);
+		order++;
+	}
+	fl_insert(i, order);
+}
+
+void
+uvm_page_init(struct bootinfo *bi)
+{
+	paddr_t lo = ~0ULL, hi = 0;
+	size_t arrsz;
+	paddr_t arrpa = 0;
+
+	for (unsigned i = 0; i < bi->bi_nmem; i++) {
+		struct bi_mem *m = &bi->bi_mem[i];
+		if (m->type == BI_MEM_RESERVED)
+			continue;
+		if (m->start < lo)
+			lo = m->start;
+		if (m->start + m->size > hi)
+			hi = m->start + m->size;
+	}
+	pbase = lo & ~((PAGE_SIZE << MAXORDER) - 1);
+	npages = atop(hi - pbase);
+	arrsz = round_page(npages * sizeof(struct vm_page));
+
+	/* carve the array out of the largest free region's top */
+	for (unsigned i = 0; i < bi->bi_nmem; i++) {
+		struct bi_mem *m = &bi->bi_mem[i];
+		if (m->type != BI_MEM_FREE || m->size < arrsz + PAGE_SIZE)
+			continue;
+		paddr_t cand = trunc_page(m->start + m->size - arrsz);
+		int clash = 0;
+		for (paddr_t p = cand; p < cand + arrsz; p += PAGE_SIZE)
+			if (is_reserved(p)) {
+				clash = 1;
+				break;
+			}
+		if (!clash) {
+			arrpa = cand;
+			break;
+		}
+	}
+	if (arrpa == 0)
+		panic("uvm_page_init: no room for page array");
+	uvm_reserve(arrpa, arrsz);
+	pages = (struct vm_page *)PHYS_TO_DMAP(arrpa);
+	memset(pages, 0, arrsz);
+	for (int o = 0; o <= MAXORDER; o++)
+		freelist[o] = NIL;
+
+	for (unsigned i = 0; i < bi->bi_nmem; i++) {
+		struct bi_mem *m = &bi->bi_mem[i];
+		if (m->type != BI_MEM_FREE)
+			continue;
+		for (paddr_t pa = round_page(m->start);
+		    pa + PAGE_SIZE <= m->start + m->size; pa += PAGE_SIZE) {
+			if (is_reserved(pa))
+				continue;
+			free_block((uint32_t)atop(pa - pbase), 0);
+			nfree++;
+		}
+	}
+	ntotal = nfree;
+	ready = 1;
+}
+
+paddr_t
+uvm_pages_alloc(int order, int flags)
+{
+	uint32_t i = NIL;
+	int o;
+
+	spin_lock(&pglock);
+	for (o = order; o <= MAXORDER; o++)
+		if ((i = freelist[o]) != NIL)
+			break;
+	if (i == NIL) {
+		spin_unlock(&pglock);
+		return 0;
+	}
+	fl_remove(i, o);
+	while (o > order) {
+		o--;
+		fl_insert(i + (1U << o), o);
+	}
+	pages[i].flags = PG_HEAD;
+	pages[i].order = order;
+	pages[i].refs = 1;
+	nfree -= 1U << order;
+	spin_unlock(&pglock);
+
+	paddr_t pa = pbase + ptoa(i);
+	if (flags & UVM_ZERO)
+		memset((void *)PHYS_TO_DMAP(pa), 0, PAGE_SIZE << order);
+	return pa;
+}
+
+paddr_t
+uvm_page_alloc_pa(int flags)
+{
+	paddr_t pa = uvm_pages_alloc(0, flags);
+
+	if (pa == 0)
+		panic("out of physical memory");
+	return pa;
+}
+
+void
+uvm_pages_free(paddr_t pa, int order)
+{
+	uint32_t i = (uint32_t)atop(pa - pbase);
+
+	KASSERT(pa >= pbase && i < npages);
+	spin_lock(&pglock);
+	KASSERT(!(pages[i].flags & PG_FREE));
+	pages[i].refs = 0;
+	nfree += 1U << order;
+	free_block(i, order);
+	spin_unlock(&pglock);
+}
+
+void
+uvm_page_free_pa(paddr_t pa)
+{
+	uvm_pages_free(pa, 0);
+}
+
+void
+uvm_page_ref(paddr_t pa)
+{
+	struct vm_page *pg = PHYS_TO_VM_PAGE(pa);
+	if (pg)
+		__atomic_add_fetch(&pg->refs, 1, __ATOMIC_RELAXED);
+}
+
+int
+uvm_page_unref(paddr_t pa)
+{
+	struct vm_page *pg = PHYS_TO_VM_PAGE(pa);
+	int r;
+
+	if (pg == NULL)
+		return 1;
+	r = (int)__atomic_sub_fetch(&pg->refs, 1, __ATOMIC_ACQ_REL);
+	if (r == 0)
+		uvm_page_free_pa(trunc_page(pa));
+	return r;
+}
+
+void
+uvm_page_stats(size_t *total, size_t *free)
+{
+	*total = ntotal;
+	*free = nfree;
+}
