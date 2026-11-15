@@ -15,7 +15,7 @@ ESP=/boot/efi
 MSGBUF_ADDR=0xb8000000		# top 128 MiB of RAM, hidden from Debian
 MSGBUF_SIZE=0x100000
 LINUX_MEM=1899M			# 1003 MiB (bank 0) + 896 MiB of bank 1
-OPTS="oneshot msgbuf=$MSGBUF_ADDR,$MSGBUF_SIZE panic=reboot autoreboot=${AUTOREBOOT:-90}"
+OPTS="oneshot msgbuf=$MSGBUF_ADDR,$MSGBUF_SIZE panic=reboot autoreboot=${AUTOREBOOT:-90} ${KOPTS}"
 
 sh_board() { adb shell "$@"; }
 need_sudo() {
