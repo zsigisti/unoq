@@ -157,6 +157,8 @@ def build(kind, d, name=None, out=None, extra=(), libs=()):
                     (outdir / 'gen' / (Path(s).stem + '.h')).write_bytes(
                         hdr.read_bytes())
                     (outdir / 'gen' / 'y.tab.h').write_bytes(hdr.read_bytes())
+                    (outdir / 'gen' / (Path(s).stem + '.tab.h')).write_bytes(
+                        hdr.read_bytes())
             else:
                 e = run(['flex', '-o', str(gen), str(src)])
             if e:
