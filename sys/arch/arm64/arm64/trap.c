@@ -42,11 +42,11 @@ void
 dump_frame(struct trapframe *tf)
 {
 	for (int i = 0; i < 30; i += 2)
-		printf("x%-2d %016lx  x%-2d %016lx\n", i, tf->tf_x[i], i + 1,
+		printf("x%-2d %016llx  x%-2d %016llx\n", i, tf->tf_x[i], i + 1,
 		    tf->tf_x[i + 1]);
-	printf("lr  %016lx  sp  %016lx\n", tf->tf_lr, tf->tf_sp);
-	printf("elr %016lx  spsr %08lx\n", tf->tf_elr, tf->tf_spsr);
-	printf("esr %08lx (%s)  far %016lx\n", tf->tf_esr,
+	printf("lr  %016llx  sp  %016llx\n", tf->tf_lr, tf->tf_sp);
+	printf("elr %016llx  spsr %08llx\n", tf->tf_elr, tf->tf_spsr);
+	printf("esr %08llx (%s)  far %016llx\n", tf->tf_esr,
 	    ec_name(ESR_EC(tf->tf_esr)), tf->tf_far);
 }
 

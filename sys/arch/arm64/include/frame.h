@@ -12,7 +12,7 @@
 #define TF_SIZE		(36 * 8)
 
 #ifndef __ASSEMBLER__
-#include <sys/types.h>
+#include <sys/param.h>
 struct trapframe {
 	uint64_t	tf_x[30];
 	uint64_t	tf_lr;

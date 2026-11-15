@@ -43,7 +43,7 @@ psci_init(void)
 	use_hvc = strcmp(method, "hvc") == 0;
 	if (node > 0) {
 		int64_t v = psci_call(PSCI_VERSION, 0, 0, 0);
-		printf("psci0: PSCI %ld.%ld via %s\n", v >> 16, v & 0xffff,
+		printf("psci0: PSCI %lld.%lld via %s\n", v >> 16, v & 0xffff,
 		    use_hvc ? "hvc" : "smc");
 	}
 }

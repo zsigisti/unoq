@@ -1,6 +1,6 @@
 #ifndef _MACHINE_INTR_H_
 #define _MACHINE_INTR_H_
-#include <sys/types.h>
+#include <sys/param.h>
 struct trapframe;
 
 typedef int (*intr_handler_t)(void *arg, struct trapframe *);

@@ -3,25 +3,25 @@
 #include <sys/cdefs.h>
 #include <sys/types.h>
 #include <machine/pte.h>
-typedef uint8_t		u_int8_t;
-typedef uint16_t	u_int16_t;
-typedef uint32_t	u_int32_t;
-typedef uint64_t	u_int64_t;
-typedef uint64_t	u_quad_t;
-typedef int64_t		quad_t;
-typedef char		*caddr_t;
+typedef __uintptr_t	uintptr_t;
+typedef __intptr_t	intptr_t;
+#ifndef NULL
+#define NULL	((void *)0)
+#endif
+#define true	1
+#define false	0
+#define nitems(a)	(sizeof(a) / sizeof((a)[0]))
+#define roundup(x, y)	((((x) + ((y) - 1)) / (y)) * (y))
+#define rounddown(x, y)	(((x) / (y)) * (y))
+#define howmany(x, y)	(((x) + ((y) - 1)) / (y))
+#define powerof2(x)	((((x) - 1) & (x)) == 0)
+#define MIN(a, b)	((a) < (b) ? (a) : (b))
+#define MAX(a, b)	((a) > (b) ? (a) : (b))
+#define offsetof(t, m)	__builtin_offsetof(t, m)
 #define MAXCPUS		8
 #define MAXPATHLEN	1024
 #define MAXCOMLEN	24
 #define NBBY		8
-#define htobe32(x)	__builtin_bswap32(x)
-#define betoh32(x)	__builtin_bswap32(x)
-#define htobe64(x)	__builtin_bswap64(x)
-#define betoh64(x)	__builtin_bswap64(x)
-#define be32toh(x)	__builtin_bswap32(x)
-#define be64toh(x)	__builtin_bswap64(x)
-#define bemtoh32(p)	__builtin_bswap32(*(const uint32_t *)(p))
-#define bemtoh64(p)	__builtin_bswap64(*(const uint64_t *)(p))
 #define atop(x)		((x) >> PAGE_SHIFT)
 #define ptoa(x)		((paddr_t)(x) << PAGE_SHIFT)
 #define trunc_page(x)	((x) & ~PAGE_MASK)

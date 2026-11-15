@@ -55,7 +55,7 @@ setup_msgbuf(void)
 		return;
 	uvm_reserve(pa, sz);
 	msgbuf_persist(pa, sz);
-	printf("msgbuf: persistent at %#lx size %#lx\n", pa, sz);
+	printf("msgbuf: persistent at %#lx size %#zx\n", pa, sz);
 }
 
 void
@@ -100,7 +100,7 @@ initarm(paddr_t bi_pa)
 		printf("%s\n", model);
 	}
 	printf("cmdline: %s\n", boot_cmdline);
-	printf("entered at EL%lu, kernel at pa %#lx\n", bi->bi_entry_el,
+	printf("entered at EL%llu, kernel at pa %#llx\n", bi->bi_entry_el,
 	    bi->bi_kern_pa);
 
 	/* keep the loader's pieces and the device tree out of the pool */
@@ -118,7 +118,7 @@ initarm(paddr_t bi_pa)
 	{
 		size_t total, nfree;
 		uvm_page_stats(&total, &nfree);
-		printf("memory: %lu MiB usable, %lu MiB free\n",
+		printf("memory: %zu MiB usable, %zu MiB free\n",
 		    total >> 8, nfree >> 8);
 	}
 	if (panic_reboot == -1)

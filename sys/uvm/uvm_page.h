@@ -1,6 +1,6 @@
 #ifndef _UVM_PAGE_H_
 #define _UVM_PAGE_H_
-#include <sys/types.h>
+#include <sys/param.h>
 
 struct bootinfo;
 

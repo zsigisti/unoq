@@ -10,6 +10,6 @@ main(void)
 	uint64_t t0 = ticks;
 	while (ticks < t0 + 100)
 		wfi();
-	printf("main: 1 second of ticks seen (%lu)\n", ticks);
+	printf("main: 1 second of ticks seen (%llu)\n", ticks);
 	panic("nothing more to do yet");
 }

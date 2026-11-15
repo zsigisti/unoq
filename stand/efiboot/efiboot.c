@@ -7,7 +7,7 @@
  * records the memory map, exits boot services and jumps to the kernel's
  * physical entry point.
  */
-#include <sys/types.h>
+#include <sys/param.h>
 #include <machine/bootinfo.h>
 #include <machine/pte.h>
 #include "efi.h"

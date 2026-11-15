@@ -1,6 +1,6 @@
 #ifndef _MACHINE_PMAP_H_
 #define _MACHINE_PMAP_H_
-#include <sys/types.h>
+#include <sys/param.h>
 #include <machine/pte.h>
 #include <machine/bootinfo.h>
 

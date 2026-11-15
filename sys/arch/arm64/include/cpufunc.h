@@ -1,6 +1,6 @@
 #ifndef _MACHINE_CPUFUNC_H_
 #define _MACHINE_CPUFUNC_H_
-#include <sys/types.h>
+#include <sys/param.h>
 
 #define READ_SPECIALREG(r) ({ uint64_t _v; \
 	__asm volatile("mrs %0, " #r : "=r"(_v)); _v; })

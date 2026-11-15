@@ -17,7 +17,7 @@ KCFLAGS	 = --target=aarch64-none-elf -ffreestanding -fno-builtin -nostdinc \
 KSRCS	 = $(shell find sys -name '*.c' -o -name '*.S' | grep -v '/userland/' | sort)
 KOBJS	 = $(patsubst %,$(OBJ)/%.o,$(KSRCS))
 
-ECFLAGS	 = --target=aarch64-unknown-windows -ffreestanding -fshort-wchar \
+ECFLAGS	 = -Istand/efiboot/include --target=aarch64-unknown-windows -ffreestanding -fshort-wchar \
 	   -mgeneral-regs-only -fno-stack-protector -fno-builtin -nostdinc \
 	   -O2 -Wall -Isys -I$(OBJ)/include
 

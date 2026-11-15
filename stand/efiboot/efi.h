@@ -2,7 +2,7 @@
 #ifndef _EFI_H_
 #define _EFI_H_
 
-#include <sys/types.h>
+#include <sys/param.h>
 
 typedef uint64_t	EFI_STATUS;
 typedef void		*EFI_HANDLE;
