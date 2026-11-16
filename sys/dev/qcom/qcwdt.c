@@ -35,6 +35,16 @@ qcwdt_reset(void)
 	printf("qcwdt: no bite after 2 s (writes ignored?), trying PSCI\n");
 }
 
+/* Safety net for PSCI SYSTEM_RESET: bite in secs unless reset first. */
+static void
+qcwdt_arm(int secs)
+{
+	mmio_write32(wdt + WDT_EN, 0);
+	mmio_write32(wdt + WDT_RST, 1);
+	mmio_write32(wdt + WDT_BITE_TIME, secs * WDT_RATE);
+	mmio_write32(wdt + WDT_EN, 1);
+}
+
 void
 qcwdt_pet(void)
 {
@@ -61,7 +71,9 @@ qcwdt_attach(struct device *self, struct fdt_attach_args *fa)
 	mmio_write32(wdt + WDT_EN, 1);
 	{
 		extern void (*cpu_reset_hook)(void);
+		extern void (*cpu_reset_arm)(int);
 		cpu_reset_hook = qcwdt_reset;
+		cpu_reset_arm = qcwdt_arm;
 	}
 	printf("watchdog, %d s timeout (also used for reset)\n", WDT_TIMEOUT);
 	return 0;
