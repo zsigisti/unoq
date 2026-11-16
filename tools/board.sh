@@ -7,6 +7,12 @@
 #   board.sh run        install + boot + wait + log
 #   board.sh uninstall  undo everything install changed
 #
+# Without Debian (over the USB console):
+#   board.sh esp-setup  make our loader the default boot entry (one-time)
+#   board.sh upgrade    install obj/base.tgz + try the new kernel once,
+#                       promote it to known-good if it comes up
+#   board.sh reboot     reboot and wait for the console
+#
 # Needs passwordless sudo for the "arduino" user on the board.
 set -e
 cd "$(dirname "$0")/.."
@@ -108,8 +114,84 @@ test_cycle() {
 	sudo dmesg | tail -6
 }
 
+# ---- without Debian: everything over the USB console (tools/con.py) ----
+#
+# ESP layout: systemd-boot -> \EFI\unoq\good.efi (known good).  If
+# \EFI\unoq\try exists, good.efi deletes it and chainloads unoq.efi once,
+# so a bad update costs one reset, never the board.
+
+CON=tools/con.py
+ESPDEV=/dev/sd0i
+BOOTOPTS="msgbuf=$MSGBUF_ADDR,$MSGBUF_SIZE panic=reboot emmc=rw root=sd0a"
+
+# Wait for our shell; answer a crash-dump reset (the watchdog-bite reset
+# lands in Qualcomm's dump mode, which needs the host to continue).
+wait_console() {
+	for i in $(seq 1 100); do
+		case "$(lsusb)" in
+		*1209:0001*) $CON wait 20 && return 0 ;;
+		*05c6:900e*) sudo python3 tools/sahara-dump.py --usbreset \
+		    --len 0x100 --reset >/dev/null 2>&1 ;;
+		esac
+		sleep 3
+	done
+	echo "board: no console after 5 min" >&2
+	return 1
+}
+
+con_reboot() {
+	$CON sh 'reboot' 5 >/dev/null 2>&1 || true
+	sleep 8
+	wait_console
+}
+
+# one-time: our entry as the default, Debian's boot files removed
+esp_setup() {
+	make -s
+	$CON put obj/efiboot.efi /tmp/unoq.efi
+	printf 'title   unoq\nefi     /EFI/unoq/good.efi\noptions %s\n' \
+	    "$BOOTOPTS" > obj/unoq.conf
+	printf 'default unoq.conf\ntimeout 0\n' > obj/loader.conf
+	$CON put obj/unoq.conf /tmp/unoq.conf
+	$CON put obj/loader.conf /tmp/loader.conf
+	$CON sh "set -e; E=$ESPDEV
+	mcopy -o -i \$E /tmp/unoq.efi ::/EFI/unoq/good.efi
+	mcopy -o -i \$E /tmp/unoq.efi ::/EFI/unoq/unoq.efi
+	mcopy -o -i \$E /tmp/unoq.conf ::/loader/entries/unoq.conf
+	mcopy -o -i \$E /tmp/loader.conf ::/loader/loader.conf
+	mcopy -o -i \$E /tmp/loader.conf ::/EFI/unoq/loader.conf.orig
+	mtype -i \$E ::/loader/loader.conf; mtype -i \$E ::/loader/entries/unoq.conf
+	mdir -i \$E ::/EFI/unoq" 300
+}
+
+# new userland + kernel; the kernel is tried once and promoted only if
+# it comes up with the new build id
+upgrade() {
+	make -s
+	id=$(sed -n 's/.*"\(.*\)".*/\1/p' obj/buildid.c)
+	$CON put obj/base.tgz /tmp/base.tgz
+	$CON put obj/efiboot.efi /tmp/unoq.efi
+	$CON sh "set -e; cd / && tar -xzpf /tmp/base.tgz && rm /tmp/base.tgz
+	sync; unoq-verify | tail -1
+	mcopy -o -i $ESPDEV /tmp/unoq.efi ::/EFI/unoq/unoq.efi
+	: > /tmp/try; mcopy -o -i $ESPDEV /tmp/try ::/EFI/unoq/try" 600
+	echo "board: trying $id"
+	con_reboot
+	now=$($CON sh 'uname -v' | tr -d '\r\n')
+	if [ "$now" != "$id" ]; then
+		echo "board: came back with '$now', not $id: known-good kept" >&2
+		return 1
+	fi
+	$CON sh "mcopy -o -i $ESPDEV ::/EFI/unoq/unoq.efi /tmp/u.efi &&
+	    mcopy -o -i $ESPDEV /tmp/u.efi ::/EFI/unoq/good.efi && rm /tmp/u.efi" 300
+	echo "board: $id is running and is now the known-good kernel"
+}
+
 case "$1" in
 test) test_cycle ;;
+esp-setup) esp_setup ;;
+upgrade) upgrade ;;
+reboot) con_reboot ;;
 install) install ;;
 boot) boot ;;
 log) log ;;

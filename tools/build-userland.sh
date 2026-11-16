@@ -70,6 +70,20 @@ else
 fi
 cp etc/rc etc/profile etc/master.passwd etc/group etc/login.conf etc/shells $R/etc/
 chmod 600 $R/etc/master.passwd
+install -m 755 etc/verify.sh $R/usr/sbin/unoq-verify
 [ -n "$fail" ] && echo "failed:$fail"
+# manifest for unoq-verify: hassh64 of every file, from a host build
+mkdir -p obj/host
+cc -O2 -o obj/host/hassh64 userland/hassh64/hassh64.c
+rm -f $R/etc/unoq.manifest
+(cd $R && find . -type f ! -path "./var/*" ! -path "./root/*" ! -path ./etc/master.passwd ! -path ./etc/group | sort | while read f; do
+	echo "$(../host/hassh64 -f "$f" | cut -d' ' -f1) ${f#.}"
+done) > obj/unoq.manifest
+mv obj/unoq.manifest $R/etc/unoq.manifest
 (cd $R && find . | bsdcpio -o --format newc -R 0:0 > ../ramdisk.cpio 2>/dev/null)
-echo "ramdisk: $(du -h obj/ramdisk.cpio | cut -f1)"
+# the same tree as an OpenBSD-style set, to install or update a disk root
+# local state and settings stay as they are on an upgrade
+bsdtar -C $R --uid 0 --gid 0 --uname root --gname wheel \
+    --exclude ./var --exclude ./root --exclude ./etc/master.passwd \
+    --exclude ./etc/group -czf obj/base.tgz .
+echo "ramdisk: $(du -h obj/ramdisk.cpio | cut -f1), base.tgz: $(du -h obj/base.tgz | cut -f1)"

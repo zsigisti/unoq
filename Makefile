@@ -52,9 +52,15 @@ $(OBJ)/sys/arch/arm64/arm64/ramdisk.S.o: sys/arch/arm64/arm64/ramdisk.S $(RAMDIS
 	@mkdir -p $(dir $@)
 	$(CC) $(KCFLAGS) -D__ASSEMBLER__ -DRAMDISK_FILE=\"$(RAMDISK)\" -c $< -o $@
 
+# every link gets a fresh build id (uname -v, boot banner): it tells an
+# updated kernel apart from the known-good one after an A/B boot
 $(OBJ)/kernel.elf: $(KOBJS) sys/arch/arm64/conf/kern.ld
+	@printf 'const char kern_buildid[] = "%s";\n' \
+	    "$$(git describe --always --dirty 2>/dev/null || echo nogit)-$$(date +%Y%m%d.%H%M%S)" \
+	    > $(OBJ)/buildid.c
+	@$(CC) $(KCFLAGS) -c $(OBJ)/buildid.c -o $(OBJ)/buildid.o
 	$(LD) -nostdlib -static -T sys/arch/arm64/conf/kern.ld \
-	    -o $@ $(KOBJS)
+	    -o $@ $(KOBJS) $(OBJ)/buildid.o
 
 $(OBJ)/efiboot.o: stand/efiboot/efiboot.c | $(OBJ)/include/machine
 	$(CC) $(ECFLAGS) -c $< -o $@

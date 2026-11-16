@@ -146,7 +146,8 @@ initarm(paddr_t bi_pa)
 	console_init();
 	led_init();
 
-	printf("\n%s booting on ", "unoq");
+	extern const char kern_buildid[];
+	printf("\n%s %s booting on ", "unoq", kern_buildid);
 	{
 		char model[64] = "unknown";
 		OF_getprop(OF_peer(0), "model", model, sizeof(model));

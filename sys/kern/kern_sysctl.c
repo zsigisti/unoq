@@ -52,6 +52,7 @@ extern struct timespec boottime_ts;
 static const char version[] = OSNAME " " OSRELEASE " (GENERIC) #0: "
     __DATE__ " " __TIME__ "\n";
 
+extern const char kern_buildid[];
 void	arc4random_buf(void *, size_t);
 int	sysctl_kern_proc(int *, u_int, void *, size_t *);
 int	sysctl_proc_args(int *, u_int, void *, size_t *);
@@ -159,7 +160,7 @@ sys_sysctl(SYSARGS)
 			err = out_str(uold, &oldlen, version);
 			break;
 		case KERN_OSVERSION:
-			err = out_str(uold, &oldlen, "GENERIC#0");
+			err = out_str(uold, &oldlen, kern_buildid);
 			break;
 		case KERN_MAXPROC:
 			err = out_int(uold, &oldlen, 1000);
