@@ -21,6 +21,12 @@ case "$*" in
 	echo "rc: fsck failed; continuing read-only"
 	;;
 esac
+# The other file systems in /etc/fstab: repair unclean ones, then mount.
+if [ -s /etc/fstab ]; then
+	fsck -p || echo "rc: fsck -p failed, check the file systems by hand"
+	mount -a || echo "rc: some file systems did not mount"
+fi
+
 umask 077
 pwd_mkdb -p /etc/master.passwd 2>/dev/null
 umask 022
