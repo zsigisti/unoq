@@ -13,6 +13,7 @@
 #include <sys/poll.h>
 #include <sys/signal.h>
 #include <sys/lock.h>
+#include <dev/uart/uart.h>
 #include <sys/vnode.h>
 #include <machine/cpu.h>
 
@@ -78,13 +79,31 @@ tty_init(struct tty *tp, const char *name, void (*oproc)(struct tty *, int))
 }
 
 /* Interrupt context: just queue. */
-void
+int
 tty_rint(struct tty *tp, int c)
 {
+	int r;
+
 	spin_lock(&tp->t_rawlock);
-	q_put(&tp->t_rawq, c);
+	r = q_put(&tp->t_rawq, c);
 	spin_unlock(&tp->t_rawlock);
 	wakeup(&ttyd_chan);
+	return r;
+}
+
+/*
+ * Flow control: raw input is only moved into the discipline while the
+ * read queue can take it, so a slow reader backs up t_rawq, and a full
+ * t_rawq makes the device driver stop accepting (USB: the host is NAKed).
+ */
+static int
+tty_canroom(struct tty *tp)
+{
+	int used = q_len(&tp->t_canq);
+
+	if (tp->t_lflag & ICANON)
+		used += tp->t_linelen;
+	return used < TTYQ_SIZE - 2;
 }
 
 static void
@@ -266,16 +285,19 @@ literal:
 void
 tty_process_input(struct tty *tp)
 {
-	int c;
+	int c, moved = 0;
 
-	for (;;) {
+	while (tty_canroom(tp)) {
 		spin_lock(&tp->t_rawlock);
 		c = q_get(&tp->t_rawq);
 		spin_unlock(&tp->t_rawlock);
 		if (c < 0)
 			break;
+		moved = 1;
 		ttyinput(tp, c);
 	}
+	if (moved && tp == constty && uart_rxwake)
+		uart_rxwake();
 }
 
 static void
@@ -389,6 +411,7 @@ ttread(struct tty *tp, struct uio *uio, int flag)
 			break;
 	}
 	(void)first;
+	wakeup(&ttyd_chan);	/* room in t_canq: resume held-back input */
 	return 0;
 }
 
@@ -421,6 +444,9 @@ int
 ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
 {
 	switch (cmd) {
+	case TIOCGETD:
+		*(int *)data = TTYDISC;
+		return 0;
 	case TIOCGETA:
 		*(struct termios *)data = tp->t_termios;
 		return 0;

@@ -138,10 +138,12 @@ cons_oproc(struct tty *tp, int c)
 	cnputc_tty(c);
 }
 
-void
+void (*uart_rxwake)(void);
+
+int
 uart_rxchar(int c)
 {
-	tty_rint(constty, c);
+	return tty_rint(constty, c);
 }
 
 static int

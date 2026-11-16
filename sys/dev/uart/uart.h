@@ -1,6 +1,7 @@
 #ifndef _DEV_UART_H_
 #define _DEV_UART_H_
-void	uart_rxchar(int);		/* tty layer input */
+int	uart_rxchar(int);		/* tty layer input; -1 = queue full */
+extern void (*uart_rxwake)(void);	/* console input queue has room again */
 int	pl011_cnattach(int);
 void	pl011_intr_attach(int);
 int	qcgeni_cnattach(int);

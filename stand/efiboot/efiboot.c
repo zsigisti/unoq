@@ -252,6 +252,79 @@ oneshot_restore(EFI_HANDLE image)
 	puts16("efiboot: oneshot: next boot uses the previous default\n");
 }
 
+/* ---------- A/B: try a new loader once ---------- */
+
+typedef EFI_STATUS (*load_image_t)(uint8_t, EFI_HANDLE, void *, void *,
+    UINTN, EFI_HANDLE *);
+typedef EFI_STATUS (*start_image_t)(EFI_HANDLE, UINTN *, CHAR16 **);
+
+#define TRY_MAX		(128ULL << 20)	/* largest loader we chainload */
+
+/*
+ * If \EFI\unoq\try exists, delete it and chainload \EFI\unoq\unoq.efi with
+ * our own options.  The flag is gone before the new image runs, so a new
+ * loader or kernel that dies in any way is never retried: the next reset
+ * comes back here (the known-good loader) and boots normally.
+ */
+static void
+try_chain(EFI_HANDLE image)
+{
+	EFI_GUID lip = LOADED_IMAGE_GUID, fsg = SIMPLE_FS_GUID;
+	EFI_LOADED_IMAGE *li, *cli;
+	EFI_SIMPLE_FS *fs;
+	EFI_FILE *root, *f;
+	EFI_HANDLE child;
+	uint64_t buf;
+	UINTN size = 0, n;
+	EFI_STATUS st;
+
+	if (BS->HandleProtocol(image, &lip, (void **)&li) != EFI_SUCCESS ||
+	    BS->HandleProtocol(li->DeviceHandle, &fsg, (void **)&fs) !=
+	    EFI_SUCCESS || fs->OpenVolume(fs, &root) != EFI_SUCCESS)
+		return;
+	if (root->Open(root, &f, (CHAR16 *)L"\\EFI\\unoq\\try",
+	    FILE_MODE_READ | FILE_MODE_WRITE, 0) != EFI_SUCCESS) {
+		root->Close(root);
+		return;
+	}
+	f->Delete(f);		/* closes it; never retried */
+	puts16("efiboot: try flag found, starting \\EFI\\unoq\\unoq.efi once\n");
+	if (root->Open(root, &f, (CHAR16 *)L"\\EFI\\unoq\\unoq.efi",
+	    FILE_MODE_READ, 0) != EFI_SUCCESS) {
+		puts16("efiboot: try: no unoq.efi\n");
+		root->Close(root);
+		return;
+	}
+	st = BS->AllocatePages(AllocateAnyPages, EfiLoaderData,
+	    TRY_MAX / PAGE_SIZE, &buf);
+	if (EFI_ERROR(st)) {
+		f->Close(f);
+		root->Close(root);
+		return;
+	}
+	do {
+		n = TRY_MAX - size < (1 << 20) ? (UINTN)(TRY_MAX - size) : (1 << 20);
+		if (f->Read(f, &n, (void *)(buf + size)) != EFI_SUCCESS)
+			n = 0;
+		size += n;
+	} while (n > 0 && size < TRY_MAX);
+	f->Close(f);
+	root->Close(root);
+	st = ((load_image_t)BS->LoadImage)(0, image, li->FilePath,
+	    (void *)buf, size, &child);
+	if (EFI_ERROR(st)) {
+		puts16("efiboot: try: LoadImage failed, booting the known-good kernel\n");
+		return;
+	}
+	if (BS->HandleProtocol(child, &lip, (void **)&cli) == EFI_SUCCESS) {
+		cli->LoadOptions = li->LoadOptions;
+		cli->LoadOptionsSize = li->LoadOptionsSize;
+		cli->DeviceHandle = li->DeviceHandle;
+	}
+	st = ((start_image_t)BS->StartImage)(child, NULL, NULL);
+	puts16("efiboot: try: new loader returned, booting the known-good kernel\n");
+}
+
 /* Read a small file from the boot partition; returns bytes or -1. */
 static long
 esp_read(EFI_HANDLE image, CHAR16 *path, char *buf, UINTN max)
@@ -319,6 +392,7 @@ efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
 	ST = systab;
 	BS = systab->BootServices;
 	puts16("efiboot: starting\n");
+	try_chain(image);
 
 	__asm volatile("mrs %0, CurrentEL" : "=r"(el));
 	el = (el >> 2) & 3;
