@@ -96,6 +96,7 @@ main(int argc, char *argv[])
 	signal(SIGTSTP, SIG_IGN);
 	signal(SIGTTIN, SIG_IGN);
 	signal(SIGTTOU, SIG_IGN);
+	signal(SIGHUP, SIG_IGN);	/* reboot(8) "restarts" init with it */
 
 	run_rc();
 	shell = spawn_shell();

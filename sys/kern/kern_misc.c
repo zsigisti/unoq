@@ -66,6 +66,17 @@ int sys_utrace(SYSARGS) { return 0; }
 int sys_getrtable(SYSARGS) { retval[0] = 0; return 0; }
 int sys_setrtable(SYSARGS) { return 0; }
 
+/*
+ * revoke(2): reboot(8) and login use it on terminals before handing them
+ * over.  There is one console and no untrusted logins yet, so access is
+ * not taken away from other descriptors; only the permission is checked.
+ */
+int
+sys_revoke(SYSARGS)
+{
+	return suser(p);
+}
+
 int
 sys_reboot(SYSARGS)
 {

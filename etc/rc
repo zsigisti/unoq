@@ -2,6 +2,9 @@
 # /etc/rc: system startup
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export PATH
+# reboot(8) and halt run "rc shutdown": nothing to stop yet
+[ "$1" = shutdown ] && exit 0
+
 hostname unoq
 
 # A root file system that was not unmounted cleanly is mounted

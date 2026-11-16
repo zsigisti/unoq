@@ -44,7 +44,7 @@ struct tty {
 #define t_cc	t_termios.c_cc
 
 void	tty_init(struct tty *, const char *name, void (*oproc)(struct tty *, int));
-void	tty_rint(struct tty *, int c);		/* interrupt context */
+int	tty_rint(struct tty *, int c);		/* interrupt context; -1 = full */
 void	tty_process_input(struct tty *);	/* process context */
 int	ttyopen(struct tty *, struct proc *, int flags);
 int	ttyclose(struct tty *, struct proc *);

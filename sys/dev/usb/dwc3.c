@@ -207,6 +207,7 @@ struct dwc3 {
 	int		 configured;
 	int		 dtr;
 	int		 rx_busy, tx_busy;
+	uint32_t	 rx_off, rx_len;	/* received, not yet taken by the tty */
 	uint32_t	 rx_req, tx_req;
 	uint8_t		 line_coding[7];
 
@@ -354,6 +355,7 @@ set_config(struct dwc3 *sc, int cfg)
 	    (1U << EP_DATA_IN) | (1U << EP_NOTIFY_IN));
 	sc->configured = 1;
 	sc->rx_busy = sc->tx_busy = 0;
+	sc->rx_off = sc->rx_len = 0;
 	acm_start_rx(sc);
 }
 
@@ -528,6 +530,37 @@ acm_start_rx(struct dwc3 *sc)
 	    TRBCTL_NORMAL);
 }
 
+/*
+ * Hand received bytes to the tty.  When its queue is full the rest stays
+ * in rx_buf and the OUT endpoint is not re-armed, so the host is NAKed
+ * until acm_rxwake() finds room again.  Called with sc->lock held.
+ */
+static void
+acm_push_rx(struct dwc3 *sc)
+{
+	while (sc->rx_off < sc->rx_len &&
+	    uart_rxchar(sc->rx_buf[sc->rx_off]) == 0)
+		sc->rx_off++;
+	if (sc->rx_off == sc->rx_len) {
+		sc->rx_off = sc->rx_len = 0;
+		sc->rx_busy = 0;
+		acm_start_rx(sc);
+	}
+}
+
+static void
+acm_rxwake(void)
+{
+	struct dwc3 *sc = sc0;
+
+	if (sc == NULL)
+		return;
+	spin_lock(&sc->lock);
+	if (sc->rx_off < sc->rx_len)
+		acm_push_rx(sc);
+	spin_unlock(&sc->lock);
+}
+
 static void
 acm_kick_tx(struct dwc3 *sc)
 {
@@ -555,10 +588,9 @@ data_event(struct dwc3 *sc, int ep, int evt)
 		uint32_t left = sc->out_trb->size & 0xffffff;
 		uint32_t got = sc->rx_req - left;
 		dcache_inv_poc((vaddr_t)sc->rx_buf, got ? got : 1);
-		for (uint32_t i = 0; i < got; i++)
-			uart_rxchar(sc->rx_buf[i]);
-		sc->rx_busy = 0;
-		acm_start_rx(sc);
+		sc->rx_off = 0;
+		sc->rx_len = got;
+		acm_push_rx(sc);
 	} else if (ep == EP_DATA_IN) {
 		sc->tx_busy = 0;
 		acm_kick_tx(sc);
@@ -865,6 +897,7 @@ dwc3_attach(struct device *self, struct fdt_attach_args *fa)
 	if (sc->irq > 0)
 		intr_establish(sc->irq, type, dwc3_intr, sc, "dwc3");
 	sc0 = sc;
+	uart_rxwake = acm_rxwake;
 	acm_cons.cn_arg = sc;
 	cn_register(&acm_cons);
 	printf("dwc3: CDC-ACM console ready (irq %d), plug the USB-C cable "
