@@ -3,6 +3,10 @@
 #include <machine/cpufunc.h>
 #include <dev/ofw/fdt.h>
 #include <dev/ofw/openfirm.h>
+#include <machine/cpu.h>
+#include <machine/intr.h>
+
+extern int	ncpus;
 
 #define PSCI_VERSION		0x84000000
 #define PSCI_CPU_ON		0xc4000003
@@ -19,12 +23,15 @@ psci_call(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
 	register uint64_t x2 __asm("x2") = a2;
 	register uint64_t x3 __asm("x3") = a3;
 
+	/* SMCCC 1.0: the callee may corrupt x1-x17, not just x0. */
 	if (use_hvc)
-		__asm volatile("hvc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3)
-		    : "memory");
+		__asm volatile("hvc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+		    : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+		    "x13", "x14", "x15", "x16", "x17", "memory");
 	else
-		__asm volatile("smc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3)
-		    : "memory");
+		__asm volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+		    : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+		    "x13", "x14", "x15", "x16", "x17", "memory");
 	return (int64_t)x0;
 }
 
@@ -54,17 +61,41 @@ psci_cpu_on(uint64_t mpidr, paddr_t entry, uint64_t ctx)
 	return (int)psci_call(PSCI_CPU_ON, mpidr, entry, ctx);
 }
 
-/* A board can supply a better reset (QCM2290: PSCI reset just stops). */
+/*
+ * Board hooks: cpu_reset_prepare runs first (QCM2290: crash-dump mode
+ * off), cpu_reset_arm arms a short watchdog bite as a safety net in case
+ * the firmware's SYSTEM_RESET never returns, cpu_reset_hook is the old
+ * immediate watchdog-bite reset ("reset=wdog").
+ */
+void	(*cpu_reset_prepare)(void);
+void	(*cpu_reset_arm)(int secs);
 void	(*cpu_reset_hook)(void);
 void	led_rgb(int, int, int);
 
 void
 cpu_reset(void)
 {
+	const char *how = cmdline_get("reset");
+
+	intr_disable();
 	led_rgb(1, 1, 1);	/* white: reset requested */
+	/* Park the other CPUs the way Linux's smp_send_stop() does. */
+	for (int i = 0; i < ncpus; i++)
+		if (i != curcpu()->ci_cpuid &&
+		    (cpu_info[i].ci_flags & CPUF_RUNNING))
+			intr_send_ipi(i, IPI_HALT);
+	delay(10000);
+	if (cpu_reset_prepare)
+		cpu_reset_prepare();
+	if (how && strcmp(how, "wdog") == 0 && cpu_reset_hook)
+		cpu_reset_hook();
+	if (cpu_reset_arm)
+		cpu_reset_arm(5);
+	dsb_sy();
+	psci_call(PSCI_SYSTEM_RESET, 0, 0, 0);
+	/* Not reached unless the firmware refused; let the watchdog bite. */
 	if (cpu_reset_hook)
 		cpu_reset_hook();
-	psci_call(PSCI_SYSTEM_RESET, 0, 0, 0);
 	for (;;)
 		wfi();
 }
