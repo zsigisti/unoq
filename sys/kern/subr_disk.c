@@ -344,6 +344,15 @@ disk_strategy(struct buf *bp)
 		dk->dk_strategy(dk, bp);
 }
 
+int
+disk_isreadonly(dev_t dev)
+{
+	int part;
+	struct disk *dk = disk_lookup(dev, &part);
+
+	return dk != NULL && dk->dk_readonly;
+}
+
 static int
 disk_open(dev_t dev, int flags, struct proc *p)
 {
@@ -352,6 +361,8 @@ disk_open(dev_t dev, int flags, struct proc *p)
 
 	if (dk == NULL || part >= MAXPARTITIONS)
 		return ENXIO;
+	if ((flags & FWRITE) && dk->dk_readonly)
+		return EROFS;
 	if (part != RAW_PART &&
 	    DL_GETPSIZE(&dk->dk_label.d_partitions[part]) == 0)
 		return ENXIO;
@@ -363,6 +374,17 @@ disk_close(dev_t dev, int flags, struct proc *p)
 {
 	bflush(makedev(BDEV_DISK, minor(dev)));
 	return 0;
+}
+
+/*
+ * Partitions moved: cached blocks were read through the old offsets
+ * (a spoofed "a" is some other partition), so forget them.
+ */
+static void
+disk_relabeled(struct disk *dk)
+{
+	for (int part = 0; part < MAXPARTITIONS; part++)
+		binval(makedev(BDEV_DISK, DISKMINOR(dk->dk_unit, part)));
 }
 
 static int
@@ -380,6 +402,7 @@ disk_ioctl(dev_t dev, u_long cmd, void *data, int fflag, struct proc *p)
 		return 0;
 	case DIOCRLDINFO:
 		disk_readlabel(dk);
+		disk_relabeled(dk);
 		return 0;
 	case DIOCSDINFO:
 	case DIOCWDINFO:
@@ -389,9 +412,12 @@ disk_ioctl(dev_t dev, u_long cmd, void *data, int fflag, struct proc *p)
 			return err;
 		if (cmd == DIOCSDINFO) {
 			dk->dk_label = *(struct disklabel *)data;
+			disk_relabeled(dk);
 			return 0;
 		}
-		return disk_writelabel(dk, (struct disklabel *)data);
+		err = disk_writelabel(dk, (struct disklabel *)data);
+		disk_relabeled(dk);
+		return err;
 	}
 	return ENOTTY;
 }

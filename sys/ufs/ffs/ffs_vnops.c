@@ -234,9 +234,13 @@ new_inode(struct inode *dp, mode_t mode, struct inode **ipp)
 		return err;
 	struct inode *ip = VTOI(vp);
 	int32_t gen = DIP(ip)->di_gen;
-	if (DIP(ip)->di_mode != 0)
-		printf("ffs: allocated inode %llu in use (mode %o)\n",
+	if (DIP(ip)->di_mode != 0) {
+		/* never reuse a live inode: that would merge two files */
+		printf("ffs: allocated inode %llu in use (mode %o); run fsck_ffs\n",
 		    (unsigned long long)ino, DIP(ip)->di_mode);
+		vrele(vp);
+		return EIO;
+	}
 	memset(DIP(ip), 0, sizeof(*DIP(ip)));
 	DIP(ip)->di_gen = gen ? gen : 1;
 	DIP(ip)->di_mode = mode;
@@ -670,6 +674,12 @@ ffs_inactive(struct vnode *vp)
 	if (DIP(ip)->di_nlink <= 0 && !ip->i_ump->um_ronly &&
 	    DIP(ip)->di_mode != 0) {
 		mode_t mode = DIP(ip)->di_mode;
+		/*
+		 * Off the in-core list before anything that can sleep, so
+		 * ffs_iget never hands out a reference to an inode that is
+		 * being freed.
+		 */
+		LIST_REMOVE(ip, i_list);
 		if (vp->v_type == VREG || vp->v_type == VDIR ||
 		    vp->v_type == VLNK)
 			ffs_truncate(ip, 0);
@@ -678,7 +688,6 @@ ffs_inactive(struct vnode *vp)
 		ip->i_flag |= IN_MODIFIED;
 		ffs_iupdate(ip);
 		ffs_ifree(ip->i_ump, ip->i_number, mode);
-		LIST_REMOVE(ip, i_list);
 		free(vp, M_DEVBUF, sizeof(*vp));
 		free(ip, M_DEVBUF, sizeof(*ip));
 		return;

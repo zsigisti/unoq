@@ -21,11 +21,13 @@ struct disk {
 	int		 dk_native;	/* label read from disk (not spoofed) */
 	uint64_t	 dk_labelsec;	/* where a native label lives/goes */
 	int		 dk_canwrite;	/* dk_labelsec is valid */
+	int		 dk_readonly;	/* driver refuses writes */
 };
 
 #define MAXDISKS	8
 
 int	disk_attach(struct disk *);
+int	disk_isreadonly(dev_t);
 struct disk *disk_lookup(dev_t, int *part);
 void	disk_mknodes(void);
 #endif

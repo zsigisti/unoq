@@ -53,20 +53,29 @@ ffs_iget(struct ffsmount *ump, ino_t ino, struct vnode **vpp)
 	struct buf *bp;
 	int err;
 
+	struct inode *xp;
+
+	if (ino < ROOTINO || ino >= (ino_t)fs->fs_ipg * fs->fs_ncg)
+		return EINVAL;
 	LIST_FOREACH(ip, &ump->um_inodes, i_list)
 		if (ip->i_number == ino) {
 			vref(ip->i_vnode);
 			*vpp = ip->i_vnode;
 			return 0;
 		}
-	if (ino < ROOTINO || ino >= (ino_t)fs->fs_ipg * fs->fs_ncg)
-		return EINVAL;
+	/*
+	 * malloc, bread and vnalloc can sleep and drop the giant lock: by the
+	 * time we have the inode another thread may have loaded the same one.
+	 * Two in-core copies of one inode corrupt the file system, so look
+	 * again after the last sleep and keep the copy that got there first.
+	 */
+	ip = malloc(sizeof(*ip), M_DEVBUF, M_WAITOK | M_ZERO);
 	if ((err = bread(ump->um_dev, fsbtodb(fs, ino_to_fsba(fs, ino)),
 	    fs->fs_bsize, &bp)) != 0) {
 		brelse(bp);
+		free(ip, M_DEVBUF, sizeof(*ip));
 		return err;
 	}
-	ip = malloc(sizeof(*ip), M_DEVBUF, M_WAITOK | M_ZERO);
 	ip->i_ump = ump;
 	ip->i_fs = fs;
 	ip->i_number = ino;
@@ -77,6 +86,14 @@ ffs_iget(struct ffsmount *ump, ino_t ino, struct vnode **vpp)
 	    &ffs_vops, ip, ump->um_mount);
 	if (t == VCHR || t == VBLK)
 		ip->i_vnode->v_rdev = (dev_t)ip->i_din.di_db[0];
+	LIST_FOREACH(xp, &ump->um_inodes, i_list)
+		if (xp->i_number == ino) {
+			free(ip->i_vnode, M_DEVBUF, sizeof(struct vnode));
+			free(ip, M_DEVBUF, sizeof(*ip));
+			vref(xp->i_vnode);
+			*vpp = xp->i_vnode;
+			return 0;
+		}
 	LIST_INSERT_HEAD(&ump->um_inodes, ip, i_list);
 	*vpp = ip->i_vnode;
 	return 0;
