@@ -208,6 +208,10 @@ bwrite(struct buf *bp)
 	bp->b_flags &= ~(B_READ | B_ASYNC);
 	bstrategy(bp);
 	err = biowait(bp);
+	if (err)	/* delayed writes have no caller to tell: never silent */
+		printf("bio: write error %d, dev %#x blk %lld size %ld\n",
+		    err, (unsigned)bp->b_dev, (long long)bp->b_blkno,
+		    (long)bp->b_bcount);
 	brelse(bp);
 	return err;
 }
@@ -236,9 +240,14 @@ brelse(struct buf *bp)
 	if (bp->b_flags & B_ERROR) {
 		/* don't keep failed contents around */
 		bp->b_flags |= B_INVAL;
-		bp->b_flags &= ~(B_DONE | B_DELWRI);
+		bp->b_flags &= ~B_DONE;
 	}
 	if (bp->b_flags & B_INVAL) {
+		/* an invalidated buffer has nothing left to write */
+		if (bp->b_flags & B_DELWRI) {
+			bp->b_flags &= ~B_DELWRI;
+			ndirty--;
+		}
 		bremhash(bp);
 		LIST_INSERT_HEAD(&bufhash[0], bp, b_hash);
 		bp->b_dev = NODEV;

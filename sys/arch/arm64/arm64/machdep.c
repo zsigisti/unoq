@@ -36,8 +36,24 @@ cmdline_get(const char *key)
 		while (*p == ' ')
 			p++;
 		if (strncmp(p, key, kl) == 0 && (p[kl] == '=' || p[kl] == ' ' ||
-		    p[kl] == 0))
-			return p[kl] == '=' ? p + kl + 1 : "";
+		    p[kl] == 0)) {
+			/*
+			 * The value is one word: callers strcmp() it, and
+			 * "emmc=rw root=sd0a" must give "rw", not the rest of
+			 * the line (that left the eMMC read-only under a
+			 * read-write root).
+			 */
+			static char vals[8][64];
+			static int next;
+			char *v = vals[next++ % 8];
+			size_t n = 0;
+			if (p[kl] == '=')
+				for (const char *q = p + kl + 1;
+				    *q && *q != ' ' && n < sizeof(vals[0]) - 1; q++)
+					v[n++] = *q;
+			v[n] = 0;
+			return v;
+		}
 		while (*p && *p != ' ')
 			p++;
 	}

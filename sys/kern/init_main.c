@@ -1,5 +1,6 @@
 /* Machine-independent startup: from initarm() to init(8). */
 #include <sys/systm.h>
+#include <sys/disk.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
 #include <sys/file.h>
@@ -96,7 +97,10 @@ mount_disk_root(void)
 		printf("root: no disk partition %s, using the ramdisk\n", from);
 		return NULL;
 	}
-	if ((err = ffs_mountfs(dev, cmdline_get("ro") != NULL, from, &mp))) {
+	if (disk_isreadonly(dev))
+		printf("root: %s is write-protected, mounting read-only\n", from);
+	if ((err = ffs_mountfs(dev, cmdline_get("ro") != NULL ||
+	    disk_isreadonly(dev), from, &mp))) {
 		printf("root: cannot mount %s (error %d), using the ramdisk\n",
 		    from, err);
 		return NULL;

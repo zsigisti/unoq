@@ -222,6 +222,7 @@ sdhc_attach(struct device *self, struct fdt_attach_args *fa)
 	s->dk.dk_nsecs = secs;
 	s->dk.dk_strategy = sdhc_strategy;
 	s->dk.dk_softc = s;
+	s->dk.dk_readonly = !s->writable;
 	disk_attach(&s->dk);
 	return 0;
 }

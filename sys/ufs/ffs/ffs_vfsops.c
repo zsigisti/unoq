@@ -10,6 +10,7 @@
 #include <sys/vnode.h>
 #include <sys/statfs.h>
 #include <sys/fcntl.h>
+#include <sys/disk.h>
 #include <machine/cpu.h>
 #include <ufs/ffs/ffs_var.h>
 
@@ -154,6 +155,9 @@ ffs_mountfs(dev_t dev, int ronly, const char *from, struct mount **mpp)
 		ffs_specops_init();
 		inited = 1;
 	}
+	/* a read-write mount on a disk that drops writes destroys it */
+	if (!ronly && disk_isreadonly(dev))
+		return EROFS;
 	if ((err = bread(dev, SBLOCK_UFS2 / DEV_BSIZE, SBLOCKSIZE, &bp)) != 0) {
 		brelse(bp);
 		return err;
