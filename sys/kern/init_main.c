@@ -2,6 +2,8 @@
 #include <sys/systm.h>
 #include <sys/disk.h>
 #include <sys/hash.h>
+#include <sys/timeout.h>
+#include <sys/task.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
 #include <sys/file.h>
@@ -289,6 +291,12 @@ main(void)
 	vfs_init_root();
 	disk_mknodes();
 	syncer_start();
+	timeout_startup();
+	taskq_init();
+	if (cmdline_get("selftest")) {
+		extern void selftest_start(void);
+		selftest_start();
+	}
 	tty_kthread_start();
 	{
 		extern void ecm_probe_start(void);

@@ -21,4 +21,27 @@ int	fdt_intr_decode(int node, int idx, int *type);	/* -> GIC INTID */
 #define IPI_NOP		0
 #define IPI_RESCHED	1
 #define IPI_HALT	2
+/*
+ * Interrupt priority levels, for OpenBSD code.  unoq has no spl(9): a
+ * mutex masks every interrupt on its CPU, so the levels are only names.
+ */
+#define IPL_NONE	0
+#define IPL_SOFTCLOCK	1
+#define IPL_SOFTNET	2
+#define IPL_SOFTTTY	3
+#define IPL_BIO		4
+#define IPL_NET		5
+#define IPL_TTY		6
+#define IPL_VM		7
+#define IPL_AUDIO	8
+#define IPL_CLOCK	9
+#define IPL_SCHED	10
+#define IPL_HIGH	11
+#define IPL_MPFLOOR	IPL_TTY
+#define IPL_MPSAFE	0x100
+#define splsoftnet()	0
+#define splnet()	0
+#define splx(s)		((void)(s))
+#define splassert(l)	do { } while (0)
+#define soft_splassert(l) do { } while (0)
 #endif

@@ -1,0 +1,166 @@
+/* task(9): see sys/task.h. */
+#include <sys/systm.h>
+#include <sys/proc.h>
+#include <sys/malloc.h>
+#include <sys/mutex.h>
+#include <sys/task.h>
+#include <machine/cpu.h>
+
+struct taskq {
+	const char		*tq_name;
+	struct mutex		 tq_mtx;
+	TAILQ_HEAD(, task)	 tq_worklist;
+	unsigned int		 tq_nthreads;
+};
+
+static struct taskq taskq_sys, taskq_sysmp;
+struct taskq *const systq = &taskq_sys;
+struct taskq *const systqmp = &taskq_sysmp;
+
+static void
+taskq_thread(void *arg)
+{
+	struct taskq *tq = arg;
+	struct task *t;
+
+	KERNEL_LOCK();
+	mtx_enter(&tq->tq_mtx);
+	for (;;) {
+		while ((t = TAILQ_FIRST(&tq->tq_worklist)) == NULL)
+			msleep(tq, &tq->tq_mtx, PWAIT, tq->tq_name, 0);
+		TAILQ_REMOVE(&tq->tq_worklist, t, t_entry);
+		t->t_flags &= ~TASK_ONQUEUE;
+		mtx_leave(&tq->tq_mtx);
+		t->t_func(t->t_arg);
+		mtx_enter(&tq->tq_mtx);
+	}
+}
+
+static void
+taskq_start(struct taskq *tq, const char *name, unsigned int nthreads)
+{
+	tq->tq_name = name;
+	mtx_init(&tq->tq_mtx, IPL_HIGH);
+	TAILQ_INIT(&tq->tq_worklist);
+	tq->tq_nthreads = nthreads ? nthreads : 1;
+	for (unsigned int i = 0; i < tq->tq_nthreads; i++)
+		kthread_create(taskq_thread, tq, name);
+}
+
+void
+taskq_init(void)
+{
+	taskq_start(&taskq_sys, "systq", 1);
+	taskq_start(&taskq_sysmp, "systqmp", 1);
+}
+
+struct taskq *
+taskq_create(const char *name, unsigned int nthreads, int ipl,
+    unsigned int flags)
+{
+	struct taskq *tq = malloc(sizeof(*tq), M_DEVBUF, M_WAITOK | M_ZERO);
+
+	(void)ipl; (void)flags;
+	taskq_start(tq, name, nthreads);
+	return tq;
+}
+
+void
+taskq_destroy(struct taskq *tq)
+{
+	(void)tq;
+	panic("taskq_destroy: not supported");
+}
+
+void
+task_set(struct task *t, void (*fn)(void *), void *arg)
+{
+	t->t_func = fn;
+	t->t_arg = arg;
+	t->t_flags = 0;
+}
+
+/* 1 if queued now, 0 if it already was; safe from interrupt context */
+int
+task_add(struct taskq *tq, struct task *t)
+{
+	int added = 0;
+
+	mtx_enter(&tq->tq_mtx);
+	if (!(t->t_flags & TASK_ONQUEUE)) {
+		t->t_flags |= TASK_ONQUEUE;
+		TAILQ_INSERT_TAIL(&tq->tq_worklist, t, t_entry);
+		added = 1;
+		wakeup_one(tq);
+	}
+	mtx_leave(&tq->tq_mtx);
+	return added;
+}
+
+int
+task_del(struct taskq *tq, struct task *t)
+{
+	int removed = 0;
+
+	mtx_enter(&tq->tq_mtx);
+	if (t->t_flags & TASK_ONQUEUE) {
+		TAILQ_REMOVE(&tq->tq_worklist, t, t_entry);
+		t->t_flags &= ~TASK_ONQUEUE;
+		removed = 1;
+	}
+	mtx_leave(&tq->tq_mtx);
+	return removed;
+}
+
+/*
+ * Wait until everything queued before now has run, on every thread of
+ * the taskq: each thread must pick up one barrier task.
+ */
+struct taskq_barrier_state {
+	struct mutex	mtx;
+	unsigned int	left;
+	struct proc	*waiter;
+};
+
+static void
+taskq_barrier_task(void *arg)
+{
+	struct taskq_barrier_state *bs = arg;
+
+	mtx_enter(&bs->mtx);
+	/* keep this thread here until all threads arrived */
+	if (--bs->left == 0)
+		wakeup(bs);
+	else
+		while (bs->left > 0)
+			msleep(bs, &bs->mtx, PWAIT, "tqbarw", 0);
+	mtx_leave(&bs->mtx);
+}
+
+void
+taskq_barrier(struct taskq *tq)
+{
+	struct taskq_barrier_state bs;
+	struct task t[8];
+	unsigned int n = tq->tq_nthreads < 8 ? tq->tq_nthreads : 8;
+
+	mtx_init(&bs.mtx, IPL_HIGH);
+	bs.left = n;
+	bs.waiter = curproc;
+	for (unsigned int i = 0; i < n; i++) {
+		task_set(&t[i], taskq_barrier_task, &bs);
+		task_add(tq, &t[i]);
+	}
+	mtx_enter(&bs.mtx);
+	while (bs.left > 0)
+		msleep(&bs, &bs.mtx, PWAIT, "tqbar", 0);
+	mtx_leave(&bs.mtx);
+}
+
+void
+taskq_del_barrier(struct taskq *tq, struct task *t)
+{
+	if (task_del(tq, t))
+		return;
+	taskq_barrier(tq);
+}

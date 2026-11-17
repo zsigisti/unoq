@@ -196,14 +196,30 @@ sched_tick(void)
 int
 tsleep(const volatile void *chan, int pri, const char *wmesg, int timo)
 {
+	return sleep_interlocked(chan, pri, wmesg, timo, NULL, NULL);
+}
+
+/*
+ * tsleep with an interlock: unlock(arg) runs once we are on the sleep
+ * queue (under sched_lock, interrupts off), so a wakeup issued by whoever
+ * takes the interlock next can't be lost.  unlock() must not take
+ * sched_lock or restore the interrupt mask; it returns the interrupt
+ * state to restore after the sleep (msleep: the mask saved by
+ * mtx_enter), or INTR_KEEP.
+ */
+int
+sleep_interlocked(const volatile void *chan, int pri, const char *wmesg,
+    int timo, uint64_t (*unlock)(void *), void *arg)
+{
 	struct proc *p = curproc;
 	int depth, sig = 0, err = 0;
+	uint64_t daif = INTR_KEEP;
 
 	KASSERT(p != curcpu()->ci_idleproc);
 	if (pri & PCATCH) {
 		/* check before sleeping so a pending signal is not lost */
 		if ((sig = cursig(p)) != 0)
-			goto signalled;
+			goto signalled_unlock;
 	}
 	/*
 	 * Get on the sleep queue before letting go of the giant lock: the
@@ -216,7 +232,7 @@ tsleep(const volatile void *chan, int pri, const char *wmesg, int timo)
 	if ((pri & PCATCH) && p->p_siglist & ~p->p_sigmask) {
 		spin_unlock(&sched_lock);
 		if ((sig = cursig(p)) != 0)
-			goto signalled;
+			goto signalled_unlock;
 		spin_lock(&sched_lock);
 	}
 	p->p_wchan = chan;
@@ -229,6 +245,8 @@ tsleep(const volatile void *chan, int pri, const char *wmesg, int timo)
 		p->p_flag &= ~P_SINTR;
 	p->p_stat = SSLEEP;
 	TAILQ_INSERT_TAIL(&sleepq, p, p_runq);
+	if (unlock)
+		daif = unlock(arg);
 	depth = kernel_lock_release_all();
 	mi_switch();
 	p->p_flag &= ~P_SINTR;
@@ -237,6 +255,8 @@ tsleep(const volatile void *chan, int pri, const char *wmesg, int timo)
 	if (p->p_slptimeo)
 		err = EWOULDBLOCK;
 	spin_unlock(&sched_lock);
+	if (daif != INTR_KEEP)
+		intr_restore(daif);
 	kernel_lock_reacquire(depth);
 	if (err)
 		return err;
@@ -244,6 +264,13 @@ tsleep(const volatile void *chan, int pri, const char *wmesg, int timo)
 		goto signalled;
 	return 0;
 
+signalled_unlock:
+	/* a signal arrived before we slept: still give up the interlock */
+	if (unlock) {
+		daif = unlock(arg);
+		if (daif != INTR_KEEP)
+			intr_restore(daif);
+	}
 signalled:
 	if (p->p_sigacts->ps_sigact[sig].sa_flags & SA_RESTART)
 		return ERESTART;
@@ -282,17 +309,24 @@ wake(struct proc *p)
  */
 int selchan;
 
+/* wakeup() for callers already holding sched_lock (sleep interlocks) */
 void
-wakeup(const volatile void *chan)
+wakeup_locked(const volatile void *chan)
 {
 	struct proc *p, *np;
 
-	spin_lock(&sched_lock);
 	for (p = TAILQ_FIRST(&sleepq); p; p = np) {
 		np = TAILQ_NEXT(p, p_runq);
 		if (p->p_wchan == chan || p->p_wchan == &selchan)
 			wake(p);
 	}
+}
+
+void
+wakeup(const volatile void *chan)
+{
+	spin_lock(&sched_lock);
+	wakeup_locked(chan);
 	spin_unlock(&sched_lock);
 }
 

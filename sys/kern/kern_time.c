@@ -1,5 +1,6 @@
 /* Clocks, sleeping, interval timers, the clock interrupt. */
 #include <sys/systm.h>
+#include <sys/timeout.h>
 #include <sys/proc.h>
 #include <sys/time.h>
 #include <sys/resource.h>
@@ -77,6 +78,7 @@ hardclock(struct trapframe *tf)
 		}
 		if (next_alarm && ticks >= next_alarm)
 			wakeup(&alarm_chan);
+		timeout_hardclock_update();
 	}
 }
 

@@ -27,8 +27,11 @@ struct file {
 	void			*f_data;	/* vnode or pipe */
 	const struct fileops	*f_ops;
 };
-#define DTYPE_VNODE	1
-#define DTYPE_PIPE	2
+/* OpenBSD's values: fstat(1) and netstat(1) read them */
+#define DTYPE_VNODE	1	/* file */
+#define DTYPE_SOCKET	2	/* communications endpoint */
+#define DTYPE_PIPE	3	/* pipe */
+#define DTYPE_KQUEUE	4	/* event queue */
 
 #ifndef FREAD
 #define FREAD		0x0001

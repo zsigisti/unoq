@@ -56,4 +56,5 @@ extern int	hz;
 
 void	delay(unsigned usec);
 uint64_t nsecuptime(void);
+#define INFSLP	UINT64_MAX	/* *sleep_nsec: no timeout */
 #endif
