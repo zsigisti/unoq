@@ -124,6 +124,11 @@ struct trb {
 #define EP_DATA_OUT	2	/* ep1 OUT */
 #define EP_DATA_IN	3	/* ep1 IN */
 #define EP_NOTIFY_IN	5	/* ep2 IN */
+#define EP_NET_NOTIFY	7	/* ep3 IN: CDC-ECM notifications */
+#define EP_NET_OUT	8	/* ep4 OUT: frames from the host */
+#define EP_NET_IN	9	/* ep4 IN: frames to the host */
+#define NET_IFACE_COMM	2
+#define NET_IFACE_DATA	3
 #define HS_BULK_MPS	512
 
 /* ---- USB protocol ---- */
@@ -160,9 +165,9 @@ static const uint8_t qual_desc[10] = {
 	10, 6, 0x00, 0x02, 0xef, 0x02, 0x01, 64, 1, 0
 };
 
-#define CFG_LEN	75
+#define CFG_LEN	154
 static const uint8_t cfg_desc[CFG_LEN] = {
-	9, 2, CFG_LEN, 0, 2, 1, 0, 0x80, 250,	/* config: 2 ifaces, 500 mA */
+	9, 2, CFG_LEN, 0, 4, 1, 0, 0x80, 250,	/* config: 4 ifaces, 500 mA */
 	8, 11, 0, 2, 2, 2, 1, 0,		/* IAD: ifaces 0-1, CDC ACM */
 	9, 4, 0, 0, 1, 2, 2, 1, 0,		/* iface 0: comm, 1 ep */
 	5, 0x24, 0x00, 0x10, 0x01,		/* CDC header 1.10 */
@@ -173,10 +178,24 @@ static const uint8_t cfg_desc[CFG_LEN] = {
 	9, 4, 1, 0, 2, 0x0a, 0, 0, 0,		/* iface 1: data, 2 eps */
 	7, 5, 0x01, 2, 0x00, 0x02, 0,		/* ep1 OUT bulk 512 */
 	7, 5, 0x81, 2, 0x00, 0x02, 0,		/* ep1 IN bulk 512 */
+	/* CDC-ECM: USB Ethernet to the host (net/if_ecm.c side: dwc3 below) */
+	8, 11, 2, 2, 2, 6, 0, 0,		/* IAD: ifaces 2-3, CDC ECM */
+	9, 4, 2, 0, 1, 2, 6, 0, 0,		/* iface 2: comm, 1 ep */
+	5, 0x24, 0x00, 0x10, 0x01,		/* CDC header 1.10 */
+	5, 0x24, 0x06, 2, 3,			/* union: master 2, slave 3 */
+	13, 0x24, 0x0f, 4, 0, 0, 0, 0,		/* ethernet: MAC = string 4 */
+	    0xea, 0x05, 0, 0, 0,		/*   max segment 1514 */
+	7, 5, 0x83, 3, 16, 0, 9,		/* ep3 IN interrupt */
+	9, 4, 3, 0, 0, 0x0a, 0, 0, 0,		/* iface 3 alt 0: no traffic */
+	9, 4, 3, 1, 2, 0x0a, 0, 0, 0,		/* iface 3 alt 1: 2 eps */
+	7, 5, 0x04, 2, 0x00, 0x02, 0,		/* ep4 OUT bulk 512 */
+	7, 5, 0x84, 2, 0x00, 0x02, 0,		/* ep4 IN bulk 512 */
 };
+_Static_assert(sizeof(cfg_desc) == CFG_LEN, "config descriptor length");
 
+/* string 4: the host side's MAC for the ECM link (ours is ...:02) */
 static const char *const strings[] = { NULL, OSNAME, "UNO Q console",
-    "0001" };
+    "0001", "020000554E01" };
 
 /* ---- state ---- */
 enum ep0state { EP0_SETUP, EP0_DATA, EP0_STATUS };
@@ -214,6 +233,19 @@ struct dwc3 {
 	/* console TX ring */
 	char		 txq[16384];
 	unsigned	 txq_head, txq_tail;
+
+	/* CDC-ECM */
+	int		 net_alt;	/* data interface alt setting */
+	struct trb	*net_out_trb, *net_in_trb, *net_ntf_trb;
+	uint8_t		*net_rx, *net_tx, *net_ntf;
+	int		 net_rx_busy, net_tx_busy, net_tx_zlp;
+	uint32_t	 net_rx_req;
+#define NET_TXQ		16
+	struct {
+		uint16_t len;
+		uint8_t	 data[1536];
+	}		 net_txq[NET_TXQ];
+	unsigned	 net_txq_head, net_txq_tail;
 };
 
 static struct dwc3 *sc0;
@@ -280,8 +312,10 @@ trb_start(struct dwc3 *sc, int ep, struct trb *t, paddr_t buf, uint32_t len,
 	    (!(ep & 1) ? TRB_ISP_IMI : 0);
 	dcache_wb_poc((vaddr_t)t, sizeof(*t));
 	paddr_t tp = va2pa(t);
-	depcmd(sc, ep, CMD_STARTTRANSFER, (uint32_t)(tp >> 32), (uint32_t)tp,
-	    0);
+	int r = depcmd(sc, ep, CMD_STARTTRANSFER, (uint32_t)(tp >> 32),
+	    (uint32_t)tp, 0);
+	if (r < 0)
+		printf("dwc3: ep%d start transfer failed (%d)\n", ep, r);
 }
 
 /* ---- control endpoint ---- */
@@ -299,6 +333,12 @@ ep0_setup_stage(struct dwc3 *sc)
 static void
 ep0_stall(struct dwc3 *sc)
 {
+	struct usb_setup *s = &sc->setup;
+
+	/* rare and always worth knowing: which request we refused */
+	printf("dwc3: stall %02x %02x %04x %04x %04x (state %d)\n",
+	    s->bmRequestType, s->bRequest, s->wValue, s->wIndex, s->wLength,
+	    sc->ep0state);
 	depcmd(sc, EP0OUT, CMD_SETSTALL, 0, 0, 0);
 	ep0_setup_stage(sc);
 }
@@ -338,6 +378,7 @@ ep0_status(struct dwc3 *sc)
 }
 
 static void acm_start_rx(struct dwc3 *);
+static void net_set_alt(struct dwc3 *, int);
 static void acm_kick_tx(struct dwc3 *);
 
 static void
@@ -351,8 +392,14 @@ set_config(struct dwc3 *sc, int cfg)
 	ep_config(sc, EP_DATA_OUT, EPTYPE_BULK, HS_BULK_MPS, 0);
 	ep_config(sc, EP_DATA_IN, EPTYPE_BULK, HS_BULK_MPS, 0);
 	ep_config(sc, EP_NOTIFY_IN, EPTYPE_INTR, 16, 0);
+	ep_config(sc, EP_NET_NOTIFY, EPTYPE_INTR, 16, 0);
+	ep_config(sc, EP_NET_OUT, EPTYPE_BULK, HS_BULK_MPS, 0);
+	ep_config(sc, EP_NET_IN, EPTYPE_BULK, HS_BULK_MPS, 0);
 	wr(sc, DALEPENA, rd(sc, DALEPENA) | (1U << EP_DATA_OUT) |
-	    (1U << EP_DATA_IN) | (1U << EP_NOTIFY_IN));
+	    (1U << EP_DATA_IN) | (1U << EP_NOTIFY_IN) | (1U << EP_NET_NOTIFY) |
+	    (1U << EP_NET_OUT) | (1U << EP_NET_IN));
+	sc->net_alt = 0;
+	sc->net_rx_busy = sc->net_tx_busy = sc->net_tx_zlp = 0;
 	sc->configured = 1;
 	sc->rx_busy = sc->tx_busy = 0;
 	sc->rx_off = sc->rx_len = 0;
@@ -387,10 +434,11 @@ handle_setup(struct dwc3 *sc)
 {
 	struct usb_setup *s = &sc->setup;
 	uint8_t buf[64];
-	int type = s->bmRequestType & 0x60;
+	int type;
 
 	dcache_inv_poc((vaddr_t)sc->setup_buf, 8);
 	memcpy(s, sc->setup_buf, sizeof(*s));
+	type = s->bmRequestType & 0x60;	/* of this request, not the last */
 	sc->ep0_three = s->wLength != 0;
 	{
 		static int nsetup;
@@ -401,6 +449,16 @@ handle_setup(struct dwc3 *sc)
 	}
 	sc->line_coding_out = 0;
 
+	if (type == 0x20 && (s->bmRequestType & 0x1f) == 1 &&
+	    (s->wIndex & 0xff) == NET_IFACE_COMM) {	/* class (CDC ECM) */
+		switch (s->bRequest) {
+		case 0x43:	/* SET_ETHERNET_PACKET_FILTER: we take all */
+			sc->ep0_pending_status = 1;
+			return;
+		}
+		ep0_stall(sc);
+		return;
+	}
 	if (type == 0x20) {		/* class (CDC ACM) */
 		switch (s->bRequest) {
 		case CDC_SET_LINE_CODING:
@@ -468,10 +526,14 @@ handle_setup(struct dwc3 *sc)
 		ep0_data_in(sc, buf, 2);
 		return;
 	case UR_GET_INTERFACE:
-		buf[0] = 0;
+		buf[0] = (s->wIndex & 0xff) == NET_IFACE_DATA ? sc->net_alt : 0;
 		ep0_data_in(sc, buf, 1);
 		return;
 	case UR_SET_INTERFACE:
+		if ((s->wIndex & 0xff) == NET_IFACE_DATA)
+			net_set_alt(sc, s->wValue & 0xff);
+		sc->ep0_pending_status = 1;
+		return;
 	case UR_SET_FEATURE:
 		sc->ep0_pending_status = 1;
 		return;
@@ -578,6 +640,113 @@ acm_kick_tx(struct dwc3 *sc)
 	trb_start(sc, EP_DATA_IN, sc->in_trb, sc->tx_pa, n, TRBCTL_NORMAL);
 }
 
+/* ---- CDC-ECM: Ethernet frames to and from the host ---- */
+
+void	(*ecm_input)(const uint8_t *, size_t);	/* set by the network side;
+						   called with the controller
+						   lock held: copy and return */
+int	ecm_up;					/* host has the link open */
+const uint8_t ecm_mac[6] = { 0x02, 0x00, 0x00, 0x55, 0x4e, 0x02 };
+
+static void
+net_start_rx(struct dwc3 *sc)
+{
+	if (sc->net_alt != 1 || sc->net_rx_busy)
+		return;
+	sc->net_rx_busy = 1;
+	sc->net_rx_req = 2048;		/* a multiple of the packet size */
+	dcache_wbinv_poc((vaddr_t)sc->net_rx, 2048);
+	trb_start(sc, EP_NET_OUT, sc->net_out_trb, va2pa(sc->net_rx),
+	    sc->net_rx_req, TRBCTL_NORMAL);
+}
+
+static void
+net_kick_tx(struct dwc3 *sc)
+{
+	uint32_t len;
+
+	if (sc->net_alt != 1 || sc->net_tx_busy)
+		return;
+	if (sc->net_tx_zlp) {		/* frame was a multiple of 512 */
+		sc->net_tx_zlp = 0;
+		sc->net_tx_busy = 1;
+		trb_start(sc, EP_NET_IN, sc->net_in_trb, va2pa(sc->net_tx), 0,
+		    TRBCTL_NORMAL);
+		return;
+	}
+	if (sc->net_txq_head == sc->net_txq_tail)
+		return;
+	len = sc->net_txq[sc->net_txq_head].len;
+	memcpy(sc->net_tx, sc->net_txq[sc->net_txq_head].data, len);
+	sc->net_txq_head = (sc->net_txq_head + 1) % NET_TXQ;
+	sc->net_tx_zlp = (len % HS_BULK_MPS) == 0;
+	sc->net_tx_busy = 1;
+	dcache_wb_poc((vaddr_t)sc->net_tx, len);
+	trb_start(sc, EP_NET_IN, sc->net_in_trb, va2pa(sc->net_tx), len,
+	    TRBCTL_NORMAL);
+}
+
+/* NETWORK_CONNECTION notification: the host only brings the link up then */
+static void
+net_notify(struct dwc3 *sc, int up)
+{
+	uint8_t *n = sc->net_ntf;
+
+	n[0] = 0xa1;			/* class, interface, device-to-host */
+	n[1] = 0x00;			/* NETWORK_CONNECTION */
+	n[2] = up;
+	n[3] = 0;
+	n[4] = NET_IFACE_COMM;
+	n[5] = n[6] = n[7] = 0;
+	dcache_wb_poc((vaddr_t)n, 8);
+	trb_start(sc, EP_NET_NOTIFY, sc->net_ntf_trb, va2pa(n), 8,
+	    TRBCTL_NORMAL);
+}
+
+static void
+net_set_alt(struct dwc3 *sc, int alt)
+{
+	if (sc->net_alt == 1 && alt != 1) {
+		depcmd(sc, EP_NET_OUT, CMD_ENDTRANSFER | CMD_FORCERM, 0, 0, 0);
+		depcmd(sc, EP_NET_IN, CMD_ENDTRANSFER | CMD_FORCERM, 0, 0, 0);
+		sc->net_rx_busy = sc->net_tx_busy = sc->net_tx_zlp = 0;
+	}
+	sc->net_alt = alt;
+	ecm_up = alt == 1;
+	if (alt == 1) {
+		net_start_rx(sc);
+		net_notify(sc, 1);
+		net_kick_tx(sc);
+	}
+	if (usbdebug)
+		printf("dwc3: ECM link %s\n", alt == 1 ? "up" : "down");
+}
+
+/* Queue one Ethernet frame (14-byte header included) for the host. */
+int
+ecm_output(const void *frame, size_t len)
+{
+	struct dwc3 *sc = sc0;
+	int err = 0;
+
+	if (sc == NULL || len > sizeof(sc->net_txq[0].data))
+		return EINVAL;
+	spin_lock(&sc->lock);
+	unsigned n = (sc->net_txq_tail + 1) % NET_TXQ;
+	if (!ecm_up)
+		err = ENETDOWN;
+	else if (n == sc->net_txq_head)
+		err = ENOBUFS;
+	else {
+		sc->net_txq[sc->net_txq_tail].len = (uint16_t)len;
+		memcpy(sc->net_txq[sc->net_txq_tail].data, frame, len);
+		sc->net_txq_tail = n;
+		net_kick_tx(sc);
+	}
+	spin_unlock(&sc->lock);
+	return err;
+}
+
 static void
 data_event(struct dwc3 *sc, int ep, int evt)
 {
@@ -594,6 +763,17 @@ data_event(struct dwc3 *sc, int ep, int evt)
 	} else if (ep == EP_DATA_IN) {
 		sc->tx_busy = 0;
 		acm_kick_tx(sc);
+	} else if (ep == EP_NET_OUT) {
+		dcache_inv_poc((vaddr_t)sc->net_out_trb, sizeof(struct trb));
+		uint32_t got = sc->net_rx_req - (sc->net_out_trb->size & 0xffffff);
+		dcache_inv_poc((vaddr_t)sc->net_rx, got ? got : 1);
+		if (got >= 14 && ecm_input)
+			ecm_input(sc->net_rx, got);
+		sc->net_rx_busy = 0;
+		net_start_rx(sc);
+	} else if (ep == EP_NET_IN) {
+		sc->net_tx_busy = 0;
+		net_kick_tx(sc);
 	}
 }
 
@@ -613,6 +793,7 @@ dev_event(struct dwc3 *sc, uint32_t e)
 			    0, 0, 0);
 			depcmd(sc, EP_DATA_IN, CMD_ENDTRANSFER | CMD_FORCERM,
 			    0, 0, 0);
+			net_set_alt(sc, 0);
 		}
 		sc->configured = 0;
 		sc->dtr = 0;
@@ -622,6 +803,8 @@ dev_event(struct dwc3 *sc, uint32_t e)
 		ep_config(sc, EP0IN, EPTYPE_CONTROL, 64, 1);
 		break;
 	case EVT_DEV_DISCONNECT:
+		sc->net_alt = 0;
+		ecm_up = 0;
 		sc->configured = 0;
 		sc->dtr = 0;
 		break;
@@ -889,6 +1072,12 @@ dwc3_attach(struct device *self, struct fdt_attach_args *fa)
 	sc->in_trb = sc->out_trb + 4;
 	sc->rx_buf = (uint8_t *)PHYS_TO_DMAP(sc->rx_pa);
 	sc->tx_buf = (uint8_t *)PHYS_TO_DMAP(sc->tx_pa);
+	sc->net_out_trb = sc->out_trb + 8;	/* TRBs share the bulk page */
+	sc->net_in_trb = sc->out_trb + 12;
+	sc->net_ntf_trb = sc->out_trb + 16;
+	sc->net_ntf = (uint8_t *)sc->out_trb + 1024;
+	sc->net_rx = (uint8_t *)PHYS_TO_DMAP(uvm_page_alloc_pa(UVM_ZERO));
+	sc->net_tx = (uint8_t *)PHYS_TO_DMAP(uvm_page_alloc_pa(UVM_ZERO));
 	dcache_wbinv_poc((vaddr_t)sc->evt, PAGE_SIZE);
 
 	if (core_init(sc) != 0)

@@ -167,6 +167,10 @@ esp_setup() {
 # new userland + kernel; the kernel is tried once and promoted only if
 # it comes up with the new build id
 upgrade() {
+	# base.tgz (and the ramdisk in the loader) only come from the userland
+	# build; plain make would ship a stale /etc/rc or stale binaries
+	tools/build-userland.sh >obj/userland.log 2>&1 ||
+	    { tail -20 obj/userland.log; exit 1; }
 	make -s
 	id=$(sed -n 's/.*"\(.*\)".*/\1/p' obj/buildid.c)
 	$CON put obj/base.tgz /tmp/base.tgz

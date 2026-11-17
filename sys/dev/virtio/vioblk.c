@@ -134,16 +134,26 @@ vioblk_strategy(struct disk *dk, struct buf *bp)
 	dsb_sy();
 	wr(sc, VIRTIO_QUEUE_NOTIFY, 0);
 
-	/* QEMU completes quickly; poll the used ring */
-	for (int i = 0; i < 10000000; i++) {
-		if (*(volatile uint16_t *)&sc->used->idx != sc->used_seen)
-			break;
-		__asm volatile("yield");
+	/*
+	 * Poll the used ring until the device is done.  Never give up on a
+	 * request in flight: the next one would reuse its descriptors and
+	 * bounce buffer, and every later completion would be matched to the
+	 * wrong request (reads returning other blocks' data).  A loaded host
+	 * can take seconds; only a device silent for a minute is fatal.
+	 */
+	for (int us = 0; *(volatile uint16_t *)&sc->used->idx == sc->used_seen;
+	    us++) {
+		if (us > 1000)
+			delay(1);
+		else
+			__asm volatile("yield");
+		if (us == 5000000)
+			printf("vioblk: request for block %lld slow (5 s)\n",
+			    (long long)bp->b_rawblkno);
+		if (us == 60000000)
+			panic("vioblk: device stopped responding");
 	}
-	if (*(volatile uint16_t *)&sc->used->idx == sc->used_seen) {
-		bp->b_error = EIO;
-		bp->b_flags |= B_ERROR;
-	} else {
+	{
 		sc->used_seen++;
 		wr(sc, VIRTIO_INT_ACK, rd(sc, VIRTIO_INT_STATUS));
 		dmb_sy();

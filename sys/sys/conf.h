@@ -37,6 +37,7 @@ const struct bdevsw *bdevsw_lookup(dev_t);
 #define CDEV_MEM	2	/* minor 2 null, 12 zero */
 #define CDEV_RANDOM	3
 #define CDEV_RDISK	4	/* raw disks (rvd0a, rsd0c, ...) */
+#define CDEV_RTC	5	/* /dev/rtc: wall-clock offset of a read-only RTC */
 
 extern const struct cdevsw *cdevsw[NCDEV];
 void	cdev_register(int major, const struct cdevsw *);

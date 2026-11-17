@@ -1,6 +1,7 @@
 /* Machine-independent startup: from initarm() to init(8). */
 #include <sys/systm.h>
 #include <sys/disk.h>
+#include <sys/hash.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
 #include <sys/file.h>
@@ -143,6 +144,8 @@ vfs_init_root(void)
 	make_node("/dev/random", VCHR, 0644, makedev(CDEV_RANDOM, 0));
 	make_node("/dev/urandom", VCHR, 0644, makedev(CDEV_RANDOM, 0));
 	make_node("/dev/arandom", VCHR, 0644, makedev(CDEV_RANDOM, 0));
+	if (cdevsw[CDEV_RTC] != NULL)
+		make_node("/dev/rtc", VCHR, 0644, makedev(CDEV_RTC, 0));
 	mount_on("/tmp", tmpfs_mount("tmp", 01777));
 }
 
@@ -263,6 +266,7 @@ main(void)
 {
 	proc0_init();
 	random_init();
+	khash_init();
 	uvm_init();
 	cdev_init();
 	disk_init();
@@ -286,6 +290,10 @@ main(void)
 	disk_mknodes();
 	syncer_start();
 	tty_kthread_start();
+	{
+		extern void ecm_probe_start(void);
+		ecm_probe_start();
+	}
 	time_init();
 	cpu_boot_secondaries();
 

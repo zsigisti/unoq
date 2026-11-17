@@ -6,6 +6,7 @@
  * being free space for later entries.  A record never crosses a chunk.
  */
 #include <sys/systm.h>
+#include <sys/namecache.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
 #include <sys/buf.h>
@@ -36,6 +37,16 @@ static int
 dtype_of(mode_t m)
 {
 	return IFTODT(m);
+}
+
+/* name cache key of a directory, and invalidation of one of its names */
+#define NC_DIR(dp)	(dp)->i_ump, (dp)->i_number, (uint32_t)DIP(dp)->di_gen
+
+static void
+dir_changed(struct inode *dp, const char *name, size_t len)
+{
+	dp->i_ncver++;
+	nc_remove(NC_DIR(dp), name, len);
 }
 
 /* Find name in dp.  *offp = byte offset of its record. */
@@ -83,6 +94,7 @@ dir_enter(struct inode *dp, const char *name, size_t len, ino_t ino, int type)
 	int need = DIRECTSIZ(len), err;
 	off_t off;
 
+	dir_changed(dp, name, len);	/* drops a cached "not there" */
 	for (off = 0; (uint64_t)off < DIP(dp)->di_size; off += DIRBLKSIZ) {
 		if ((err = dir_io(dp, off, buf, UIO_READ)) != 0)
 			goto out;
@@ -132,6 +144,7 @@ dir_remove(struct inode *dp, const char *name, size_t len)
 	off_t at;
 	int err;
 
+	dir_changed(dp, name, len);
 	if ((err = dir_find(dp, name, len, &ino, &at)) != 0)
 		goto out;
 	off_t chunk = at - at % DIRBLKSIZ;
@@ -188,8 +201,10 @@ static int
 dir_set_dotdot(struct inode *dp, ino_t parent)
 {
 	char *buf = malloc(DIRBLKSIZ, M_TEMP, M_WAITOK);
-	int err = dir_io(dp, 0, buf, UIO_READ);
+	int err;
 
+	dir_changed(dp, "..", 2);
+	err = dir_io(dp, 0, buf, UIO_READ);
 	if (err == 0) {
 		struct direct *dot = (struct direct *)buf;
 		struct direct *dd = (struct direct *)(buf + dot->d_reclen);
@@ -207,10 +222,23 @@ ffs_lookup(struct vnode *dvp, struct componentname *cn, struct vnode **vpp)
 {
 	struct inode *dp = VTOI(dvp);
 	ino_t ino;
+	uint64_t cached;
+	uint32_t ver = dp->i_ncver;
 	int err;
 
-	if ((err = dir_find(dp, cn->cn_nameptr, cn->cn_namelen, &ino, NULL)))
-		return err;
+	if (nc_lookup(NC_DIR(dp), cn->cn_nameptr, cn->cn_namelen, &cached)) {
+		if (cached == 0)
+			return ENOENT;
+		ino = cached;
+	} else {
+		err = dir_find(dp, cn->cn_nameptr, cn->cn_namelen, &ino, NULL);
+		/* cache it unless the directory changed while we read it */
+		if (dp->i_ncver == ver && (err == 0 || err == ENOENT))
+			nc_enter(NC_DIR(dp), cn->cn_nameptr, cn->cn_namelen,
+			    err ? 0 : ino);
+		if (err)
+			return err;
+	}
 	if (ino == dp->i_number) {
 		vref(dvp);
 		*vpp = dvp;
@@ -242,7 +270,7 @@ new_inode(struct inode *dp, mode_t mode, struct inode **ipp)
 		return EIO;
 	}
 	memset(DIP(ip), 0, sizeof(*DIP(ip)));
-	DIP(ip)->di_gen = gen ? gen : 1;
+	DIP(ip)->di_gen = gen + 1 ? gen + 1 : 1;	/* new life: new generation */
 	DIP(ip)->di_mode = mode;
 	DIP(ip)->di_uid = curproc->p_ucred->cr_uid;
 	DIP(ip)->di_gid = DIP(dp)->di_gid;
@@ -665,6 +693,38 @@ ffs_fsync(struct vnode *vp)
 	return err;
 }
 
+/*
+ * Shutdown: free files that were removed while still open (a running
+ * binary replaced by an upgrade, say).  Their last close never comes, and
+ * a file system marked clean with them on it would leak their inodes and
+ * blocks for good.  The in-core inode stays (it is still referenced and
+ * the machine is about to reset); di_mode = 0 keeps ffs_inactive away.
+ */
+int
+ffs_reap_unlinked(struct ffsmount *ump)
+{
+	struct inode *ip;
+	int n = 0;
+
+	LIST_FOREACH(ip, &ump->um_inodes, i_list) {
+		struct vnode *vp = ip->i_vnode;
+		mode_t mode = DIP(ip)->di_mode;
+
+		if (DIP(ip)->di_nlink > 0 || mode == 0)
+			continue;
+		if (vp->v_type == VREG || vp->v_type == VDIR ||
+		    vp->v_type == VLNK)
+			ffs_truncate(ip, 0);
+		DIP(ip)->di_mode = 0;
+		DIP(ip)->di_size = 0;
+		ip->i_flag |= IN_MODIFIED;
+		ffs_iupdate(ip);
+		ffs_ifree(ump, ip->i_number, mode);
+		n++;
+	}
+	return n;
+}
+
 /* Last reference: free unlinked inodes, keep others cached. */
 static void
 ffs_inactive(struct vnode *vp)
@@ -680,6 +740,9 @@ ffs_inactive(struct vnode *vp)
 		 * being freed.
 		 */
 		LIST_REMOVE(ip, i_list);
+		LIST_REMOVE(ip, i_hash);
+		if (vp->v_type == VDIR)
+			nc_purge(ip->i_ump, ip->i_number);
 		if (vp->v_type == VREG || vp->v_type == VDIR ||
 		    vp->v_type == VLNK)
 			ffs_truncate(ip, 0);

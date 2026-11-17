@@ -2,8 +2,13 @@
 # /etc/rc: system startup
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export PATH
-# reboot(8) and halt run "rc shutdown": nothing to stop yet
-[ "$1" = shutdown ] && exit 0
+# reboot(8) and halt run "rc shutdown": keep the clock's offset from the
+# PMIC RTC counter (the RTC itself is read-only on this board)
+if [ "$1" = shutdown ]; then
+	[ -c /dev/rtc ] && o=$(cat /dev/rtc) && [ -n "$o" ] &&
+	    echo "$o" > /var/db/rtc.offset
+	exit 0
+fi
 
 hostname unoq
 
@@ -22,10 +27,29 @@ case "$*" in
 	;;
 esac
 # The other file systems in /etc/fstab: repair unclean ones, then mount.
+# The root is already mounted read-write (checked above): fsck must never
+# touch it behind the kernel's back, and it can't be mounted twice.
 if [ -s /etc/fstab ]; then
-	fsck -p || echo "rc: fsck -p failed, check the file systems by hand"
-	mount -a || echo "rc: some file systems did not mount"
+	check= auto=
+	while read -r dev mnt type opts freq pass; do
+		case $dev in ""|\#*) continue;; esac
+		[ "$mnt" = / ] && continue
+		[ "${pass:-0}" -gt 0 ] && check="$check $mnt"
+		case ",$opts," in *,noauto,*) ;; *) auto="$auto $mnt";; esac
+	done < /etc/fstab
+	if [ -n "$check" ]; then
+		fsck -p $check ||
+		    echo "rc: fsck -p failed, check the file systems by hand"
+	fi
+	for m in $auto; do
+		mount $m || echo "rc: $m did not mount"
+	done
 fi
+
+# wall clock from the RTC counter and the offset saved at shutdown
+# (set it once with date(1); it is kept from then on)
+[ -c /dev/rtc ] && [ -s /var/db/rtc.offset ] &&
+    cat /var/db/rtc.offset > /dev/rtc
 
 umask 077
 pwd_mkdb -p /etc/master.passwd 2>/dev/null

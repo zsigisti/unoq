@@ -205,14 +205,18 @@ tsleep(const volatile void *chan, int pri, const char *wmesg, int timo)
 		if ((sig = cursig(p)) != 0)
 			goto signalled;
 	}
-	depth = kernel_lock_release_all();
+	/*
+	 * Get on the sleep queue before letting go of the giant lock: the
+	 * caller checked its condition under that lock, and a wakeup() from
+	 * another CPU in between would otherwise find nobody to wake and be
+	 * lost (sleeps without a timeout then hang for good).  Releasing the
+	 * giant lock is a plain store, fine under sched_lock.
+	 */
 	spin_lock(&sched_lock);
 	if ((pri & PCATCH) && p->p_siglist & ~p->p_sigmask) {
 		spin_unlock(&sched_lock);
-		kernel_lock_reacquire(depth);
 		if ((sig = cursig(p)) != 0)
 			goto signalled;
-		depth = kernel_lock_release_all();
 		spin_lock(&sched_lock);
 	}
 	p->p_wchan = chan;
@@ -225,6 +229,7 @@ tsleep(const volatile void *chan, int pri, const char *wmesg, int timo)
 		p->p_flag &= ~P_SINTR;
 	p->p_stat = SSLEEP;
 	TAILQ_INSERT_TAIL(&sleepq, p, p_runq);
+	depth = kernel_lock_release_all();
 	mi_switch();
 	p->p_flag &= ~P_SINTR;
 	p->p_wchan = NULL;

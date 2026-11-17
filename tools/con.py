@@ -3,6 +3,7 @@
 
   con.py sh 'command' [timeout]   run a command, print its output, exit with its status
   con.py put <local> <remote>     copy a file (gzip + base64), verified by hassh64
+  con.py get <remote> <local>     copy a file from the board, verified by hassh64
   con.py wait [timeout]           wait until the console answers
 """
 import base64, glob, gzip, os, re, select, subprocess, sys, time, tty
@@ -111,6 +112,26 @@ def put(fd, local, remote):
           % (local, remote, len(raw), len(gz) * 4 // 3, dt, 'ok' if ok else 'MISMATCH ' + out))
     return 0 if ok else 1
 
+def get(fd, remote, local):
+    """Copy a file from the board (base64 over the console), hassh64-checked."""
+    out, st = run(fd, 'hassh64 -f %s && b64encode %s x' % (remote, remote), 600)
+    if st != 0:
+        sys.stderr.write(out)
+        return 1
+    lines = out.replace('\r', '').split('\n')
+    want = lines[0].split()[0]
+    try:
+        i = lines.index('begin-base64 644 x')
+        j = lines.index('====', i)
+    except ValueError:
+        print('get: no base64 block in the output', file=sys.stderr)
+        return 1
+    open(local, 'wb').write(base64.b64decode(''.join(lines[i + 1:j])))
+    ok = hassh64(local) == want
+    print('get %s -> %s: %d bytes, hassh64 %s' % (remote, local,
+          os.path.getsize(local), 'ok' if ok else 'MISMATCH'))
+    return 0 if ok else 1
+
 def main():
     a = sys.argv[1:]
     if not a:
@@ -129,6 +150,8 @@ def main():
         sys.exit(st)
     if a[0] == 'put':
         sys.exit(put(fd, a[1], a[2]))
+    if a[0] == 'get':
+        sys.exit(get(fd, a[1], a[2]))
     sys.exit(__doc__)
 
 if __name__ == '__main__':
