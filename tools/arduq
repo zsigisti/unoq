@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""arduq: interactive shell on the UNO Q's USB console.
+
+Ctrl-D leaves (it is not sent to the board).  If the board reboots, arduq
+waits for the console to come back and carries on.
+"""
+import glob, os, select, shutil, sys, termios, time, tty
+
+PATTERN = '/dev/serial/by-id/usb-unoq_*-if00'	# by USB id, never by ttyACM order
+EXIT = b'\x04'
+
+
+def find_dev(wait):
+    shown = False
+    while True:
+        devs = sorted(glob.glob(PATTERN))
+        if devs:
+            try:
+                fd = os.open(devs[0], os.O_RDWR | os.O_NOCTTY)
+                tty.setraw(fd)
+                return fd
+            except OSError:
+                pass
+        if not wait:
+            return None
+        if not shown:
+            sys.stdout.buffer.write(b'\r\n[arduq: waiting for the board, Ctrl-D quits]\r\n')
+            sys.stdout.flush()
+            shown = True
+        r, _, _ = select.select([0], [], [], 0.5)
+        if r and EXIT in os.read(0, 1024):
+            return None
+
+
+def setup(fd):
+    """Tell the board's shell our window size and give it line editing."""
+    cols, rows = shutil.get_terminal_size((80, 24))
+    os.write(fd, b'\x15stty rows %d columns %d; set -o emacs\r' % (rows, cols))
+
+
+def main():
+    fd = find_dev(wait=False)
+    if fd is None:
+        sys.exit('arduq: no UNO Q console (%s); is the board plugged in and booted?' % PATTERN)
+    old = termios.tcgetattr(0)
+    tty.setraw(0)
+    out = sys.stdout.buffer
+    try:
+        out.write(b'[arduq: connected, Ctrl-D quits]\r\n')
+        out.flush()
+        setup(fd)
+        while True:
+            try:
+                r, _, _ = select.select([0, fd], [], [], 0.5)
+            except InterruptedError:
+                r = []
+            if 0 in r:
+                data = os.read(0, 4096)
+                if EXIT in data:
+                    data = data[:data.index(EXIT)]
+                    if data:
+                        os.write(fd, data)
+                    break
+                os.write(fd, data)
+            if fd in r:
+                try:
+                    data = os.read(fd, 65536)
+                except OSError:
+                    data = b''
+                if not data:	# board went away (reboot): wait for it
+                    os.close(fd)
+                    fd = find_dev(wait=True)
+                    if fd is None:
+                        break
+                    out.write(b'[arduq: reconnected]\r\n')
+                    out.flush()
+                    time.sleep(0.5)
+                    setup(fd)
+                    continue
+                out.write(data)
+                out.flush()
+    finally:
+        termios.tcsetattr(0, termios.TCSADRAIN, old)
+        print('\n[arduq: disconnected]')
+
+
+if __name__ == '__main__':
+    main()
