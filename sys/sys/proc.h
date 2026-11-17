@@ -128,6 +128,18 @@ struct proc {
 #define P_SIGSUSPEND	0x0400
 #define P_INEXEC	0x0800
 
+/* sleep priorities (OpenBSD values; unoq does not use them to schedule) */
+#define PSWP	0
+#define PVM	4
+#define PINOD	8
+#define PRIBIO	16
+#define PVFS	20
+#define PZERO	22
+#define PSOCK	24
+#define PWAIT	32
+#define PLOCK	36
+#define PPAUSE	40
+#define PUSER	50
 /* tsleep priority flags */
 #define PCATCH		0x100
 #define PNORELOCK	0x200
@@ -162,6 +174,10 @@ int		 suser(struct proc *);
 int	 tsleep(const volatile void *, int pri, const char *, int timo);
 int	 tsleep_nsec(const volatile void *, int pri, const char *, uint64_t ns);
 void	 wakeup(const volatile void *);
+void	 wakeup_locked(const volatile void *);	/* sched_lock held */
+#define INTR_KEEP	(~0ULL)	/* sleep_interlocked: no mask to restore */
+int	 sleep_interlocked(const volatile void *, int, const char *, int,
+	    uint64_t (*)(void *), void *);
 void	 wakeup_one(const volatile void *);
 void	 setrunnable(struct proc *);
 void	 sched_add(struct proc *);

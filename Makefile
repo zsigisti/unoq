@@ -83,7 +83,7 @@ $(OBJ)/esp/EFI/BOOT/BOOTAA64.EFI: $(OBJ)/efiboot.efi
 qemu: $(OBJ)/esp/EFI/BOOT/BOOTAA64.EFI
 	qemu-system-aarch64 -M virt,gic-version=3,acpi=off -cpu cortex-a53 -smp 4 \
 	    -m 2G -bios $(QEMU_EFI) -nographic -no-reboot \
-	    -drive format=raw,file=fat:rw:$(OBJ)/esp
+	    -drive format=raw,file=fat:$(OBJ)/esp,readonly=on
 
 clean:
 	rm -rf $(OBJ)
