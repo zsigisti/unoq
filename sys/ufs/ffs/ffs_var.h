@@ -9,6 +9,7 @@
 #include <sys/param.h>
 #include <sys/queue.h>
 #include <sys/buf.h>
+#include <sys/hash.h>
 #include <ufs/ffs/fs.h>
 #include <ufs/ufs/dinode.h>
 #include <ufs/ufs/dir.h>
@@ -21,17 +22,23 @@ struct ffsmount {
 	dev_t		 um_dev;	/* block device */
 	struct fs	*um_fs;		/* in-core superblock (fs_sbsize) */
 	int		 um_ronly;
-	LIST_HEAD(, inode) um_inodes;
+	LIST_HEAD(, inode) um_inodes;	/* all in-core inodes */
+#define FFS_IHASH	256		/* power of two */
+	LIST_HEAD(, inode) um_ihash[FFS_IHASH];	/* by i_number */
 };
+#define FFS_IHASHHEAD(ump, ino) \
+	(&(ump)->um_ihash[khash2(0, (ino)) & (FFS_IHASH - 1)])
 
 struct inode {
 	LIST_ENTRY(inode) i_list;
+	LIST_ENTRY(inode) i_hash;
 	struct ffsmount	*i_ump;
 	struct fs	*i_fs;
 	ino_t		 i_number;
 	struct ufs2_dinode i_din;
 	struct vnode	*i_vnode;
 	int		 i_flag;
+	uint32_t	 i_ncver;	/* bumped on every entry change (name cache) */
 #define IN_MODIFIED	0x1		/* dinode needs writing */
 };
 
@@ -54,6 +61,7 @@ int	ffs_iupdate(struct inode *);
 int	ffs_bmap(struct inode *, daddr_t lbn, daddr_t *bnp);
 int	ffs_balloc(struct inode *, off_t off, int size, int clear);
 int	ffs_truncate(struct inode *, off_t length);
+int	ffs_reap_unlinked(struct ffsmount *);
 int	ffs_rdwr(struct inode *, struct uio *, int ioflag);
 void	ffs_itimes(struct inode *, int acc, int mod, int chg);
 extern const struct vops ffs_vops;

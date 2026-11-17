@@ -31,6 +31,9 @@ $(OBJ)/include/machine:
 	mkdir -p $(OBJ)/include
 	ln -sfn $(CURDIR)/sys/arch/arm64/include $@
 
+# hassh.h wants <stdint.h>/<stddef.h>: map them to <sys/types.h>
+$(OBJ)/sys/kern/subr_hash.c.o: KCFLAGS += -Isys/lib/hassh
+
 $(OBJ)/%.c.o: %.c | $(OBJ)/include/machine
 	@mkdir -p $(dir $@)
 	@echo "  CC  $<"; $(CC) $(KCFLAGS) -MMD -c $< -o $@

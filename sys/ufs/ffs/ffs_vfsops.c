@@ -3,6 +3,7 @@
  * system calls (OpenBSD ABI: mount("ffs", dir, flags, &ufs_args)).
  */
 #include <sys/systm.h>
+#include <sys/namecache.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
 #include <sys/buf.h>
@@ -79,9 +80,13 @@ static int
 ffs_shutdown(struct mount *mp)
 {
 	struct ffsmount *ump = mp->mnt_data;
+	int n;
 
 	if (ump->um_ronly)
 		return 0;
+	if ((n = ffs_reap_unlinked(ump)) > 0)
+		printf("ffs: freed %d removed-but-open file%s on %s\n", n,
+		    n == 1 ? "" : "s", mp->mnt_on);
 	ffs_sync(mp);
 	ump->um_fs->fs_clean = 1;
 	ffs_sbupdate(ump);
@@ -122,6 +127,7 @@ ffs_unmount(struct mount *mp)
 	if (mp->mnt_root->v_usecount > 1)
 		return EBUSY;
 	ffs_sync(mp);
+	nc_purge(ump, 0);
 	if (!ump->um_ronly) {
 		ump->um_fs->fs_clean = 1;
 		ffs_sbupdate(ump);

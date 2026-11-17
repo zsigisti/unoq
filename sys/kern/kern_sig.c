@@ -167,9 +167,10 @@ proc_stop(struct proc *p, int sig)
 	if (!(p->p_pptr->p_sigacts->ps_flags & SAS_NOCLDSTOP))
 		psignal(p->p_pptr, SIGCHLD);
 	wakeup(p->p_pptr);
-	depth = kernel_lock_release_all();
+	/* stopped before the giant lock goes, as in tsleep: no lost SIGCONT */
 	spin_lock(&sched_lock);
 	p->p_stat = SSTOP;
+	depth = kernel_lock_release_all();
 	mi_switch();
 	spin_unlock(&sched_lock);
 	kernel_lock_reacquire(depth);

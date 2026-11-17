@@ -57,7 +57,7 @@ ffs_iget(struct ffsmount *ump, ino_t ino, struct vnode **vpp)
 
 	if (ino < ROOTINO || ino >= (ino_t)fs->fs_ipg * fs->fs_ncg)
 		return EINVAL;
-	LIST_FOREACH(ip, &ump->um_inodes, i_list)
+	LIST_FOREACH(ip, FFS_IHASHHEAD(ump, ino), i_hash)
 		if (ip->i_number == ino) {
 			vref(ip->i_vnode);
 			*vpp = ip->i_vnode;
@@ -86,7 +86,7 @@ ffs_iget(struct ffsmount *ump, ino_t ino, struct vnode **vpp)
 	    &ffs_vops, ip, ump->um_mount);
 	if (t == VCHR || t == VBLK)
 		ip->i_vnode->v_rdev = (dev_t)ip->i_din.di_db[0];
-	LIST_FOREACH(xp, &ump->um_inodes, i_list)
+	LIST_FOREACH(xp, FFS_IHASHHEAD(ump, ino), i_hash)
 		if (xp->i_number == ino) {
 			free(ip->i_vnode, M_DEVBUF, sizeof(struct vnode));
 			free(ip, M_DEVBUF, sizeof(*ip));
@@ -95,6 +95,7 @@ ffs_iget(struct ffsmount *ump, ino_t ino, struct vnode **vpp)
 			return 0;
 		}
 	LIST_INSERT_HEAD(&ump->um_inodes, ip, i_list);
+	LIST_INSERT_HEAD(FFS_IHASHHEAD(ump, ino), ip, i_hash);
 	*vpp = ip->i_vnode;
 	return 0;
 }

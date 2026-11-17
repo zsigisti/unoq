@@ -12,6 +12,7 @@
 #define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
 
 struct timespec	boottime_ts;		/* realtime at uptime 0 */
+void		(*clock_set_hook)(time_t);	/* RTC told about settimeofday */
 static uint64_t	next_alarm;		/* tick of the earliest ITIMER_REAL */
 static int	alarm_chan;
 uint64_t	autoreboot_tick;	/* reset at this tick (0 = off) */
@@ -184,6 +185,8 @@ kt_settime(struct proc *p, const struct timespec *ts)
 		boottime_ts.tv_nsec += 1000000000;
 		boottime_ts.tv_sec--;
 	}
+	if (clock_set_hook)	/* a read-only RTC keeps its offset */
+		clock_set_hook(ts->tv_sec);
 	return 0;
 }
 

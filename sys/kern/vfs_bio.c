@@ -11,19 +11,27 @@
 #include <sys/buf.h>
 #include <sys/conf.h>
 #include <sys/lock.h>
+#include <sys/hash.h>
 
-#define NBUFHASH	256
+#define NBUFHASH	1024		/* power of two */
 #define MAXBUFS		2048		/* cap on cached buffers */
 
 static LIST_HEAD(, buf)	 bufhash[NBUFHASH];
+static LIST_HEAD(, buf)	 bufinval;	/* invalid buffers: no bucket */
 static TAILQ_HEAD(, buf) freelist = TAILQ_HEAD_INITIALIZER(freelist);
 static int		 nbufs, ndirty;
 static struct spinlock	 biolock;	/* b_flags vs. interrupt completion */
 
+/*
+ * FFS block numbers are multiples of 4 (fragments) or 32 (blocks), so a
+ * plain "(dev * 31 + blkno) % n" used only a few of the buckets; mix all
+ * bits with the kernel's seeded hassh64.
+ */
 static inline unsigned
 bhash(dev_t dev, daddr_t blkno)
 {
-	return ((unsigned)dev * 31 + (unsigned)blkno) % NBUFHASH;
+	return (unsigned)khash2((uint64_t)dev, (uint64_t)blkno) &
+	    (NBUFHASH - 1);
 }
 
 void
@@ -73,7 +81,7 @@ getnewbuf(size_t size)
 			bp = malloc(sizeof(*bp), M_DEVBUF, M_WAITOK | M_ZERO);
 			nbufs++;
 			bp->b_flags = B_BUSY | B_INVAL;
-			LIST_INSERT_HEAD(&bufhash[0], bp, b_hash);
+			LIST_INSERT_HEAD(&bufinval, bp, b_hash);
 			bsetsize(bp, size);
 			return bp;
 		}
@@ -85,7 +93,7 @@ getnewbuf(size_t size)
 			continue;
 		}
 		bremhash(bp);
-		LIST_INSERT_HEAD(&bufhash[0], bp, b_hash);
+		LIST_INSERT_HEAD(&bufinval, bp, b_hash);
 		bp->b_flags = B_BUSY | B_INVAL;
 		bp->b_error = 0;
 		bsetsize(bp, size);
@@ -249,7 +257,7 @@ brelse(struct buf *bp)
 			ndirty--;
 		}
 		bremhash(bp);
-		LIST_INSERT_HEAD(&bufhash[0], bp, b_hash);
+		LIST_INSERT_HEAD(&bufinval, bp, b_hash);
 		bp->b_dev = NODEV;
 		TAILQ_INSERT_HEAD(&freelist, bp, b_lru);
 	} else
