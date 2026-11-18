@@ -53,6 +53,10 @@ test_shell(void)
 	writes(m, "exit 3\n");
 	waitpid(pid, &st, 0);
 	CHECK("shell exit status", WIFEXITED(st) && WEXITSTATUS(st) == 3);
+	while (read(m, buf, sizeof(buf)) > 0)	/* drain the echo */
+		;
+	CHECK("master reads EOF once the slave is closed",
+	    read(m, buf, sizeof(buf)) == 0);
 	close(m);
 }
 
@@ -154,6 +158,30 @@ test_hangup(void)
 	    !strstr(buf, "NOEIO"));
 	waitpid(pid, &st, 0);
 	close(p[0]);
+}
+
+static void
+test_revoke(void)
+{
+	int m, s, st;
+	pid_t pid;
+
+	openpty(&m, &s, NULL, NULL, NULL);
+	if ((pid = fork()) == 0) {
+		close(m);
+		setsid();
+		ioctl(s, TIOCSCTTY, 0);
+		_exit(0);		/* session leader leaves */
+	}
+	waitpid(pid, &st, 0);
+	/* our own slave descriptor was revoked with the session */
+	CHECK("leader exit revokes the slave: write -> EIO",
+	    write(s, "x", 1) == -1 && errno == EIO);
+	CHECK("  read -> EOF", read(s, buf, 1) == 0);
+	fcntl(m, F_SETFL, O_NONBLOCK);
+	CHECK("  master sees EOF", read(m, buf, sizeof(buf)) == 0);
+	close(s);
+	close(m);
 }
 
 static void
@@ -328,6 +356,7 @@ main(void)
 	test_shell();
 	test_signals();
 	test_hangup();
+	test_revoke();
 	test_ksh_jobs();
 	test_packet();
 	test_bulk();

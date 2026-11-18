@@ -45,6 +45,7 @@ struct pt_softc {
 #define PF_REMOTE	0x20		/* remote and flow controlled input */
 #define PF_NOSTOP	0x40
 #define PF_UCNTL	0x80		/* user control mode */
+#define PF_SLAVEGONE	0x100		/* slave was open and is closed: EOF */
 
 static struct pt_softc *pt_softc[NPTY_MAX];
 static int npty;
@@ -169,6 +170,7 @@ ptsopen(dev_t dev, int flag, struct proc *p)
 		tp->t_state &= ~(TS_EOF | TS_STOPPED);
 	}
 	ttyopen(tp, p, flag);
+	pti->pt_flags &= ~PF_SLAVEGONE;
 	ptcwakeup(pti, FREAD | FWRITE);
 	return 0;
 }
@@ -185,6 +187,8 @@ ptsclose(dev_t dev, int flag, struct proc *p)
 		tp->t_session = NULL;
 		tp->t_pgrp = NULL;
 		ttyflush(tp, FREAD);
+		/* like OpenBSD's ttyclose() dropping carrier */
+		pti->pt_flags |= PF_SLAVEGONE;
 	}
 	ptcwakeup(pti, FREAD | FWRITE);
 	return 0;
@@ -302,6 +306,8 @@ ptcread(dev_t dev, struct uio *uio, int flag)
 		/* queued output stays readable after the slave closed */
 		if (ttyq_len(&tp->t_outq) > 0 && !(tp->t_state & TS_STOPPED))
 			break;
+		if (pti->pt_flags & PF_SLAVEGONE)
+			return 0;		/* EOF */
 		if (flag & IO_NDELAY)
 			return EWOULDBLOCK;
 		if ((err = tsleep(&pti->pt_rchan, PCATCH, "ptcin", 0)) != 0)
@@ -411,6 +417,8 @@ ptcpoll(dev_t dev, int events, struct proc *p)
 	    ((tp->t_state & TS_ISOPEN) && (((pti->pt_flags & PF_PKT) &&
 	    pti->pt_send) || ((pti->pt_flags & PF_UCNTL) && pti->pt_ucntl)))))
 		rev |= events & (POLLIN | POLLRDNORM);
+	if ((events & (POLLIN | POLLRDNORM)) && (pti->pt_flags & PF_SLAVEGONE))
+		rev |= (events & (POLLIN | POLLRDNORM)) | POLLHUP;
 	if ((events & (POLLOUT | POLLWRNORM)) && (tp->t_state & TS_ISOPEN) &&
 	    ((pti->pt_flags & PF_REMOTE) ? ttyq_len(&tp->t_canq) == 0 :
 	    tty_canroom(tp)))

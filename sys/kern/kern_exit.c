@@ -76,6 +76,8 @@ process_teardown(struct proc *p)
 		if (sp->s_ttyp && sp->s_ttyp->t_session == sp) {
 			if (sp->s_ttyp->t_pgrp)
 				pgsignal(sp->s_ttyp->t_pgrp, SIGHUP, 1);
+			if (sp->s_ttyp->t_start)	/* wave1-ipc: pty */
+				ttyrevoke(sp->s_ttyp->t_dev, p);
 			sp->s_ttyp->t_pgrp = NULL;
 			sp->s_ttyp->t_session = NULL;
 		}

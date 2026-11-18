@@ -292,6 +292,26 @@ test_msg(void)
 static void
 test_sysctl(void)
 {
+	/* the tables ipcs(1) reads */
+	{
+		int m[3] = { CTL_KERN, KERN_SYSVIPC_INFO, KERN_SYSVIPC_SHM_INFO };
+		size_t l = 0;
+		int id = shmget(IPC_PRIVATE, 8192, 0600), found = 0;
+		struct shm_sysctl_info *si;
+		sysctl(m, 3, NULL, &l, NULL, 0);
+		si = malloc(l);
+		int r = sysctl(m, 3, si, &l, NULL, 0);
+		printf("  shm info: r=%d len=%zu shmmni=%d\n", r, l,
+		    r == 0 ? si->shminfo.shmmni : -1);
+		for (int i = 0; r == 0 && i < si->shminfo.shmmni; i++)
+			if (si->shmids[i].shm_cpid == getpid() &&
+			    ((si->shmids[i].shm_perm.seq << 16) | i) == id)
+				found = 1;
+		CHECK("kern.sysvipc_info shm table has our segment", found);
+		shmctl(id, IPC_RMID, NULL);
+		free(si);
+	}
+
 	int mib[3] = { CTL_KERN, KERN_SEMINFO, KERN_SEMINFO_SEMMNI }, v = 0;
 	size_t len = sizeof(v);
 
@@ -310,6 +330,12 @@ int
 main(int argc, char *argv[])
 {
 	self = argv[0];
+	if (argc == 2 && strcmp(argv[1], "mkipc") == 0) {
+		/* leave one of each with key 1234 (0x4d2) for ipcs/ipcrm */
+		return msgget(1234, IPC_CREAT | 0600) == -1 ||
+		    shmget(1234, 8192, IPC_CREAT | 0600) == -1 ||
+		    semget(1234, 2, IPC_CREAT | 0600) == -1;
+	}
 	if (argc == 3 && strcmp(argv[1], "shmpeer") == 0)
 		return peer((key_t)strtol(argv[2], NULL, 10));
 	setvbuf(stdout, NULL, _IONBF, 0);

@@ -11,7 +11,7 @@ tools/mksysroot.sh
 $B lib lib/libc -D YP=no
 $B lib gnu/lib/libcompiler_rt -D BUILD_CLANG=yes
 tools/build-csu.sh
-for l in libutil libm libz libkvm; do $B lib lib/$l; done
+for l in libutil libm libz libkvm libevent; do $B lib lib/$l; done
 $B lib lib/librthread	# libpthread.a
 # curses, with common terminal descriptions compiled in (no terminfo db)
 $B lib lib/libcurses
@@ -39,7 +39,7 @@ USBIN="pwd_mkdb"
 UBIN="login su w mg top tput basename cmp compress cut diff dirname du env false find grep head hexdump id
     nice printf readlink sed seq sort stat tail tee time touch tr true
     uname uniq uudecode uuencode wc which xargs yes
-    ipcs ipcrm script"
+    ipcs ipcrm script tmux"
 fail=""
 for p in $BIN; do $B prog bin/$p --out $R/bin/$p >/dev/null 2>&1 || fail="$fail bin/$p"; done
 for p in $SBIN; do $B prog sbin/$p --out $R/sbin/$p >/dev/null 2>&1 || fail="$fail sbin/$p"; done
