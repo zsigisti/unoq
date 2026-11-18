@@ -143,21 +143,33 @@ qcsmmu_report(void)
 		printf("smmu: no context faults\n");
 }
 
+/* Map the SMMU once; the USB and eMMC paths share the mapping. */
+static int
+smmu_map(int phandle)
+{
+	int node = OF_getnodebyphandle(phandle);
+	struct fdt_reg reg;
+
+	if (smmu != 0)
+		return 0;
+	if (node == 0 || fdt_get_reg(fdt_node(node), 0, &reg))
+		return -1;
+	smmu = pmap_mapdev(reg.addr, reg.size);
+	smmu_size = reg.size;
+	return 0;
+}
+
 int
 qcsmmu_bypass(int phandle, uint32_t sid)
 {
-	int node = OF_getnodebyphandle(phandle);
 	const char *mode = cmdline_get("smmu");
-	struct fdt_reg reg;
 	uint32_t scr0, nsmr;
 	int freeidx = -1;
 
 	if (mode == NULL || *mode == 0)
 		mode = "cboff";
-	if (node == 0 || fdt_get_reg(fdt_node(node), 0, &reg))
+	if (smmu_map(phandle) != 0)
 		return -1;
-	smmu = pmap_mapdev(reg.addr, reg.size);
-	smmu_size = reg.size;
 	scr0 = mmio_read32(smmu + SMMU_SCR0);
 	nsmr = mmio_read32(smmu + SMMU_IDR0) & 0xff;
 	printf("smmu: scr0 %#x, %u stream match groups, mode %s\n", scr0, nsmr,
@@ -209,4 +221,86 @@ qcsmmu_bypass(int phandle, uint32_t sid)
 	dsb_sy();
 	printf("smmu: sid %#x -> smr%d bypass\n", sid, freeidx);
 	return 0;
+}
+
+/*
+ * wave1-emmc: make DMA from one stream reach physical addresses, the
+ * conservative way only.  The one change ever made is the one proven on
+ * this board for USB: clear SCTLR.M of the context bank the firmware
+ * already mapped the stream to.  Stream mapping registers are never
+ * written (a rewritten S2CR crashed the SoC on the first DMA).
+ * Returns 0 when DMA should see physical memory, -1 when unknown; *cbp
+ * gets the context bank for qcsmmu_cb_fault(), or -1.
+ */
+int
+qcsmmu_dma_direct(int phandle, uint32_t sid, int *cbp)
+{
+	uint32_t scr0, nsmr;
+
+	*cbp = -1;
+	if (smmu_map(phandle) != 0)
+		return -1;
+	scr0 = mmio_read32(smmu + SMMU_SCR0);
+	nsmr = mmio_read32(smmu + SMMU_IDR0) & 0xff;
+	if (scr0 & SCR0_CLIENTPD) {
+		printf("smmu: sid %#x: SMMU globally bypassed\n", sid);
+		return 0;
+	}
+	for (uint32_t i = 0; i < nsmr; i++) {
+		uint32_t smr = mmio_read32(smmu + SMMU_SMR(i));
+		if (!(smr & SMR_VALID))
+			continue;
+		uint32_t id = smr & 0x7fff, mask = (smr >> 16) & 0x7fff;
+		if (((id ^ sid) & ~mask) != 0)
+			continue;
+		uint32_t s2 = mmio_read32(smmu + SMMU_S2CR(i));
+		uint32_t type = (s2 & S2CR_TYPE_MASK) >> 16;
+		uint32_t cb = s2 & 0xff;
+		printf("smmu: sid %#x matched smr%u (%#x), s2cr %#x\n", sid, i,
+		    smr, s2);
+		if (type == 1)
+			return 0;		/* bypass */
+		if (type != 0)
+			return -1;		/* fault: DMA would abort */
+		vaddr_t cr = cb_base(cb);
+		if (cr == 0) {
+			printf("smmu: context bank %u outside map\n", cb);
+			return -1;
+		}
+		uint32_t sctlr = mmio_read32(cr + CB_SCTLR);
+		if (sctlr & SCTLR_M) {
+			mmio_write32(cr + CB_SCTLR, sctlr & ~SCTLR_M);
+			dsb_sy();
+		}
+		printf("smmu: sid %#x cb%u sctlr %#x -> %#x\n", sid, cb, sctlr,
+		    mmio_read32(cr + CB_SCTLR));
+		if (mmio_read32(cr + CB_SCTLR) & SCTLR_M)
+			return -1;		/* the write did not stick */
+		*cbp = cb;
+		return 0;
+	}
+	if (!(scr0 & SCR0_USFCFG)) {
+		printf("smmu: sid %#x unmatched, unmatched streams bypass\n",
+		    sid);
+		return 0;
+	}
+	printf("smmu: sid %#x unmatched and unmatched streams fault\n", sid);
+	return -1;
+}
+
+/* Context fault status of bank cb (fault format bits masked); 0: none. */
+uint32_t
+qcsmmu_cb_fault(int cb, uint64_t *far, int clear)
+{
+	vaddr_t cr;
+	uint32_t fsr;
+
+	if (cb < 0 || smmu == 0 || (cr = cb_base(cb)) == 0)
+		return 0;
+	fsr = mmio_read32(cr + CB_FSR) & ~(3U << 9);
+	if (far)
+		*far = fsr ? mmio_read64(cr + CB_FAR) : 0;
+	if (clear && fsr)
+		mmio_write32(cr + CB_FSR, fsr);	/* write-one-to-clear */
+	return fsr;
 }
