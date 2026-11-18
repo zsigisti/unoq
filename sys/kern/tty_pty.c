@@ -576,13 +576,13 @@ static const struct cdevsw ptc_sw = {
 static int
 ptm_vn_open(struct proc *p, const char *path, struct file **fpp)
 {
-	struct vnode *rootsave = p->p_root, *vp;
+	struct vnode *rootsave = p->p_p->ps_root, *vp;
 	struct file *fp;
 	int err;
 
-	p->p_root = NULL;
+	p->p_p->ps_root = NULL;
 	err = vn_open(p, AT_FDCWD, path, FREAD | FWRITE | O_NOCTTY, 0, &vp);
-	p->p_root = rootsave;
+	p->p_p->ps_root = rootsave;
 	if (err)
 		return err;
 	fp = falloc();
@@ -598,11 +598,11 @@ ptm_vn_open(struct proc *p, const char *path, struct file **fpp)
 static void
 pty_chown(struct proc *p, struct pt_softc *pti)
 {
-	struct vnode *rootsave = p->p_root;
+	struct vnode *rootsave = p->p_p->ps_root;
 	struct nameidata nd;
 	struct vattr va;
 
-	p->p_root = NULL;
+	p->p_p->ps_root = NULL;
 	ndinit(&nd, LOOKUP, 0, p, AT_FDCWD, pti->pt_sn);
 	if (namei(&nd) == 0) {
 		memset(&va, 0xff, sizeof(va));
@@ -613,7 +613,7 @@ pty_chown(struct proc *p, struct pt_softc *pti)
 		VOP(nd.ni_vp, setattr)(nd.ni_vp, &va);
 		nddone(&nd);
 	}
-	p->p_root = rootsave;
+	p->p_p->ps_root = rootsave;
 }
 
 static int

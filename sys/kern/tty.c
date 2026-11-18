@@ -129,7 +129,7 @@ ttyhangup(struct tty *tp)
 {
 	tp->t_state |= TS_ZOMBIE;
 	if (tp->t_session && tp->t_session->s_leader)
-		psignal(tp->t_session->s_leader, SIGHUP);
+		prsignal(tp->t_session->s_leader, SIGHUP);
 	if (tp->t_pgrp)
 		pgsignal(tp->t_pgrp, SIGHUP, 1);
 	ttyflush(tp, FREAD | FWRITE);
@@ -708,15 +708,16 @@ static const struct fileops deadops = {
 void
 ttyrevoke(dev_t dev, struct proc *cp)
 {
-	struct proc *p;
+	struct process *pr;
 	struct file *fp;
 	struct vnode *vp;
 
-	LIST_FOREACH(p, &allproc, p_list) {
-		if (p->p_fd == NULL)
+	/* threads share their process's table: one pass per process */
+	LIST_FOREACH(pr, &allprocess, ps_list) {
+		if (pr->ps_fd == NULL)
 			continue;
-		for (int i = 0; i <= p->p_fd->fd_lastfile; i++) {
-			if ((fp = p->p_fd->fd_ofiles[i]) == NULL ||
+		for (int i = 0; i <= pr->ps_fd->fd_lastfile; i++) {
+			if ((fp = pr->ps_fd->fd_ofiles[i]) == NULL ||
 			    fp->f_type != DTYPE_VNODE)
 				continue;
 			vp = fp->f_data;
