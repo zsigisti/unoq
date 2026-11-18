@@ -546,6 +546,12 @@ check_one(struct sdhc *s, uint32_t sec, const uint8_t *ref, size_t off,
 			snprintf(s->reason, sizeof(s->reason),
 			    "self-check: data differs at block %u+%zu",
 			    sec, i);
+			printf("%s: self-check at block %u+%zu bytes: pio "
+			    "%02x%02x%02x%02x dma %02x%02x%02x%02x\n",
+			    s->name, sec, i,
+			    ref[i], ref[i+1], ref[i+2], ref[i+3],
+			    s->bounce[off+i], s->bounce[off+i+1],
+			    s->bounce[off+i+2], s->bounce[off+i+3]);
 			return -1;
 		}
 		for (size_t i = 0; i < BOUNCE_SIZE; i++) {
