@@ -5,12 +5,26 @@
 #include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/resource.h>
+#include <machine/cpu.h>
+
+struct filelist filehead = LIST_HEAD_INITIALIZER(filehead);
+int numfiles;
+int maxfiles = 4096;
 
 struct file *
 falloc(void)
 {
 	struct file *fp = malloc(sizeof(*fp), M_DEVBUF, M_WAITOK | M_ZERO);
+	struct proc *p = curproc;
+
 	fp->f_count = 1;
+	mtx_init(&fp->f_mtx, IPL_MPFLOOR);
+	if (p != NULL && p->p_ucred != NULL) {
+		fp->f_cred = p->p_ucred;
+		crhold(fp->f_cred);
+	}
+	LIST_INSERT_HEAD(&filehead, fp, f_list);
+	numfiles++;
 	return fp;
 }
 
@@ -29,6 +43,10 @@ frele(struct file *fp, struct proc *p)
 		return 0;
 	if (fp->f_ops && fp->f_ops->fo_close)
 		err = fp->f_ops->fo_close(fp, p);
+	LIST_REMOVE(fp, f_list);
+	numfiles--;
+	if (fp->f_cred != NULL)
+		crfree(fp->f_cred);
 	free(fp, M_DEVBUF, sizeof(*fp));
 	return err;
 }
@@ -73,7 +91,8 @@ fdcopy(struct filedesc *old)
 	if (old->fd_nfiles > fdp->fd_nfiles)
 		fd_grow(fdp, old->fd_nfiles - 1);
 	for (int i = 0; i <= old->fd_lastfile; i++) {
-		if (old->fd_ofiles[i]) {
+		if (old->fd_ofiles[i] &&
+		    !(old->fd_ofiles[i]->f_iflags & FIF_LARVAL)) {
 			fdp->fd_ofiles[i] = old->fd_ofiles[i];
 			fdp->fd_ofileflags[i] = old->fd_ofileflags[i];
 			fhold(old->fd_ofiles[i]);
@@ -99,9 +118,78 @@ fdfree(struct filedesc *fdp, struct proc *p)
 struct file *
 fd_getfile(struct filedesc *fdp, int fd)
 {
+	struct file *fp;
+
 	if (fd < 0 || fd >= fdp->fd_nfiles)
 		return NULL;
-	return fdp->fd_ofiles[fd];
+	fp = fdp->fd_ofiles[fd];
+	if (fp != NULL && (fp->f_iflags & FIF_LARVAL))
+		return NULL;
+	return fp;
+}
+
+/* OpenBSD's fd_getfile(): the file comes back with a reference */
+struct file *
+fd_getfile_ref(struct filedesc *fdp, int fd)
+{
+	struct file *fp = fd_getfile(fdp, fd);
+
+	if (fp != NULL)
+		fhold(fp);
+	return fp;
+}
+
+/*
+ * OpenBSD's falloc(): a new file holding two references (the caller's
+ * and the table's), its slot reserved but invisible until fdinsert().
+ */
+int
+fd_falloc(struct proc *p, struct file **fpp, int *fdp)
+{
+	struct file *fp;
+	int fd, err;
+
+	if (numfiles >= maxfiles)
+		return ENFILE;
+	if ((err = fdalloc(p, 0, &fd)) != 0)
+		return err;
+	fp = falloc();
+	fp->f_iflags = FIF_LARVAL;
+	fhold(fp);
+	p->p_fd->fd_ofiles[fd] = fp;
+	p->p_fd->fd_ofileflags[fd] = 0;
+	*fpp = fp;
+	*fdp = fd;
+	return 0;
+}
+
+void
+fdinsert(struct filedesc *fdp, int fd, int flags, struct file *fp)
+{
+	KASSERT(fdp->fd_ofiles[fd] == fp);
+	fdp->fd_ofileflags[fd] |= flags & (UF_EXCLOSE | UF_FORKCLOSE);
+	fp->f_iflags = (fp->f_iflags & ~FIF_LARVAL) | FIF_INSERTED;
+}
+
+/* undo fd_falloc: frees the slot only; closef() drops both references */
+void
+fdremove(struct filedesc *fdp, int fd)
+{
+	fdp->fd_ofiles[fd] = NULL;
+	fdp->fd_ofileflags[fd] = 0;
+	while (fdp->fd_lastfile >= 0 && fdp->fd_ofiles[fdp->fd_lastfile] == NULL)
+		fdp->fd_lastfile--;
+}
+
+/* OpenBSD's closef(): the caller's reference and the table's */
+int
+closef(struct file *fp, struct proc *p)
+{
+	if (fp == NULL)
+		return 0;
+	KASSERT(fp->f_count >= 2);
+	fp->f_count--;
+	return frele(fp, p);
 }
 
 int

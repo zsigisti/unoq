@@ -84,6 +84,7 @@ struct vnode {
 	dev_t		 v_rdev;	/* VCHR/VBLK */
 	int		 v_flag;
 	TAILQ_ENTRY(vnode) v_list;
+	struct socket	*v_socket;	/* wave1-net: bound AF_UNIX socket */
 };
 #define VROOT		0x01		/* root of its file system */
 

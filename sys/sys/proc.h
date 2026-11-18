@@ -109,6 +109,9 @@ struct process {
 	 * marked with the subsystem; it is zeroed by process_alloc and is
 	 * not copied on fork unless fork1() is taught to.
 	 */
+
+	/* wave1-net: per-process network state */
+	u_int			ps_rtableid;	/* setrtable(2) */
 };
 
 struct proc {
