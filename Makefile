@@ -34,6 +34,16 @@ $(OBJ)/include/machine:
 # hassh.h wants <stdint.h>/<stddef.h>: map them to <sys/types.h>
 $(OBJ)/sys/kern/subr_hash.c.o: KCFLAGS += -Isys/lib/hassh
 
+# wave1-net: the OpenBSD network stack, built against its compat layer
+NETCFLAGS = -include sys/sys/net_compat.h -idirafter sys/netcompat -ferror-limit=0 \
+	   -Wno-unused-variable -Wno-unused-but-set-variable \
+	   -Wno-unused-function -Wno-missing-field-initializers \
+	   -Wno-pointer-sign -Wno-address-of-packed-member \
+	   -Wno-implicit-fallthrough -Wno-unused-label
+NETOBJS	 = $(filter $(OBJ)/sys/net/% $(OBJ)/sys/netinet/% $(OBJ)/sys/crypto/% \
+	   $(OBJ)/sys/kern/uipc_% $(OBJ)/sys/kern/sys_socket.c.o, $(KOBJS))
+$(NETOBJS): KCFLAGS += $(NETCFLAGS)
+
 $(OBJ)/%.c.o: %.c | $(OBJ)/include/machine
 	@mkdir -p $(dir $@)
 	@echo "  CC  $<"; $(CC) $(KCFLAGS) -MMD -c $< -o $@
