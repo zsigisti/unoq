@@ -5,6 +5,25 @@ IPC, eMMC DMA and the network stack are merged and pass their tests in
 QEMU. This file lists what is left rough, not fixed on purpose. Newest
 first within each section.
 
+## Board (2026-11-18, kernel promoted to known-good)
+- Fixed: boot hang/crash on the board. msgbuf_persist() put a 16 KiB copy
+  on the 16 KiB boot stack and overflowed into the end of .data (it hit
+  tcp_timer_mtx once the net stack grew .data). Copy is static now, boot
+  stack 64 KiB. QEMU never runs msgbuf_persist (no msgbuf= option).
+- Fixed: ecm0 restarted its send queue from dwc3's interrupt with dwc3's
+  lock held (self-deadlock); now deferred to a task.
+- Verified on the board: ecm0 ping (2000 fast pings, 0 lost), 50 MB TCP
+  each way with matching sha256 (host->board ~19 MB/s); pty/SysV/FIFO
+  (FIFO also on FFS /home), thrtest on 4 CPUs, fdpass, tmux.
+- eMMC board test: ~1 GB read and 33 MB written by DMA, 64 writes
+  verified, injected error fell back to PIO. The script reported
+  `1 failed` but its output was garbled; which check failed is unknown.
+- Diagnostics added: giant-lock hang report (and reset after 15 s with
+  panic=reboot), mutex spin report, loader log in \EFI\unoq\efiboot.log,
+  loader claims /reserved-memory from UEFI.
+- Usable RAM on the board dropped from 1777 to 1639 MiB with the bigger
+  kernel/ramdisk image; not looked into.
+
 ## Untested on the board
 - **ecm0 (USB Ethernet through the real stack).** `sys/net/if_ecm.c` is new
   and has not run on hardware yet; QEMU has no dwc3, so it never attaches

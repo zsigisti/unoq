@@ -82,7 +82,7 @@ setup_msgbuf(void)
  * page pool even if the EFI memory map forgot them.
  */
 static void
-reserve_fdt_memory(void)
+reserve_fdt_memory(uint64_t kpa, uint64_t ksize)
 {
 	int rm = OF_finddevice("/reserved-memory"), n = 0;
 	int ac = OF_getpropint(rm, "#address-cells", 2);
@@ -100,6 +100,15 @@ reserve_fdt_memory(void)
 				a = (a << 32) | cells[i + k];
 			for (int k = 0; k < sc; k++)
 				s = (s << 32) | cells[i + ac + k];
+			if (s && a < kpa + ksize && kpa < a + s) {
+				char nm[32] = "?";
+				OF_getprop(c, "name", nm, sizeof(nm));
+				nm[sizeof(nm) - 1] = 0;
+				printf("memory: WARNING: kernel image %#llx+%#llx "
+				    "overlaps reserved %s %#llx+%#llx; firmware "
+				    "may overwrite the kernel\n", kpa, ksize, nm,
+				    a, s);
+			}
 			if (s) {
 				uvm_reserve(a, s);
 				n++;
@@ -169,7 +178,7 @@ initarm(paddr_t bi_pa)
 			panic_reboot = strcmp(v, "reboot") == 0;
 	}
 	setup_msgbuf();
-	reserve_fdt_memory();
+	reserve_fdt_memory(bi->bi_kern_pa, bi->bi_kern_size);
 	uvm_page_init(bi);
 	{
 		size_t total, nfree;

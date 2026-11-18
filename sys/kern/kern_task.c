@@ -11,7 +11,20 @@ struct taskq {
 	struct mutex		 tq_mtx;
 	TAILQ_HEAD(, task)	 tq_worklist;
 	unsigned int		 tq_nthreads;
+	void			*tq_running;	/* t_func now (hang report) */
 };
+
+static struct taskq *taskq_all[16];	/* for the hang report */
+static int taskq_nall;
+
+void
+taskq_report(void)
+{
+	for (int i = 0; i < taskq_nall; i++)
+		if (taskq_all[i]->tq_running)
+			printf("hang: taskq %s runs %p\n", taskq_all[i]->tq_name,
+			    taskq_all[i]->tq_running);
+}
 
 static struct taskq taskq_sys, taskq_sysmp;
 struct taskq *const systq = &taskq_sys;
@@ -30,9 +43,11 @@ taskq_thread(void *arg)
 			msleep(tq, &tq->tq_mtx, PWAIT, tq->tq_name, 0);
 		TAILQ_REMOVE(&tq->tq_worklist, t, t_entry);
 		t->t_flags &= ~TASK_ONQUEUE;
+		tq->tq_running = (void *)t->t_func;
 		mtx_leave(&tq->tq_mtx);
 		t->t_func(t->t_arg);
 		mtx_enter(&tq->tq_mtx);
+		tq->tq_running = NULL;
 	}
 }
 
@@ -43,6 +58,8 @@ taskq_start(struct taskq *tq, const char *name, unsigned int nthreads)
 	mtx_init(&tq->tq_mtx, IPL_HIGH);
 	TAILQ_INIT(&tq->tq_worklist);
 	tq->tq_nthreads = nthreads ? nthreads : 1;
+	if (taskq_nall < (int)nitems(taskq_all))
+		taskq_all[taskq_nall++] = tq;
 	for (unsigned int i = 0; i < tq->tq_nthreads; i++)
 		kthread_create(taskq_thread, tq, name);
 }

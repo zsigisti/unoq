@@ -103,7 +103,7 @@ virtual_entry:
 	.balign	16
 	.globl	boot_stack
 boot_stack:
-	.space	16384
+	.space	65536		/* main() runs here until the scheduler */
 	.globl	boot_stack_top
 boot_stack_top:
 

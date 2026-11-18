@@ -41,11 +41,48 @@ memcpy(void *d, const void *s, size_t n)
 /* clang may emit calls to these */
 void *__memset(void *d, int c, size_t n) __attribute__((alias("memset")));
 
+/*
+ * Everything printed also goes to \EFI\unoq\efiboot.log (rewritten by
+ * log_flush at each stage), since U-Boot's console is not visible.
+ */
+static char logbuf[8192];
+static size_t loglen;
+static EFI_HANDLE log_image;
+
+static void
+log_flush(void)
+{
+	EFI_GUID lip = LOADED_IMAGE_GUID, fsg = SIMPLE_FS_GUID;
+	EFI_LOADED_IMAGE *li;
+	EFI_SIMPLE_FS *fs;
+	EFI_FILE *root, *f;
+	UINTN n = loglen;
+
+	if (log_image == NULL ||
+	    BS->HandleProtocol(log_image, &lip, (void **)&li) != EFI_SUCCESS ||
+	    BS->HandleProtocol(li->DeviceHandle, &fsg, (void **)&fs) !=
+	    EFI_SUCCESS || fs->OpenVolume(fs, &root) != EFI_SUCCESS)
+		return;
+	if (root->Open(root, &f, (CHAR16 *)L"\\EFI\\unoq\\efiboot.log",
+	    FILE_MODE_READ | FILE_MODE_WRITE, 0) == EFI_SUCCESS)
+		f->Delete(f);
+	if (root->Open(root, &f, (CHAR16 *)L"\\EFI\\unoq\\efiboot.log",
+	    FILE_MODE_READ | FILE_MODE_WRITE | FILE_MODE_CREATE, 0) ==
+	    EFI_SUCCESS) {
+		f->Write(f, &n, logbuf);
+		f->Close(f);
+	}
+	root->Close(root);
+}
+
 static void
 puts16(const char *s)
 {
 	CHAR16 buf[160];
 	size_t i = 0;
+
+	for (const char *t = s; *t && loglen < sizeof(logbuf); t++)
+		logbuf[loglen++] = *t;
 
 	while (*s) {
 		if (*s == '\n' && i < nitems(buf) - 2)
@@ -83,6 +120,7 @@ fail(const char *why, EFI_STATUS st)
 	puts16(" status=");
 	puthex(st);
 	puts16("\n");
+	log_flush();
 	for (;;)
 		BS->Stall(1000000);
 }
@@ -369,6 +407,112 @@ has_word(const char *s, const char *w)
 	return 0;
 }
 
+/* ---------- /reserved-memory ---------- */
+
+static int
+memcmp(const void *a, const void *b, size_t n)
+{
+	const uint8_t *x = a, *y = b;
+
+	for (; n > 0; n--, x++, y++)
+		if (*x != *y)
+			return *x - *y;
+	return 0;
+}
+
+static uint32_t
+be32(const uint8_t *p)
+{
+	return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3];
+}
+
+static uint64_t
+cells(const uint8_t *p, uint32_t n)
+{
+	uint64_t v = 0;
+
+	while (n-- > 0) {
+		v = v << 32 | be32(p);
+		p += 4;
+	}
+	return v;
+}
+
+/*
+ * U-Boot's EFI memory map does not cover every /reserved-memory region
+ * (rmtfs, which the modem firmware writes on its own, shows up as plain
+ * RAM), so a large kernel could be placed on top of one.  Claim them all
+ * from UEFI before anything of ours is allocated.  Failures are fine: the
+ * region was already reserved or is not RAM.
+ */
+static void
+reserve_fdt_regions(const uint8_t *f)
+{
+	const uint8_t *st = f + be32(f + 8), *strs = f + be32(f + 12);
+	const uint8_t *p = st;
+	int depth = 0, in_rm = 0;
+	uint32_t ac = 2, sc = 2, n = 0;
+
+	if (be32(f) != 0xd00dfeed)
+		return;
+	for (;;) {
+		uint32_t tok = be32(p);
+
+		p += 4;
+		if (tok == 1) {			/* BEGIN_NODE */
+			const char *name = (const char *)p;
+			size_t l = 0;
+
+			while (name[l])
+				l++;
+			p += (l + 4) & ~3UL;
+			depth++;
+			if (depth == 2 && l >= 15 &&
+			    memcmp(name, "reserved-memory", 15) == 0 &&
+			    (name[15] == 0 || name[15] == '@'))
+				in_rm = 1;
+		} else if (tok == 2) {		/* END_NODE */
+			if (depth == 2)
+				in_rm = 0;
+			depth--;
+		} else if (tok == 3) {		/* PROP */
+			uint32_t len = be32(p), off = be32(p + 4);
+			const char *pn = (const char *)strs + off;
+			const uint8_t *v = p + 8;
+
+			p += 8 + ((len + 3) & ~3U);
+			if (!in_rm)
+				continue;
+			if (depth == 2 && memcmp(pn, "#address-cells", 15) == 0)
+				ac = be32(v);
+			else if (depth == 2 && memcmp(pn, "#size-cells", 12) == 0)
+				sc = be32(v);
+			else if (depth == 3 && memcmp(pn, "reg", 4) == 0) {
+				for (uint32_t o = 0; o + 4 * (ac + sc) <= len;
+				    o += 4 * (ac + sc)) {
+					uint64_t a = cells(v + o, ac);
+					uint64_t sz = cells(v + o + 4 * ac, sc);
+					uint64_t pa = a & ~(uint64_t)(PAGE_SIZE - 1);
+					uint64_t np = howmany(a + sz - pa, PAGE_SIZE);
+
+					if (!EFI_ERROR(BS->AllocatePages(
+					    AllocateAddress, EfiReservedMemoryType,
+					    np, &pa)))
+						n++;
+				}
+			}
+		} else if (tok == 4)		/* NOP */
+			continue;
+		else
+			break;			/* END or garbage */
+	}
+	if (n > 0) {
+		puts16("efiboot: reserved-memory regions claimed: ");
+		puthex(n);
+		puts16("\n");
+	}
+}
+
 /* ---------- main ---------- */
 
 typedef void (*kentry_t)(uint64_t bootinfo_pa);
@@ -393,6 +537,23 @@ efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
 	BS = systab->BootServices;
 	puts16("efiboot: starting\n");
 	try_chain(image);
+	log_image = image;
+	for (UINTN t = 0; t < systab->NumberOfTableEntries; t++)
+		if (guid_eq(&systab->ConfigurationTable[t].VendorGuid,
+		    &fdt_guid))
+			reserve_fdt_regions(
+			    systab->ConfigurationTable[t].VendorTable);
+	puts16("efiboot: reserved-memory pass done\n");
+	for (UINTN t = 0; t < systab->NumberOfTableEntries; t++)
+		if (guid_eq(&systab->ConfigurationTable[t].VendorGuid,
+		    &fdt_guid)) {
+			const uint8_t *f = systab->ConfigurationTable[t].VendorTable;
+			puts16("efiboot: firmware fdt at ");
+			puthex((uint64_t)f);
+			puts16(" size ");
+			puthex(be32(f + 4));
+			puts16("\n");
+		}
 
 	__asm volatile("mrs %0, CurrentEL" : "=r"(el));
 	el = (el >> 2) & 3;
@@ -496,11 +657,23 @@ efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *systab)
 	if (bi->bi_fdt_pa == 0)
 		puts16("efiboot: warning: no device tree from firmware\n");
 
+	puts16("efiboot: kernel alloc ");
+	puthex(kpa_raw);
+	puts16(" span ");
+	puthex(kspan);
+	puts16(" fdt copy ");
+	puthex(bi->bi_fdt_pa);
+	puts16(" bootinfo ");
+	puthex(bi_pa);
+	puts16(" image ");
+	puthex((uint64_t)kernel_elf);
+	puts16("\n");
 	puts16("efiboot: kernel at ");
 	puthex(kpa);
 	puts16(" EL");
 	puthex(el);
 	puts16("\n");
+	log_flush();
 
 	/* memory map: size it, allocate with headroom, then ExitBootServices */
 	map_size = 0;

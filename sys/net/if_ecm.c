@@ -11,6 +11,7 @@
 #include <sys/mbuf.h>
 #include <sys/socket.h>
 #include <sys/sockio.h>
+#include <sys/task.h>
 
 #include <net/if.h>
 #include <net/if_var.h>
@@ -24,6 +25,7 @@ extern const uint8_t ecm_mac[6];
 int	ecm_output(const void *, size_t);
 
 static struct arpcom ecm_ac;
+static struct task ecm_restart_task;
 
 static void
 ecm_rx(const uint8_t *frame, size_t len)
@@ -44,12 +46,24 @@ ecm_rx(const uint8_t *frame, size_t len)
 }
 
 static void
-ecm_space(void)
+ecm_restart(void *arg)
 {
 	struct ifnet *ifp = &ecm_ac.ac_if;
 
 	if (ifq_is_oactive(&ifp->if_snd))
 		ifq_restart(&ifp->if_snd);
+}
+
+/*
+ * dwc3 calls this from its interrupt with its lock held.  ifq_restart()
+ * may run ecm_start() right here, and ecm_output() takes that same lock:
+ * defer it to a task.
+ */
+static void
+ecm_space(void)
+{
+	if (ifq_is_oactive(&ecm_ac.ac_if.if_snd))
+		task_add(systq, &ecm_restart_task);
 }
 
 static void
@@ -117,6 +131,7 @@ ecm_attach(void)
 {
 	struct ifnet *ifp = &ecm_ac.ac_if;
 
+	task_set(&ecm_restart_task, ecm_restart, NULL);
 	memcpy(ecm_ac.ac_enaddr, ecm_mac, ETHER_ADDR_LEN);
 	strlcpy(ifp->if_xname, "ecm0", sizeof(ifp->if_xname));
 	ifp->if_softc = &ecm_ac;
