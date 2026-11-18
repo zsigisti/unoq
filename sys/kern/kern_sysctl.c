@@ -13,6 +13,8 @@
 #define CTL_KERN	1
 #define CTL_VM		2
 #define CTL_HW		6
+#define CTL_NET		4	/* wave1-net */
+#define KERN_FILE	73	/* wave1-net */
 #define KERN_OSTYPE	1
 #define KERN_OSRELEASE	2
 #define KERN_OSREV	3
@@ -128,6 +130,12 @@ sys_sysctl(SYSARGS)
 	case CTL_KERN:
 		if (mib[1] == 66 /* KERN_PROC */) {
 			err = sysctl_kern_proc(mib + 1, namelen - 1, uold, &oldlen);
+			break;
+		}
+		if (mib[1] == KERN_FILE) {		/* wave1-net */
+			int sysctl_file(int *, u_int, char *, size_t *,
+			    struct proc *);
+			err = sysctl_file(mib + 2, namelen - 2, uold, &oldlen, p);
 			break;
 		}
 		if (mib[1] == 34 || mib[1] == 35 || mib[1] == 36 ||
@@ -287,6 +295,13 @@ sys_sysctl(SYSARGS)
 		default:
 			err = EOPNOTSUPP;
 		}
+		break;
+	}
+	case CTL_NET: {			/* wave1-net */
+		int net_sysctl(int *, u_int, void *, size_t *, void *, size_t,
+		    struct proc *);
+		err = net_sysctl(mib + 1, namelen - 1, uold, &oldlen, unew,
+		    newlen, p);
 		break;
 	}
 	case CTL_VM:

@@ -11,6 +11,8 @@ if [ "$1" = shutdown ]; then
 fi
 
 hostname unoq
+# loopback, as OpenBSD's netstart sets it up
+[ -x /sbin/ifconfig ] && ifconfig lo0 inet 127.0.0.1/8 up 2>/dev/null
 
 # A root file system that was not unmounted cleanly is mounted
 # read-only by the kernel: repair it and boot again.
