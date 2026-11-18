@@ -85,7 +85,7 @@ shm_detached(int shmid, struct proc *p)
 	s->ds.shm_nattch = (shmatt_t)MIN(s->nattch, 0x7fff);
 	s->ds.shm_dtime = sysv_now();
 	if (p)
-		s->ds.shm_lpid = p->p_pid;
+		s->ds.shm_lpid = p->p_p->ps_pid;
 	if (s->nattch == 0 && s->removed)
 		shm_free(IPCID_TO_IX(shmid));
 }
@@ -146,7 +146,7 @@ sys_shmget(struct proc *p, uint64_t *args, register_t *retval)
 	s->ds.shm_perm.mode = mode;
 	s->ds.shm_perm.seq = shmseq[ix] = (shmseq[ix] + 1) & 0x7fff;
 	s->ds.shm_segsz = (int)size;
-	s->ds.shm_cpid = p->p_pid;
+	s->ds.shm_cpid = p->p_p->ps_pid;
 	s->ds.shm_ctime = sysv_now();
 	retval[0] = IXSEQ_TO_IPCID(ix, s->ds.shm_perm);
 	return 0;
@@ -201,7 +201,7 @@ sys_shmat(struct proc *p, uint64_t *args, register_t *retval)
 	sm->nent++;
 	s->nattch++;
 	s->ds.shm_nattch = (shmatt_t)MIN(s->nattch, 0x7fff);
-	s->ds.shm_lpid = p->p_pid;
+	s->ds.shm_lpid = p->p_p->ps_pid;
 	s->ds.shm_atime = sysv_now();
 	retval[0] = va;
 	return 0;

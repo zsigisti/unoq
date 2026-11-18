@@ -289,7 +289,7 @@ again:
 		for (i = 0; i < (int)nsops; i++) {
 			if (!(sops[i].sem_flg & SEM_UNDO) || !sops[i].sem_op)
 				continue;
-			err = undo_adjust(p->p_pid, semid, sops[i].sem_num,
+			err = undo_adjust(p->p_p->ps_pid, semid, sops[i].sem_num,
 			    -sops[i].sem_op);
 			if (err)
 				break;
@@ -299,7 +299,7 @@ again:
 			for (j = 0; j < i; j++)
 				if ((sops[j].sem_flg & SEM_UNDO) &&
 				    sops[j].sem_op)
-					undo_adjust(p->p_pid, semid,
+					undo_adjust(p->p_p->ps_pid, semid,
 					    sops[j].sem_num, sops[j].sem_op);
 			for (j = 0; j < (int)nsops; j++)
 				s->base[sops[j].sem_num].semval -=
@@ -308,7 +308,7 @@ again:
 		}
 	}
 	for (i = 0; i < (int)nsops; i++)
-		s->base[sops[i].sem_num].sempid = p->p_pid;
+		s->base[sops[i].sem_num].sempid = p->p_p->ps_pid;
 	s->ds.sem_otime = sysv_now();
 	if (do_wakeup)
 		wakeup(s);
@@ -435,7 +435,7 @@ sys___semctl(struct proc *p, uint64_t *args, register_t *retval)
 void
 semexit(struct proc *p)
 {
-	struct sem_undo *u = undo_find(p->p_pid, 0);
+	struct sem_undo *u = undo_find(p->p_p->ps_pid, 0);
 	struct semaset *s;
 
 	if (u == NULL)
@@ -448,7 +448,7 @@ semexit(struct proc *p)
 		struct sem *sp = &s->base[e->un_num];
 		int v = (int)sp->semval + e->un_adjval;
 		sp->semval = (u_short)(v < 0 ? 0 : v > SEMVMX ? SEMVMX : v);
-		sp->sempid = p->p_pid;
+		sp->sempid = p->p_p->ps_pid;
 		wakeup(s);
 	}
 	undo_free(u);

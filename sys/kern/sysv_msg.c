@@ -163,7 +163,7 @@ sys_msgsnd(struct proc *p, uint64_t *args, register_t *retval)
 	q->ds.msg_qnum++;
 	msgtotal++;
 	msgbytes += len;
-	q->ds.msg_lspid = p->p_pid;
+	q->ds.msg_lspid = p->p_p->ps_pid;
 	q->ds.msg_stime = sysv_now();
 	wakeup(q);
 	retval[0] = 0;
@@ -218,7 +218,7 @@ sys_msgrcv(struct proc *p, uint64_t *args, register_t *retval)
 	if (msq_find(id) != q)
 		return EIDRM;
 	msg_free(q, best);
-	q->ds.msg_lrpid = p->p_pid;
+	q->ds.msg_lrpid = p->p_p->ps_pid;
 	q->ds.msg_rtime = sysv_now();
 	wakeup(q);
 	retval[0] = n;
