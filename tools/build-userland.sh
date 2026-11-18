@@ -33,11 +33,13 @@ ln -sf ksh $R/bin/sh
 
 BIN="cat chmod cp date dd df echo expr hostname kill ln ls md5 mkdir mv pax ps pwd
     rm rmdir sleep stty sync test"
-SBIN="dmesg reboot mount umount disklabel fdisk newfs fsck fsck_ffs mount_ffs dumpfs"
+SBIN="dmesg reboot mount umount disklabel fdisk newfs fsck fsck_ffs mount_ffs dumpfs
+    mknod"
 USBIN="pwd_mkdb"
 UBIN="login su w mg top tput basename cmp compress cut diff dirname du env false find grep head hexdump id
     nice printf readlink sed seq sort stat tail tee time touch tr true
-    uname uniq uudecode uuencode wc which xargs yes"
+    uname uniq uudecode uuencode wc which xargs yes
+    ipcs ipcrm script"
 fail=""
 for p in $BIN; do $B prog bin/$p --out $R/bin/$p >/dev/null 2>&1 || fail="$fail bin/$p"; done
 for p in $SBIN; do $B prog sbin/$p --out $R/sbin/$p >/dev/null 2>&1 || fail="$fail sbin/$p"; done
@@ -45,6 +47,7 @@ for p in $USBIN; do $B prog usr.sbin/$p --out $R/usr/sbin/$p >/dev/null 2>&1 || 
 for p in $UBIN; do $B prog usr.bin/$p --out $R/usr/bin/$p >/dev/null 2>&1 || fail="$fail usr.bin/$p"; done
 ln -sf ../../bin/test $R/bin/[
 ln -sf w $R/usr/bin/uptime
+ln -sf ../../sbin/mknod $R/usr/bin/mkfifo
 for l in sha1 sha256 sha512 cksum; do ln -sf md5 $R/bin/$l; done
 ln -sf pax $R/bin/tar; ln -sf pax $R/bin/cpio
 for l in gzip gunzip gzcat zcat uncompress; do ln -sf compress $R/usr/bin/$l; done
@@ -71,6 +74,7 @@ if [ -n "$MT" ]; then
 else
 	fail="$fail mtools(no source in ../ext)"
 fi
+tests/ipc/build.sh $R || fail="$fail tests/ipc"
 cp etc/rc etc/profile etc/master.passwd etc/group etc/login.conf etc/shells $R/etc/
 chmod 600 $R/etc/master.passwd
 install -m 755 etc/verify.sh $R/usr/sbin/unoq-verify

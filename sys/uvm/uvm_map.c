@@ -15,6 +15,7 @@
 #include <machine/frame.h>
 #include <machine/cpufunc.h>
 #include <uvm/uvm_extern.h>
+#include <sys/shm.h>		/* wave1-ipc: shmfork, shmexit */
 
 static paddr_t	sigcode_pa;
 extern char	sigcode[], esigcode[];
@@ -376,6 +377,7 @@ uvmspace_fork(struct vmspace *old)
 				pmap_enter(vm->vm_pmap, va, pa, e->e_prot, 0);
 		}
 	}
+	shmfork(old, vm);	/* wave1-ipc */
 	return vm;
 }
 
@@ -386,6 +388,7 @@ uvmspace_free(struct vmspace *vm)
 
 	if (--vm->vm_refs > 0)
 		return;
+	shmexit(vm);		/* wave1-ipc */
 	while ((e = TAILQ_FIRST(&vm->vm_entries)) != NULL) {
 		release_range(vm, e, e->e_start, e->e_end);
 		if (e->e_flags & ME_SIGCODE)

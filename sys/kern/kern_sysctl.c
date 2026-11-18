@@ -130,6 +130,14 @@ sys_sysctl(SYSARGS)
 			err = sysctl_kern_proc(mib + 1, namelen - 1, uold, &oldlen);
 			break;
 		}
+		if (mib[1] == 34 || mib[1] == 35 || mib[1] == 36 ||
+		    mib[1] == 51 || mib[1] == 61 || mib[1] == 62) {
+			/* wave1-ipc: kern.sysv*, sysvipc_info, sem/shminfo */
+			int sysctl_sysvipc(int *, u_int, void *, size_t *);
+			err = sysctl_sysvipc(mib + 1, namelen - 1, uold,
+			    &oldlen);
+			break;
+		}
 		if (mib[1] == 55 /* KERN_PROC_ARGS */) {
 			err = sysctl_proc_args(mib + 1, namelen - 1, uold, &oldlen);
 			break;

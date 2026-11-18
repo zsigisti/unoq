@@ -17,6 +17,7 @@
 #include <sys/resource.h>
 #include <sys/lock.h>
 #include <sys/tty.h>
+#include <sys/sem.h>		/* wave1-ipc */
 #include <machine/cpu.h>
 #include <machine/cpufunc.h>
 #include <machine/intr.h>
@@ -85,6 +86,7 @@ process_teardown(struct proc *p)
 		sp->s_leader = NULL;
 	}
 
+	semexit(p);		/* wave1-ipc: SysV SEM_UNDO */
 	if (pr->ps_fd) {
 		fdfree(pr->ps_fd, p);
 		pr->ps_fd = p->p_fd = NULL;
