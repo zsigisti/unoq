@@ -419,6 +419,8 @@ disk_ioctl(dev_t dev, u_long cmd, void *data, int fflag, struct proc *p)
 		disk_relabeled(dk);
 		return err;
 	}
+	if (dk->dk_ioctl)	/* wave1-emmc */
+		return dk->dk_ioctl(dk, cmd, data, fflag, p);
 	return ENOTTY;
 }
 

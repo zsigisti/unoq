@@ -4,6 +4,7 @@
 #include <sys/disklabel.h>
 
 struct buf;
+struct proc;
 
 /*
  * A disk.  Drivers fill in name/unit/geometry and a strategy routine
@@ -22,6 +23,9 @@ struct disk {
 	uint64_t	 dk_labelsec;	/* where a native label lives/goes */
 	int		 dk_canwrite;	/* dk_labelsec is valid */
 	int		 dk_readonly;	/* driver refuses writes */
+	/* wave1-emmc: driver ioctls the disk layer does not handle */
+	int		(*dk_ioctl)(struct disk *, u_long, void *, int,
+			    struct proc *);
 };
 
 #define MAXDISKS	8
