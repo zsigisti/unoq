@@ -15,6 +15,8 @@
 #include <sys/lock.h>
 #include <dev/uart/uart.h>
 #include <sys/vnode.h>
+#include <sys/filedesc.h>
+#include <sys/stat.h>
 #include <machine/cpu.h>
 
 #define TTYDEF_CC_INIT { \
@@ -676,4 +678,54 @@ ttpoll(struct tty *tp, int events, struct proc *p)
 	    (tp->t_start == NULL || tty_outroom(tp) > 0))
 		rev |= events & (POLLOUT | POLLWRNORM);
 	return rev;
+}
+
+/*
+ * revoke(2) for a terminal: every open file on the device, in every
+ * process, is closed underneath its descriptor, which stays allocated
+ * but reads EOF and fails everything else (OpenBSD's deadfs).  Used when
+ * a session leader on a pty exits, so a later session cannot share the
+ * terminal with leftovers of the old one, and so the master sees EOF.
+ */
+static int dead_read(struct file *fp, struct uio *uio, int f) { return 0; }
+static int dead_write(struct file *fp, struct uio *uio, int f) { return EIO; }
+static int
+dead_ioctl(struct file *fp, u_long cmd, void *data, struct proc *p)
+{
+	return cmd == FIONBIO || cmd == FIOASYNC ? 0 : ENOTTY;
+}
+static int dead_poll(struct file *fp, int ev, struct proc *p) { return POLLHUP; }
+static int dead_stat(struct file *fp, struct stat *sb, struct proc *p)
+{
+	return EBADF;
+}
+static int dead_close(struct file *fp, struct proc *p) { return 0; }
+
+static const struct fileops deadops = {
+	dead_read, dead_write, dead_ioctl, dead_poll, dead_stat, dead_close
+};
+
+void
+ttyrevoke(dev_t dev, struct proc *cp)
+{
+	struct proc *p;
+	struct file *fp;
+	struct vnode *vp;
+
+	LIST_FOREACH(p, &allproc, p_list) {
+		if (p->p_fd == NULL)
+			continue;
+		for (int i = 0; i <= p->p_fd->fd_lastfile; i++) {
+			if ((fp = p->p_fd->fd_ofiles[i]) == NULL ||
+			    fp->f_type != DTYPE_VNODE)
+				continue;
+			vp = fp->f_data;
+			if (vp->v_type != VCHR || vp->v_rdev != dev)
+				continue;
+			fp->f_ops->fo_close(fp, cp);
+			fp->f_ops = &deadops;
+			fp->f_data = NULL;
+			fp->f_type = 0;	/* no vnode behind it any more */
+		}
+	}
 }

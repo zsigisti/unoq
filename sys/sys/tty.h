@@ -61,6 +61,7 @@ void	ttyinput(struct tty *, int c);		/* process context */
 int	tty_canroom(struct tty *);
 void	ttyflush(struct tty *, int rw);		/* FREAD and/or FWRITE */
 void	ttyhangup(struct tty *);
+void	ttyrevoke(dev_t, struct proc *);
 int	ttyq_len(struct ttyq *);
 int	ttyq_put(struct ttyq *, int c);
 int	ttyq_get(struct ttyq *);

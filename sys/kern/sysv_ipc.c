@@ -110,9 +110,15 @@ int
 sysvipc_dump(void *uold, size_t *oldlen, const void *info, size_t infosize,
     const void *ds, size_t dssize, int nds)
 {
-	size_t room = *oldlen, n;
+	static const char zero[8];
+	size_t room = *oldlen, n, isz = infosize;
 	int err;
 
+	/*
+	 * The *_sysctl_info structs put the array at its natural alignment
+	 * (shminfo and seminfo are not multiples of 8): pad the info part.
+	 */
+	infosize = roundup(infosize, sizeof(long));
 	*oldlen = infosize + dssize * nds;
 	if (uold == NULL)
 		return 0;
@@ -120,7 +126,8 @@ sysvipc_dump(void *uold, size_t *oldlen, const void *info, size_t infosize,
 		*oldlen = 0;
 		return ENOMEM;
 	}
-	if ((err = copyout(info, uold, infosize)) != 0)
+	if ((err = copyout(info, uold, isz)) != 0 || (isz < infosize &&
+	    (err = copyout(zero, (char *)uold + isz, infosize - isz)) != 0))
 		return err;
 	n = MIN((room - infosize) / dssize, (size_t)nds);
 	*oldlen = infosize + n * dssize;

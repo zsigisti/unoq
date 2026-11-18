@@ -28,7 +28,8 @@ for f in endian.h fcntl.h syslog.h termios.h stdarg.h stdint.h varargs.h; do
 done
 ln -sf machine/frame.h "$INC/frame.h"
 # library headers
-cp "$SRC/lib/libutil/util.h" "$INC/"
+cp "$SRC/lib/libutil/util.h" "$SRC/lib/libutil/imsg.h" "$INC/"
+cp "$SRC/lib/libevent/event.h" "$SRC/lib/libevent/evutil.h" "$INC/"
 cp "$SRC/lib/libz/zlib.h" "$SRC/lib/libz/zconf.h" "$INC/"
 cp "$SRC/lib/libedit/histedit.h" "$INC/" 2>/dev/null || true
 cp "$SRC/lib/libkvm/kvm.h" "$INC/" 2>/dev/null || true
