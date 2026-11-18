@@ -299,6 +299,7 @@ main(void)
 	autoconf_deferred();
 	vfs_init_root();
 	disk_mknodes();
+	ptyinit();		/* wave1-ipc: /dev/ptm */
 	syncer_start();
 	timeout_startup();
 	taskq_init();

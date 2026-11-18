@@ -19,6 +19,8 @@ vn_read(struct file *fp, struct uio *uio, int flags)
 
 	if (vp->v_type == VDIR)
 		return EISDIR;
+	if (vp->v_type == VFIFO)	/* wave1-ipc */
+		return fifo_read(vp, uio, ioflag);
 	return VOP(vp, read)(vp, uio, ioflag);
 }
 
@@ -34,6 +36,8 @@ vn_write(struct file *fp, struct uio *uio, int flags)
 		ioflag |= IO_APPEND;
 	if (fp->f_flag & O_SYNC)
 		ioflag |= IO_SYNC;
+	if (vp->v_type == VFIFO)	/* wave1-ipc */
+		return fifo_write(vp, uio, ioflag);
 	return VOP(vp, write)(vp, uio, ioflag);
 }
 
@@ -59,6 +63,8 @@ vn_ioctl(struct file *fp, u_long cmd, void *data, struct proc *p)
 	case VCHR:
 	case VBLK:
 		return VOP(vp, ioctl)(vp, cmd, data, fp->f_flag, p);
+	case VFIFO:			/* wave1-ipc */
+		return fifo_ioctl(vp, cmd, data);
 	default:
 		return ENOTTY;
 	}
@@ -68,6 +74,8 @@ static int
 vn_poll(struct file *fp, int events, struct proc *p)
 {
 	struct vnode *vp = fp->f_data;
+	if (vp->v_type == VFIFO)	/* wave1-ipc */
+		return fifo_poll(vp, fp->f_flag, events, p);
 	if (VOP(vp, poll))
 		return VOP(vp, poll)(vp, events, p);
 	return events & (POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM);
@@ -87,7 +95,9 @@ vn_closefile(struct file *fp, struct proc *p)
 
 	if (fp->f_flag & FWRITE)
 		vp->v_writecount--;
-	if (VOP(vp, close))
+	if (vp->v_type == VFIFO)	/* wave1-ipc */
+		err = fifo_close(vp, fp->f_flag, p);
+	else if (VOP(vp, close))
 		err = VOP(vp, close)(vp, fp->f_flag, p);
 	vrele(vp);
 	return err;
@@ -179,7 +189,10 @@ vn_open(struct proc *p, int dirfd, const char *path, int fmode, mode_t cmode,
 		if ((err = VOP(vp, setattr)(vp, &va)) != 0)
 			goto bad;
 	}
-	if (VOP(vp, open) && (err = VOP(vp, open)(vp, fmode, p)) != 0)
+	if (vp->v_type == VFIFO) {	/* wave1-ipc */
+		if ((err = fifo_open(vp, fmode, p)) != 0)
+			goto bad;
+	} else if (VOP(vp, open) && (err = VOP(vp, open)(vp, fmode, p)) != 0)
 		goto bad;
 	if (fmode & FWRITE)
 		vp->v_writecount++;

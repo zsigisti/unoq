@@ -1,0 +1,237 @@
+/*
+ * Named pipes.  A VFIFO vnode of any file system gets a ring buffer on
+ * its first open; vfs_vnops.c sends opens, reads, writes, polls and
+ * closes of VFIFO vnodes here instead of to the file system, so FFS and
+ * tmpfs only store the node.  Open follows POSIX (and OpenBSD's
+ * fifofs): a reader waits for a writer and a writer for a reader,
+ * unless O_NONBLOCK, where a lone writer gets ENXIO.
+ */
+#include <sys/systm.h>
+#include <sys/malloc.h>
+#include <sys/proc.h>
+#include <sys/file.h>
+#include <sys/vnode.h>
+#include <sys/uio.h>
+#include <sys/poll.h>
+#include <sys/filio.h>
+#include <sys/signal.h>
+#include <sys/syslimits.h>
+#include <sys/fcntl.h>
+#include <machine/cpu.h>
+
+#define FIFO_SIZE	16384
+
+struct fifoinfo {
+	char		*fi_buf;
+	size_t		 fi_head, fi_len;	/* read position, bytes queued */
+	int		 fi_readers, fi_writers;
+	u_int		 fi_rgen, fi_wgen;	/* bumped on each open, so a
+						   sleeper sees a peer that
+						   came and went */
+};
+
+static struct fifoinfo *
+fifo_get(struct vnode *vp)
+{
+	struct fifoinfo *fi = vp->v_fifoinfo;
+
+	if (fi == NULL) {
+		fi = malloc(sizeof(*fi), M_DEVBUF, M_WAITOK | M_ZERO);
+		fi->fi_buf = malloc(FIFO_SIZE, M_DEVBUF, M_WAITOK);
+		/* malloc may sleep: someone else may have set one up */
+		if (vp->v_fifoinfo != NULL) {
+			free(fi->fi_buf, M_DEVBUF, FIFO_SIZE);
+			free(fi, M_DEVBUF, sizeof(*fi));
+			return vp->v_fifoinfo;
+		}
+		vp->v_fifoinfo = fi;
+	}
+	return fi;
+}
+
+static void
+fifo_put(struct vnode *vp)
+{
+	struct fifoinfo *fi = vp->v_fifoinfo;
+
+	if (fi && fi->fi_readers == 0 && fi->fi_writers == 0) {
+		vp->v_fifoinfo = NULL;
+		free(fi->fi_buf, M_DEVBUF, FIFO_SIZE);
+		free(fi, M_DEVBUF, sizeof(*fi));
+	}
+}
+
+int
+fifo_open(struct vnode *vp, int fmode, struct proc *p)
+{
+	struct fifoinfo *fi = fifo_get(vp);
+	u_int gen;
+	int err;
+
+	if ((fmode & (FREAD | FWRITE)) == 0)
+		return EINVAL;
+	if (fmode & FREAD) {
+		fi->fi_readers++;
+		fi->fi_rgen++;
+		wakeup(&fi->fi_writers);	/* writers waiting in open */
+	}
+	if (fmode & FWRITE) {
+		if ((fmode & FNONBLOCK) && fi->fi_readers == 0) {
+			fifo_put(vp);
+			return ENXIO;
+		}
+		fi->fi_writers++;
+		fi->fi_wgen++;
+		wakeup(&fi->fi_readers);
+	}
+	if ((fmode & (FREAD | FWRITE)) == FREAD && !(fmode & FNONBLOCK)) {
+		gen = fi->fi_wgen;
+		while (fi->fi_writers == 0 && fi->fi_wgen == gen) {
+			err = tsleep(&fi->fi_readers, PCATCH, "fifoor", 0);
+			if (err) {
+				fi->fi_readers--;
+				wakeup(fi);
+				fifo_put(vp);
+				return err;
+			}
+		}
+	}
+	if ((fmode & (FREAD | FWRITE)) == FWRITE) {
+		gen = fi->fi_rgen;
+		while (fi->fi_readers == 0 && fi->fi_rgen == gen) {
+			err = tsleep(&fi->fi_writers, PCATCH, "fifoow", 0);
+			if (err) {
+				fi->fi_writers--;
+				wakeup(fi);
+				fifo_put(vp);
+				return err;
+			}
+		}
+	}
+	return 0;
+}
+
+int
+fifo_close(struct vnode *vp, int fflag, struct proc *p)
+{
+	struct fifoinfo *fi = vp->v_fifoinfo;
+
+	if (fi == NULL)
+		return 0;
+	if (fflag & FREAD)
+		fi->fi_readers--;
+	if (fflag & FWRITE)
+		fi->fi_writers--;
+	wakeup(fi);
+	fifo_put(vp);
+	return 0;
+}
+
+int
+fifo_read(struct vnode *vp, struct uio *uio, int ioflag)
+{
+	struct fifoinfo *fi = vp->v_fifoinfo;
+	int err, got = 0;
+
+	if (fi == NULL)
+		return EBADF;
+	while (fi->fi_len == 0) {
+		if (fi->fi_writers == 0)
+			return 0;		/* EOF */
+		if (ioflag & IO_NDELAY)
+			return EAGAIN;
+		if ((err = tsleep(fi, PCATCH, "fiford", 0)) != 0)
+			return err;
+		if ((fi = vp->v_fifoinfo) == NULL)
+			return 0;
+	}
+	while (uio->uio_resid > 0 && fi->fi_len > 0) {
+		size_t n = MIN(fi->fi_len, FIFO_SIZE - fi->fi_head);
+		n = MIN(n, uio->uio_resid);
+		if ((err = uiomove(fi->fi_buf + fi->fi_head, n, uio)) != 0)
+			return err;
+		fi->fi_head = (fi->fi_head + n) % FIFO_SIZE;
+		fi->fi_len -= n;
+		got = 1;
+	}
+	if (fi->fi_len == 0)
+		fi->fi_head = 0;
+	if (got)
+		wakeup(fi);
+	return 0;
+}
+
+int
+fifo_write(struct vnode *vp, struct uio *uio, int ioflag)
+{
+	struct fifoinfo *fi = vp->v_fifoinfo;
+	size_t orig = uio->uio_resid;
+	int err;
+
+	if (fi == NULL)
+		return EBADF;
+	while (uio->uio_resid > 0) {
+		if (fi->fi_readers == 0) {
+			psignal(curproc, SIGPIPE);
+			return EPIPE;
+		}
+		size_t space = FIFO_SIZE - fi->fi_len;
+		/* PIPE_BUF atomicity: small writes wait for room */
+		if (space == 0 || (uio->uio_resid <= PIPE_BUF &&
+		    space < uio->uio_resid)) {
+			if (ioflag & IO_NDELAY)
+				return uio->uio_resid == orig ? EAGAIN : 0;
+			wakeup(fi);
+			if ((err = tsleep(fi, PCATCH, "fifowr", 0)) != 0)
+				return uio->uio_resid == orig ? err : 0;
+			if ((fi = vp->v_fifoinfo) == NULL)
+				return EPIPE;
+			continue;
+		}
+		size_t tail = (fi->fi_head + fi->fi_len) % FIFO_SIZE;
+		size_t n = MIN(space, FIFO_SIZE - tail);
+		n = MIN(n, uio->uio_resid);
+		if ((err = uiomove(fi->fi_buf + tail, n, uio)) != 0)
+			return err;
+		fi->fi_len += n;
+		wakeup(fi);
+	}
+	return 0;
+}
+
+int
+fifo_poll(struct vnode *vp, int fflag, int events, struct proc *p)
+{
+	struct fifoinfo *fi = vp->v_fifoinfo;
+	int rev = 0;
+
+	if (fi == NULL)
+		return POLLNVAL;
+	if ((fflag & FREAD) && (events & (POLLIN | POLLRDNORM)) &&
+	    (fi->fi_len > 0 || fi->fi_writers == 0))
+		rev |= events & (POLLIN | POLLRDNORM);
+	if ((fflag & FREAD) && fi->fi_writers == 0 && !(fflag & FWRITE))
+		rev |= POLLHUP;
+	if ((fflag & FWRITE) && (events & (POLLOUT | POLLWRNORM)) &&
+	    (FIFO_SIZE - fi->fi_len >= PIPE_BUF || fi->fi_readers == 0))
+		rev |= events & (POLLOUT | POLLWRNORM);
+	if ((fflag & FWRITE) && fi->fi_readers == 0)
+		rev |= POLLERR;
+	return rev;
+}
+
+int
+fifo_ioctl(struct vnode *vp, u_long cmd, void *data)
+{
+	struct fifoinfo *fi = vp->v_fifoinfo;
+
+	switch (cmd) {
+	case FIONREAD:
+		*(int *)data = fi ? (int)fi->fi_len : 0;
+		return 0;
+	case FIONBIO:
+	case FIOASYNC:
+		return 0;
+	}
+	return ENOTTY;
+}

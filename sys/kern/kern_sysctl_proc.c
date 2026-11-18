@@ -44,7 +44,7 @@ fill_kproc(struct process *pr, struct proc *t, struct kinfo_proc *kp)
 	kp->p_sid = s ? s->s_sid : 0;
 	kp->p__pgid = pr->ps_pgrp ? pr->ps_pgrp->pg_id : 0;
 	kp->p_tpgid = (tp && tp->t_pgrp) ? tp->t_pgrp->pg_id : -1;
-	kp->p_tdev = tp ? makedev(CDEV_CONS, 0) : (dev_t)-1;
+	kp->p_tdev = tp ? tp->t_dev : (dev_t)-1;	/* wave1-ipc */
 	if (pr->ps_flags & PS_CONTROLT)
 		kp->p_eflag |= EPROC_CTTY;
 	if (s && s->s_leader == pr)
@@ -125,7 +125,7 @@ match(struct process *pr, int op, int arg)
 	case KERN_PROC_SESSION:
 		return s && s->s_sid == arg;
 	case KERN_PROC_TTY:
-		return s && s->s_ttyp && arg == (int)makedev(CDEV_CONS, 0);
+		return s && s->s_ttyp && arg == (int)s->s_ttyp->t_dev;
 	case KERN_PROC_UID:
 		return pr->ps_ucred && pr->ps_ucred->cr_uid == (uid_t)arg;
 	case KERN_PROC_RUID:

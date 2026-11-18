@@ -58,14 +58,21 @@ q_get(struct ttyq *q)
 	return c;
 }
 
+int ttyq_len(struct ttyq *q) { return q_len(q); }
+int ttyq_put(struct ttyq *q, int c) { return q_put(q, c); }
+int ttyq_get(struct ttyq *q) { return q_get(q); }
+void ttyq_flush(struct ttyq *q) { q->head = q->tail = 0; }
+
+/* Default state; used by pty slaves on their first open as well. */
 void
-tty_init(struct tty *tp, const char *name, void (*oproc)(struct tty *, int))
+tty_setup(struct tty *tp, const char *name, void (*oproc)(struct tty *, int))
 {
 	static const cc_t defcc[NCCS] = TTYDEF_CC_INIT;
 
 	memset(tp, 0, sizeof(*tp));
 	tp->t_name = name;
 	tp->t_oproc = oproc;
+	tp->t_dev = NODEV;
 	tp->t_iflag = TTYDEF_IFLAG;
 	tp->t_oflag = TTYDEF_OFLAG;
 	tp->t_cflag = TTYDEF_CFLAG;
@@ -74,8 +81,58 @@ tty_init(struct tty *tp, const char *name, void (*oproc)(struct tty *, int))
 	tp->t_termios.c_ispeed = tp->t_termios.c_ospeed = 115200;
 	tp->t_winsize.ws_row = 24;
 	tp->t_winsize.ws_col = 80;
+}
+
+/* Hardware ttys: their raw input is moved by the ttyd thread. */
+void
+tty_init(struct tty *tp, const char *name, void (*oproc)(struct tty *, int))
+{
+	tty_setup(tp, name, oproc);
 	if (nttys < (int)nitems(ttys))
 		ttys[nttys++] = tp;
+}
+
+void
+ttyflush(struct tty *tp, int rw)
+{
+	int pkt = 0;
+
+	if (rw & FREAD) {
+		tp->t_canq.head = tp->t_canq.tail;
+		tp->t_linelen = 0;
+		tp->t_state &= ~TS_EOF;
+		if (tp->t_start) {	/* pty: the master fills t_rawq */
+			spin_lock(&tp->t_rawlock);
+			tp->t_rawq.head = tp->t_rawq.tail;
+			spin_unlock(&tp->t_rawlock);
+		}
+		wakeup(&tp->t_rawq);
+		pkt |= TIOCPKT_FLUSHREAD;
+	}
+	if ((rw & FWRITE) && tp->t_start) {
+		ttyq_flush(&tp->t_outq);
+		wakeup(&tp->t_outq);
+		pkt |= TIOCPKT_FLUSHWRITE;
+	}
+	if (pkt && tp->t_notify)
+		tp->t_notify(tp, pkt);
+}
+
+/*
+ * Carrier lost (pty master closed): the session leader and the
+ * foreground group get SIGHUP, and the slave reads EOF / writes EIO.
+ */
+void
+ttyhangup(struct tty *tp)
+{
+	tp->t_state |= TS_ZOMBIE;
+	if (tp->t_session && tp->t_session->s_leader)
+		psignal(tp->t_session->s_leader, SIGHUP);
+	if (tp->t_pgrp)
+		pgsignal(tp->t_pgrp, SIGHUP, 1);
+	ttyflush(tp, FREAD | FWRITE);
+	wakeup(&tp->t_canq);
+	wakeup(&tp->t_outq);
 }
 
 /* Interrupt context: just queue. */
@@ -96,7 +153,7 @@ tty_rint(struct tty *tp, int c)
  * read queue can take it, so a slow reader backs up t_rawq, and a full
  * t_rawq makes the device driver stop accepting (USB: the host is NAKed).
  */
-static int
+int
 tty_canroom(struct tty *tp)
 {
 	int used = q_len(&tp->t_canq);
@@ -154,17 +211,15 @@ rubout(struct tty *tp)
 static void
 tty_signal(struct tty *tp, int sig, int c)
 {
-	if (!(tp->t_lflag & NOFLSH)) {
-		tp->t_linelen = 0;
-		tp->t_canq.head = tp->t_canq.tail;
-	}
+	if (!(tp->t_lflag & NOFLSH))
+		ttyflush(tp, FREAD | FWRITE);
 	echo(tp, c);
 	if (tp->t_pgrp)
 		pgsignal(tp->t_pgrp, sig, 1);
 }
 
 /* Run the discipline on one input character.  Giant lock held. */
-static void
+void
 ttyinput(struct tty *tp, int c)
 {
 	tcflag_t lf = tp->t_lflag, iflag = tp->t_iflag;
@@ -205,10 +260,14 @@ ttyinput(struct tty *tp, int c)
 	}
 	if (iflag & IXON) {
 		if (c == cc[VSTOP] && c != _POSIX_VDISABLE) {
+			if (!(tp->t_state & TS_STOPPED) && tp->t_notify)
+				tp->t_notify(tp, TIOCPKT_STOP);
 			tp->t_state |= TS_STOPPED;
 			return;
 		}
 		if (c == cc[VSTART] && c != _POSIX_VDISABLE) {
+			if ((tp->t_state & TS_STOPPED) && tp->t_notify)
+				tp->t_notify(tp, TIOCPKT_START);
 			tp->t_state &= ~TS_STOPPED;
 			return;
 		}
@@ -298,6 +357,8 @@ tty_process_input(struct tty *tp)
 	}
 	if (moved && tp == constty && uart_rxwake)
 		uart_rxwake();
+	if (moved && tp->t_start)	/* echo went to t_outq */
+		tp->t_start(tp);
 }
 
 static void
@@ -373,6 +434,8 @@ ttread(struct tty *tp, struct uio *uio, int flag)
 			continue;
 		}
 		tty_process_input(tp);
+		if ((tp->t_state & TS_ZOMBIE) && q_len(&tp->t_canq) == 0)
+			return 0;		/* hung up */
 		if (tp->t_state & TS_EOF) {	/* EOF marker */
 			if (q_len(&tp->t_canq) == 0) {
 				tp->t_state &= ~TS_EOF;
@@ -412,16 +475,32 @@ ttread(struct tty *tp, struct uio *uio, int flag)
 	}
 	(void)first;
 	wakeup(&ttyd_chan);	/* room in t_canq: resume held-back input */
+	wakeup(&tp->t_rawq);	/* pty master writers wait for that too */
 	return 0;
+}
+
+/*
+ * Bytes of output that fit into t_outq without dropping any: each
+ * byte may become two (ONLCR), so this is half the free space.
+ */
+static size_t
+tty_outroom(struct tty *tp)
+{
+	int freeb = TTYQ_SIZE - 1 - q_len(&tp->t_outq);
+
+	return freeb > 0 ? (size_t)freeb / 2 : 0;
 }
 
 int
 ttwrite(struct tty *tp, struct uio *uio, int flag)
 {
 	struct proc *p = curproc;
+	size_t orig = uio->uio_resid;
 	char buf[128];
 	int err;
 
+	if (tp->t_state & TS_ZOMBIE)
+		return EIO;
 	if (isbackground(p, tp) && (tp->t_lflag & TOSTOP) &&
 	    !(p->p_sigmask & sigmask(SIGTTOU)) &&
 	    !(p->p_p->ps_sigacts->ps_sigignore & sigmask(SIGTTOU))) {
@@ -432,11 +511,28 @@ ttwrite(struct tty *tp, struct uio *uio, int flag)
 	}
 	while (uio->uio_resid > 0) {
 		size_t n = MIN(sizeof(buf), uio->uio_resid);
+		if (tp->t_start) {
+			/* queued output: wait for the master to drain it */
+			while (tty_outroom(tp) == 0) {
+				tp->t_start(tp);
+				if (tp->t_state & TS_ZOMBIE)
+					return uio->uio_resid == orig ? EIO : 0;
+				if (flag & IO_NDELAY)
+					return uio->uio_resid == orig ?
+					    EWOULDBLOCK : 0;
+				err = tsleep(&tp->t_outq, PCATCH, "ttyout", 0);
+				if (err)
+					return uio->uio_resid == orig ? err : 0;
+			}
+			n = MIN(n, tty_outroom(tp));
+		}
 		if ((err = uiomove(buf, n, uio)) != 0)
 			return err;
 		for (size_t i = 0; i < n; i++)
 			tputc(tp, (unsigned char)buf[i]);
 	}
+	if (tp->t_start)
+		tp->t_start(tp);
 	return 0;
 }
 
@@ -459,10 +555,8 @@ ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
 			pgsignal(p->p_p->ps_pgrp, SIGTTOU, 1);
 			return ERESTART;
 		}
-		if (cmd == TIOCSETAF) {
-			tp->t_canq.head = tp->t_canq.tail;
-			tp->t_linelen = 0;
-		}
+		if (cmd == TIOCSETAF)
+			ttyflush(tp, FREAD);
 		{
 			struct termios *t = data;
 			int wascanon = tp->t_lflag & ICANON;
@@ -535,13 +629,20 @@ ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
 		p->p_p->ps_flags &= ~PS_CONTROLT;
 		return 0;
 	case TIOCFLUSH: {
-		int what = *(int *)data;
-		if (what == 0 || (what & FREAD)) {
-			tp->t_canq.head = tp->t_canq.tail;
-			tp->t_linelen = 0;
-		}
+		int what = *(int *)data & (FREAD | FWRITE);
+		ttyflush(tp, what ? what : FREAD | FWRITE);
 		return 0;
 	}
+	case TIOCSTOP:
+		if (!(tp->t_state & TS_STOPPED) && tp->t_notify)
+			tp->t_notify(tp, TIOCPKT_STOP);
+		tp->t_state |= TS_STOPPED;
+		return 0;
+	case TIOCSTART:
+		if ((tp->t_state & TS_STOPPED) && tp->t_notify)
+			tp->t_notify(tp, TIOCPKT_START);
+		tp->t_state &= ~TS_STOPPED;
+		return 0;
 	case FIONREAD:
 		tty_process_input(tp);
 		*(int *)data = q_len(&tp->t_canq);
@@ -551,11 +652,9 @@ ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
 	case TIOCEXCL:
 	case TIOCNXCL:
 	case TIOCDRAIN:
-	case TIOCSTART:
-	case TIOCSTOP:
 		return 0;
 	case TIOCOUTQ:
-		*(int *)data = 0;
+		*(int *)data = tp->t_start ? q_len(&tp->t_outq) : 0;
 		return 0;
 	}
 	return ENOTTY;
@@ -567,11 +666,14 @@ ttpoll(struct tty *tp, int events, struct proc *p)
 	int rev = 0;
 
 	tty_process_input(tp);
+	if (tp->t_state & TS_ZOMBIE)
+		return POLLHUP | (events & (POLLIN | POLLRDNORM));
 	if (events & (POLLIN | POLLRDNORM))
 		if (q_len(&tp->t_canq) > 0 || (tp->t_state & TS_EOF) ||
 		    (!(tp->t_lflag & ICANON) && tp->t_cc[VMIN] == 0))
 			rev |= events & (POLLIN | POLLRDNORM);
-	if (events & (POLLOUT | POLLWRNORM))
+	if ((events & (POLLOUT | POLLWRNORM)) &&
+	    (tp->t_start == NULL || tty_outroom(tp) > 0))
 		rev |= events & (POLLOUT | POLLWRNORM);
 	return rev;
 }
