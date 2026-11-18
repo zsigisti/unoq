@@ -3,11 +3,15 @@
 #include <sys/param.h>
 #include <sys/fcntl.h>
 #include <sys/unistd.h>
+#include <sys/queue.h>
+#include <sys/mutex.h>
 
 struct proc;
 struct uio;
 struct stat;
 struct file;
+struct knote;
+struct ucred;
 
 struct fileops {
 	int	(*fo_read)(struct file *, struct uio *, int flags);
@@ -16,17 +20,33 @@ struct fileops {
 	int	(*fo_poll)(struct file *, int events, struct proc *);
 	int	(*fo_stat)(struct file *, struct stat *, struct proc *);
 	int	(*fo_close)(struct file *, struct proc *);
+	/* last, so positional initializers without it stay valid */
+	int	(*fo_kqfilter)(struct file *, struct knote *);
 };
 #define FO_POSITION	0x1	/* use and advance f_offset */
 
+/*
+ * Field names and meaning as in OpenBSD, which socket code and
+ * sysctl(KERN_FILE) rely on.  The giant lock serialises f_count.
+ */
 struct file {
+	LIST_ENTRY(file)	 f_list;	/* filehead: every open file */
+	struct mutex		 f_mtx;
 	int			 f_count;
 	int			 f_type;
 	u_int			 f_flag;	/* FREAD|FWRITE|O_* */
+	u_int			 f_iflags;	/* FIF_* */
 	off_t			 f_offset;
-	void			*f_data;	/* vnode or pipe */
+	void			*f_data;	/* vnode, pipe or socket */
 	const struct fileops	*f_ops;
+	struct ucred		*f_cred;	/* opener's, held */
+	uint64_t		 f_rxfer, f_wxfer, f_seek;
+	uint64_t		 f_rbytes, f_wbytes;
 };
+#define FIF_HASLOCK	0x01
+#define FIF_LARVAL	0x02	/* in the table but not yet visible */
+#define FIF_INSERTED	0x80
+
 /* OpenBSD's values: fstat(1) and netstat(1) read them */
 #define DTYPE_VNODE	1	/* file */
 #define DTYPE_SOCKET	2	/* communications endpoint */
@@ -38,8 +58,18 @@ struct file {
 #define FWRITE		0x0002
 #endif
 
+LIST_HEAD(filelist, file);
+extern struct filelist filehead;	/* all open files */
+extern int numfiles, maxfiles;
+
 struct file	*falloc(void);
 void		 fhold(struct file *);
 int		 frele(struct file *, struct proc *);
 extern const struct fileops vnops;
+extern const struct fileops socketops;
+
+/* OpenBSD names, for imported code */
+#define FREF(fp)	fhold(fp)
+#define FRELE(fp, p)	frele((fp), (p))
+int		 closef(struct file *, struct proc *);	/* drops two refs */
 #endif

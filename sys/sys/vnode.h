@@ -85,6 +85,7 @@ struct vnode {
 	int		 v_flag;
 	TAILQ_ENTRY(vnode) v_list;
 	void		*v_fifoinfo;	/* wave1-ipc: VFIFO buffer while open */
+	struct socket	*v_socket;	/* wave1-net: bound AF_UNIX socket */
 };
 #define VROOT		0x01		/* root of its file system */
 

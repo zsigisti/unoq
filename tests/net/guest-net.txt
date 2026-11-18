@@ -1,0 +1,18 @@
+ifconfig vio0 inet 10.0.2.15/24
+route add default 10.0.2.2
+ping -c 3 127.0.0.1
+ping -c 3 10.0.2.2
+echo udp-guest-to-host | nc -u -w1 10.0.2.2 7002
+nc -d -u -l 7102 > /tmp/u & sleep 1; echo ready-udp | nc -u -w1 10.0.2.2 7002; sleep 3; kill $!; echo "guest got udp: $(cat /tmp/u)"
+echo tcp-guest-to-host | nc -N 10.0.2.2 7001
+dd if=/dev/urandom of=/tmp/big bs=1m count=100 2>/dev/null; sha256 /tmp/big
+time nc -N 10.0.2.2 7001 < /tmp/big
+(sleep 1; echo ready-tcp | nc -u -w1 10.0.2.2 7002) & time nc -d -l 7101 > /tmp/in; sha256 /tmp/in; ls -l /tmp/in
+nc -d -l 7200 & sleep 1; netstat -an | grep -v unix; kill $!
+netstat -rn -f inet
+route add -host 192.0.2.1 10.0.2.2; netstat -rn -f inet | grep 192.0.2
+route delete -host 192.0.2.1; netstat -rn -f inet | grep -c 192.0.2
+ifconfig -a
+netstat -s -p tcp | head -12
+echo NETTEST-DONE
+reboot

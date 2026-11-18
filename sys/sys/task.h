@@ -25,6 +25,8 @@ struct task {
 #define TASK_INITIALIZER(_f, _a)	{ { NULL, NULL }, (_f), (_a), 0 }
 #define task_pending(_t)		((_t)->t_flags & TASK_ONQUEUE)
 
+TAILQ_HEAD(task_list, task);
+
 extern struct taskq *const systq;
 extern struct taskq *const systqmp;
 
