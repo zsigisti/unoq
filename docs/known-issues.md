@@ -41,6 +41,10 @@ first within each section.
 - sysv_test prints `signal 11` on purpose (the SHM_RDONLY write test).
 
 ## Kernel
+- top(1) shows no CPU-state percentages and no memory line: the kernel
+  lacks the `kern.cpustats` and `vm.uvmexp` sysctls, so there is no way
+  to read free memory or idle time from userland. sysctl(8) itself is not
+  in the image either.
 - One giant lock; kqueue, ptrace/ktrace not implemented (wave 2).
 - `taskq_destroy` panics (never needed so far).
 
