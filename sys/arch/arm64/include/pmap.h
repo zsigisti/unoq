@@ -36,6 +36,7 @@ void	pmap_remove(pmap_t, vaddr_t, vaddr_t);
 int	pmap_extract(pmap_t, vaddr_t, paddr_t *);
 uint64_t *pmap_pte(pmap_t, vaddr_t);
 void	pmap_activate(pmap_t);
+void	pmap_deactivate(void);
 void	pmap_tlb_flush_va(pmap_t, vaddr_t);
 void	pmap_tlb_flush_asid(pmap_t);
 extern struct pmap kernel_pmap;

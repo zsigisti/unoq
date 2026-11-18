@@ -66,12 +66,12 @@ namei(struct nameidata *ndp)
 		return ENAMETOOLONG;
 	memcpy(ndp->ni_buf, ndp->ni_dirp, len + 1);
 
-	root = p->p_root ? p->p_root : rootvnode;
+	root = p->p_p->ps_root ? p->p_p->ps_root : rootvnode;
 	if (ndp->ni_buf[0] == '/') {
 		dp = root;
 		vref(dp);
 	} else if (ndp->ni_dirfd == AT_FDCWD) {
-		dp = p->p_cwd ? p->p_cwd : root;
+		dp = p->p_p->ps_cwd ? p->p_p->ps_cwd : root;
 		vref(dp);
 	} else {
 		struct file *fp = fd_getfile(p->p_fd, ndp->ni_dirfd);

@@ -7,31 +7,44 @@
 #include <machine/cpu.h>
 #include <uvm/uvm_extern.h>
 
-struct proclist	allproc = LIST_HEAD_INITIALIZER(allproc);
-struct proclist	zombproc = LIST_HEAD_INITIALIZER(zombproc);
+struct processlist allprocess = LIST_HEAD_INITIALIZER(allprocess);
+struct processlist zombprocess = LIST_HEAD_INITIALIZER(zombprocess);
+struct proclist	allthreads = LIST_HEAD_INITIALIZER(allthreads);
 static LIST_HEAD(, pgrp) pgrphash = LIST_HEAD_INITIALIZER(pgrphash);
-struct proc	*initproc;
+struct process	*initprocess;
 int		 nprocs;
-static pid_t	 lastpid;
+static pid_t	 lastpid, lasttid;
 
-struct proc *
-pfind(pid_t pid)
+struct process *
+prfind(pid_t pid)
 {
-	struct proc *p;
+	struct process *pr;
 
-	LIST_FOREACH(p, &allproc, p_list)
-		if (p->p_pid == pid)
-			return p;
+	LIST_FOREACH(pr, &allprocess, ps_list)
+		if (pr->ps_pid == pid)
+			return pr;
 	return NULL;
 }
 
-static struct proc *
-zpfind(pid_t pid)
+static struct process *
+zombiefind(pid_t pid)
+{
+	struct process *pr;
+
+	LIST_FOREACH(pr, &zombprocess, ps_list)
+		if (pr->ps_pid == pid)
+			return pr;
+	return NULL;
+}
+
+/* Live thread by user-visible id. */
+struct proc *
+tfind(pid_t tid)
 {
 	struct proc *p;
 
-	LIST_FOREACH(p, &zombproc, p_list)
-		if (p->p_pid == pid)
+	LIST_FOREACH(p, &allthreads, p_list)
+		if (p->p_tid == tid)
 			return p;
 	return NULL;
 }
@@ -53,13 +66,42 @@ pid_alloc(void)
 	for (;;) {
 		if (++lastpid > PID_MAX)
 			lastpid = 2;
-		if (!pfind(lastpid) && !zpfind(lastpid) && !pgfind(lastpid))
+		if (!prfind(lastpid) && !zombiefind(lastpid) &&
+		    !pgfind(lastpid))
 			return lastpid;
 	}
 }
 
+/* Thread ids live above the pid range, as OpenBSD's do. */
+pid_t
+tid_alloc(void)
+{
+	for (;;) {
+		if (++lasttid >= THREAD_PID_OFFSET)
+			lasttid = 1;
+		if (!tfind(THREAD_PID_OFFSET + lasttid))
+			return THREAD_PID_OFFSET + lasttid;
+	}
+}
+
+struct process *
+process_alloc(void)
+{
+	struct process *pr = malloc(sizeof(*pr), M_DEVBUF, M_WAITOK | M_ZERO);
+
+	LIST_INIT(&pr->ps_children);
+	TAILQ_INIT(&pr->ps_threads);
+	return pr;
+}
+
+void
+process_free(struct process *pr)
+{
+	free(pr, M_DEVBUF, sizeof(*pr));
+}
+
 struct proc *
-proc_alloc(void)
+thread_alloc(void)
 {
 	struct proc *p = malloc(sizeof(*p), M_DEVBUF, M_WAITOK | M_ZERO);
 
@@ -68,15 +110,35 @@ proc_alloc(void)
 		free(p, M_DEVBUF, sizeof(*p));
 		return NULL;
 	}
-	LIST_INIT(&p->p_children);
+	p->p_sigstk.ss_flags = SS_DISABLE;
 	return p;
 }
 
 void
-proc_free(struct proc *p)
+thread_free(struct proc *p)
 {
 	kstack_free(p->p_kstack);
 	free(p, M_DEVBUF, sizeof(*p));
+}
+
+/* Make p a live thread of pr: tid, thread list, cached pointers. */
+void
+process_addthread(struct process *pr, struct proc *p)
+{
+	p->p_p = pr;
+	p->p_tid = tid_alloc();
+	p->p_vmspace = pr->ps_vmspace;
+	p->p_fd = pr->ps_fd;
+	p->p_ucred = pr->ps_ucred;
+	if (p->p_ucred)
+		crhold(p->p_ucred);
+	if (pr->ps_mainproc == NULL)
+		pr->ps_mainproc = p;
+	else
+		p->p_flag |= P_THREAD;
+	TAILQ_INSERT_TAIL(&pr->ps_threads, p, p_thr_link);
+	pr->ps_threadcnt++;
+	LIST_INSERT_HEAD(&allthreads, p, p_list);
 }
 
 /* ---- credentials ---- */
@@ -111,6 +173,36 @@ crdup(struct ucred *cr)
 	return n;
 }
 
+/*
+ * Change the process's credentials from thread p.  The other threads
+ * pick the new ones up at their next system call (refreshcreds), as
+ * OpenBSD's do.
+ */
+void
+proc_setcred(struct proc *p, struct ucred *cr)
+{
+	struct process *pr = p->p_p;
+	struct ucred *old = pr->ps_ucred;
+
+	pr->ps_ucred = cr;	/* the caller's reference moves here */
+	if (old)
+		crfree(old);
+	refreshcreds(p);
+}
+
+void
+refreshcreds(struct proc *p)
+{
+	struct ucred *cr = p->p_p->ps_ucred;
+
+	if (p->p_ucred == cr)
+		return;
+	crhold(cr);
+	if (p->p_ucred)
+		crfree(p->p_ucred);
+	p->p_ucred = cr;
+}
+
 int
 suser(struct proc *p)
 {
@@ -134,6 +226,12 @@ pgdelete(struct pgrp *pg)
 	free(pg, M_DEVBUF, sizeof(*pg));
 }
 
+static int
+process_stopped(struct process *pr)
+{
+	return (pr->ps_flags & PS_STOPPED) != 0;
+}
+
 /*
  * Job control accounting (adapted from 4.4BSD): a process group is
  * "orphaned" when no member has a parent in a different group of the
@@ -142,13 +240,13 @@ pgdelete(struct pgrp *pg)
 static void
 orphanpg(struct pgrp *pg)
 {
-	struct proc *p;
+	struct process *pr;
 
-	LIST_FOREACH(p, &pg->pg_members, p_pglist) {
-		if (p->p_stat == SSTOP) {
-			LIST_FOREACH(p, &pg->pg_members, p_pglist) {
-				psignal(p, SIGHUP);
-				psignal(p, SIGCONT);
+	LIST_FOREACH(pr, &pg->pg_members, ps_pglist) {
+		if (process_stopped(pr)) {
+			LIST_FOREACH(pr, &pg->pg_members, ps_pglist) {
+				prsignal(pr, SIGHUP);
+				prsignal(pr, SIGCONT);
 			}
 			return;
 		}
@@ -156,22 +254,23 @@ orphanpg(struct pgrp *pg)
 }
 
 void
-fixjobc(struct proc *p, struct pgrp *pg, int entering)
+fixjobc(struct process *pr, struct pgrp *pg, int entering)
 {
 	struct pgrp *hispg;
 	struct session *mysess = pg->pg_session;
-	struct proc *q;
+	struct process *qr;
 
-	if (p->p_pptr && (hispg = p->p_pptr->p_pgrp) != pg &&
+	if (pr->ps_pptr && (hispg = pr->ps_pptr->ps_pgrp) != pg &&
 	    hispg && hispg->pg_session == mysess) {
 		if (entering)
 			pg->pg_jobc++;
 		else if (--pg->pg_jobc == 0)
 			orphanpg(pg);
 	}
-	LIST_FOREACH(q, &p->p_children, p_sibling) {
-		if ((hispg = q->p_pgrp) != pg && hispg &&
-		    hispg->pg_session == mysess && q->p_stat != SZOMB) {
+	LIST_FOREACH(qr, &pr->ps_children, ps_sibling) {
+		if ((hispg = qr->ps_pgrp) != pg && hispg &&
+		    hispg->pg_session == mysess &&
+		    !(qr->ps_flags & PS_ZOMBIE)) {
 			if (entering)
 				hispg->pg_jobc++;
 			else if (--hispg->pg_jobc == 0)
@@ -181,7 +280,7 @@ fixjobc(struct proc *p, struct pgrp *pg, int entering)
 }
 
 int
-enterpgrp(struct proc *p, pid_t pgid, int mksess)
+enterpgrp(struct process *pr, pid_t pgid, int mksess)
 {
 	struct pgrp *pg = pgfind(pgid);
 
@@ -192,44 +291,44 @@ enterpgrp(struct proc *p, pid_t pgid, int mksess)
 		if (mksess) {
 			struct session *s = malloc(sizeof(*s), M_DEVBUF,
 			    M_WAITOK | M_ZERO);
-			s->s_leader = p;
-			s->s_sid = p->p_pid;
+			s->s_leader = pr;
+			s->s_sid = pr->ps_pid;
 			s->s_count = 1;
-			if (p->p_pgrp)
+			if (pr->ps_pgrp)
 				memcpy(s->s_login,
-				    p->p_pgrp->pg_session->s_login,
+				    pr->ps_pgrp->pg_session->s_login,
 				    sizeof(s->s_login));
 			pg->pg_session = s;
-			p->p_flag &= ~P_CONTROLT;
+			pr->ps_flags &= ~PS_CONTROLT;
 		} else {
-			pg->pg_session = p->p_pgrp->pg_session;
+			pg->pg_session = pr->ps_pgrp->pg_session;
 			pg->pg_session->s_count++;
 		}
 		LIST_INSERT_HEAD(&pgrphash, pg, pg_hash);
-	} else if (pg == p->p_pgrp)
+	} else if (pg == pr->ps_pgrp)
 		return 0;
 
-	if (p->p_pgrp) {
-		fixjobc(p, pg, 1);
-		fixjobc(p, p->p_pgrp, 0);
-		LIST_REMOVE(p, p_pglist);
-		if (LIST_EMPTY(&p->p_pgrp->pg_members))
-			pgdelete(p->p_pgrp);
+	if (pr->ps_pgrp) {
+		fixjobc(pr, pg, 1);
+		fixjobc(pr, pr->ps_pgrp, 0);
+		LIST_REMOVE(pr, ps_pglist);
+		if (LIST_EMPTY(&pr->ps_pgrp->pg_members))
+			pgdelete(pr->ps_pgrp);
 	}
-	p->p_pgrp = pg;
-	LIST_INSERT_HEAD(&pg->pg_members, p, p_pglist);
+	pr->ps_pgrp = pg;
+	LIST_INSERT_HEAD(&pg->pg_members, pr, ps_pglist);
 	return 0;
 }
 
 void
-leavepgrp(struct proc *p)
+leavepgrp(struct process *pr)
 {
-	struct pgrp *pg = p->p_pgrp;
+	struct pgrp *pg = pr->ps_pgrp;
 
 	if (pg == NULL)
 		return;
-	LIST_REMOVE(p, p_pglist);
-	p->p_pgrp = NULL;
+	LIST_REMOVE(pr, ps_pglist);
+	pr->ps_pgrp = NULL;
 	if (LIST_EMPTY(&pg->pg_members))
 		pgdelete(pg);
 }
@@ -237,11 +336,11 @@ leavepgrp(struct proc *p)
 void
 pgsignal(struct pgrp *pg, int sig, int checkctty)
 {
-	struct proc *p;
+	struct process *pr;
 
 	if (pg == NULL)
 		return;
-	LIST_FOREACH(p, &pg->pg_members, p_pglist)
-		if (!checkctty || (p->p_flag & P_CONTROLT))
-			psignal(p, sig);
+	LIST_FOREACH(pr, &pg->pg_members, ps_pglist)
+		if (!checkctty || (pr->ps_flags & PS_CONTROLT))
+			prsignal(pr, sig);
 }

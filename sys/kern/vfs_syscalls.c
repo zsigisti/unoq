@@ -239,7 +239,7 @@ sys_chdir(SYSARGS)
 	if ((err = copyinstr((void *)args[0], path, MAXPATHLEN, NULL)) == 0) {
 		ndinit(&nd, LOOKUP, FOLLOW, p, AT_FDCWD, path);
 		if ((err = namei(&nd)) == 0) {
-			err = change_dir(p, nd.ni_vp, &p->p_cwd);
+			err = change_dir(p, nd.ni_vp, &p->p_p->ps_cwd);
 			nddone(&nd);
 		}
 	}
@@ -255,7 +255,7 @@ sys_fchdir(SYSARGS)
 
 	if ((err = getvnode(p, (int)args[0], &fp)) != 0)
 		return err;
-	return change_dir(p, fp->f_data, &p->p_cwd);
+	return change_dir(p, fp->f_data, &p->p_p->ps_cwd);
 }
 
 int
@@ -269,7 +269,7 @@ sys_chroot(SYSARGS)
 	    (err = copyinstr((void *)args[0], path, MAXPATHLEN, NULL)) == 0) {
 		ndinit(&nd, LOOKUP, FOLLOW, p, AT_FDCWD, path);
 		if ((err = namei(&nd)) == 0) {
-			err = change_dir(p, nd.ni_vp, &p->p_root);
+			err = change_dir(p, nd.ni_vp, &p->p_p->ps_root);
 			nddone(&nd);
 		}
 	}
@@ -303,7 +303,7 @@ do_mknod(struct proc *p, int dirfd, const char *upath, mode_t mode, dev_t dev,
 	if ((err = vn_access(nd.ni_dvp, W_OK, p->p_ucred)) != 0)
 		goto done;
 	memset(&va, 0xff, sizeof(va));
-	va.va_mode = mode & ~p->p_umask & ALLPERMS;
+	va.va_mode = mode & ~p->p_p->ps_umask & ALLPERMS;
 	va.va_rdev = dev;
 	if (isdir)
 		va.va_type = VDIR;
@@ -508,7 +508,7 @@ do_symlink(struct proc *p, const char *utarget, int dirfd, const char *upath)
 		err = EEXIST;
 	else if ((err = vn_access(nd.ni_dvp, W_OK, p->p_ucred)) == 0) {
 		memset(&va, 0xff, sizeof(va));
-		va.va_mode = ACCESSPERMS & ~p->p_umask;
+		va.va_mode = ACCESSPERMS & ~p->p_p->ps_umask;
 		err = VOP(nd.ni_dvp, symlink)(nd.ni_dvp, &nd.ni_cnd, &va,
 		    target, &vp);
 		if (err == 0)
@@ -967,8 +967,8 @@ sys_sync(SYSARGS)
 int
 sys_umask(SYSARGS)
 {
-	retval[0] = p->p_umask;
-	p->p_umask = (mode_t)args[0] & ALLPERMS;
+	retval[0] = p->p_p->ps_umask;
+	p->p_p->ps_umask = (mode_t)args[0] & ALLPERMS;
 	return 0;
 }
 
@@ -1081,7 +1081,7 @@ dir_name_in_parent(struct vnode *dvp, ino_t ino, char *name, size_t namesz)
 static int
 dir_path(struct proc *p, struct vnode *vp, char *path, size_t *posp)
 {
-	struct vnode *root = p->p_root ? p->p_root : rootvnode;
+	struct vnode *root = p->p_p->ps_root ? p->p_p->ps_root : rootvnode;
 	size_t pos = MAXPATHLEN - 1;
 	char name[256];
 	int err = 0;
@@ -1137,10 +1137,10 @@ sys___getcwd(SYSARGS)
 	char *ubuf = (char *)args[0];
 	size_t len = (size_t)args[1], pos;
 	char *path = pathbuf();
-	struct vnode *root = p->p_root ? p->p_root : rootvnode;
+	struct vnode *root = p->p_p->ps_root ? p->p_p->ps_root : rootvnode;
 	int err;
 
-	err = dir_path(p, p->p_cwd ? p->p_cwd : root, path, &pos);
+	err = dir_path(p, p->p_p->ps_cwd ? p->p_p->ps_cwd : root, path, &pos);
 	if (err == 0) {
 		size_t n = MAXPATHLEN - pos;	/* includes NUL */
 		if (n > len)

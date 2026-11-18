@@ -22,6 +22,7 @@
 #include <machine/cpufunc.h>
 #include <uvm/uvm_extern.h>
 
+struct process	process0;
 struct proc	proc0;
 static volatile int root_ready;
 static struct sigacts sigacts0;
@@ -124,9 +125,9 @@ vfs_init_root(void)
 	rootvnode = mp->mnt_root;
 	strlcpy(mp->mnt_on, "/", sizeof(mp->mnt_on));
 	vfs_mount(NULL, mp);
-	proc0.p_cwd = rootvnode;
+	process0.ps_cwd = rootvnode;
 	vref(rootvnode);
-	proc0.p_root = NULL;
+	process0.ps_root = NULL;
 
 	if (disk) {
 		/* the on-disk root carries everything but /dev and /tmp */
@@ -154,29 +155,35 @@ vfs_init_root(void)
 static void
 proc0_init(void)
 {
+	struct process *pr = &process0;
 	struct proc *p = &proc0;
 
-	p->p_pid = 0;
+	LIST_INIT(&pr->ps_children);
+	TAILQ_INIT(&pr->ps_threads);
+	pr->ps_pid = 0;
+	pr->ps_flags = PS_SYSTEM;
+	strlcpy(pr->ps_comm, "swapper", sizeof(pr->ps_comm));
+	pr->ps_ucred = crget();
+	pr->ps_sigacts = &sigacts0;
+	siginit(pr->ps_sigacts);
+	for (int i = 0; i < RLIM_NLIMITS; i++)
+		pr->ps_rlimit[i].rlim_cur = pr->ps_rlimit[i].rlim_max =
+		    RLIM_INFINITY;
+	pr->ps_rlimit[RLIMIT_NOFILE].rlim_cur = 512;
+	pr->ps_rlimit[RLIMIT_NOFILE].rlim_max = 4096;
+	pr->ps_rlimit[RLIMIT_STACK].rlim_cur = MAXSSIZ;
+	pr->ps_rlimit[RLIMIT_STACK].rlim_max = MAXSSIZ;
+	pr->ps_umask = 022;
+	fd0 = fdinit();
+	pr->ps_fd = fd0;
+	LIST_INSERT_HEAD(&allprocess, pr, ps_list);
+	nprocs = 1;
+
 	p->p_stat = SONPROC;
 	p->p_flag = P_SYSTEM;
 	p->p_kstack = (vaddr_t)boot_stack;
-	strlcpy(p->p_comm, "swapper", sizeof(p->p_comm));
-	LIST_INIT(&p->p_children);
-	p->p_ucred = crget();
-	p->p_sigacts = &sigacts0;
-	siginit(p);
-	for (int i = 0; i < RLIM_NLIMITS; i++)
-		p->p_rlimit[i].rlim_cur = p->p_rlimit[i].rlim_max =
-		    RLIM_INFINITY;
-	p->p_rlimit[RLIMIT_NOFILE].rlim_cur = 512;
-	p->p_rlimit[RLIMIT_NOFILE].rlim_max = 4096;
-	p->p_rlimit[RLIMIT_STACK].rlim_cur = MAXSSIZ;
-	p->p_rlimit[RLIMIT_STACK].rlim_max = MAXSSIZ;
-	p->p_umask = 022;
-	fd0 = fdinit();
-	p->p_fd = fd0;
-	LIST_INSERT_HEAD(&allproc, p, p_list);
-	nprocs = 1;
+	p->p_sigstk.ss_flags = SS_DISABLE;
+	process_addthread(pr, p);
 	curcpu()->ci_curproc = p;
 	curcpu()->ci_idleproc = p;
 }
@@ -194,6 +201,7 @@ start_init(void *arg)
 	static const char *const paths[] = { "/sbin/init", "/bin/init",
 	    "/bin/sh", NULL };
 	struct proc *p = curproc;
+	struct process *pr = p->p_p;
 	struct vmspace *vm;
 	vaddr_t page = USRSTACK - MAXSSIZ - 0x100000;
 	register_t rv[2];
@@ -203,18 +211,18 @@ start_init(void *arg)
 	while (!root_ready)
 		tsleep(&root_ready, 0, "rootwait", hz);
 	p->p_flag &= ~P_SYSTEM;
-	p->p_vmspace = vm = uvmspace_alloc();
+	pr->ps_flags &= ~PS_SYSTEM;
+	pr->ps_vmspace = p->p_vmspace = vm = uvmspace_alloc();
 	pmap_activate(vm->vm_pmap);
-	p->p_fd = fdinit();
-	p->p_cwd = rootvnode;
+	pr->ps_fd = p->p_fd = fdinit();
+	pr->ps_cwd = rootvnode;
 	vref(rootvnode);
-	p->p_sigacts = malloc(sizeof(struct sigacts), M_DEVBUF, M_WAITOK);
-	siginit(p);
-	memcpy(p->p_rlimit, proc0.p_rlimit, sizeof(p->p_rlimit));
-	p->p_umask = 022;
-	enterpgrp(p, p->p_pid, 1);
-	strlcpy(p->p_pgrp->pg_session->s_login, "root",
-	    sizeof(p->p_pgrp->pg_session->s_login));
+	pr->ps_sigacts = malloc(sizeof(struct sigacts), M_DEVBUF, M_WAITOK);
+	siginit(pr->ps_sigacts);
+	pr->ps_umask = 022;
+	enterpgrp(pr, pr->ps_pid, 1);
+	strlcpy(p->p_p->ps_pgrp->pg_session->s_login, "root",
+	    sizeof(p->p_p->ps_pgrp->pg_session->s_login));
 
 	/* fds 0-2 on the console, so init can talk before it sets up */
 	{
@@ -274,7 +282,8 @@ main(void)
 	disk_init();
 	sched_init();
 	/* pid 1; it waits for root_ready before touching the file system */
-	initproc = kthread_create(start_init, NULL, "init");
+	initprocess = kthread_create(start_init, NULL, "init")->p_p;
+	reaper_start();
 	if (cmdline_get("strace"))
 		syscall_trace(1);
 	if (cmdline_get("autoreboot")) {

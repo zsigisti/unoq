@@ -4,6 +4,7 @@
 #include <machine/frame.h>
 
 struct proc;
+struct pmap;
 
 struct cpu_info {
 	int		ci_cpuid;	/* must be first: cpu_number() */
@@ -16,6 +17,7 @@ struct cpu_info {
 	uint64_t	ci_idle_ticks;
 	vaddr_t		ci_boot_stack;
 	volatile int	ci_running;
+	struct pmap	*ci_curpm;	/* user pmap in TTBR0, or NULL */
 };
 #define CPUF_PRESENT	0x1
 #define CPUF_RUNNING	0x2

@@ -1,6 +1,9 @@
 /*
- * Processes.  One thread per process (OpenBSD's proc/process split is
- * folded together until threads are needed).
+ * Processes and threads, after OpenBSD: a struct process owns what all
+ * its threads share (pid, address space, files, credentials, signal
+ * actions, job control, limits, exit status); a struct proc is one
+ * thread (kernel stack, registers, TCB, signal mask, sleep state).
+ * p->p_p is the thread's process.
  */
 #ifndef _SYS_PROC_H_
 #define _SYS_PROC_H_
@@ -16,6 +19,7 @@ struct vmspace;
 struct filedesc;
 struct vnode;
 struct tty;
+struct process;
 
 struct ucred {
 	int	cr_ref;
@@ -28,7 +32,7 @@ struct ucred {
 struct session {
 	int		s_count;
 	pid_t		s_sid;
-	struct proc	*s_leader;
+	struct process	*s_leader;
 	struct tty	*s_ttyp;
 	struct vnode	*s_ttyvp;
 	char		s_login[32];
@@ -36,7 +40,7 @@ struct session {
 
 struct pgrp {
 	LIST_ENTRY(pgrp)	pg_hash;
-	LIST_HEAD(, proc)	pg_members;
+	LIST_HEAD(, process)	pg_members;
 	struct session		*pg_session;
 	pid_t			pg_id;
 	int			pg_jobc;
@@ -57,76 +61,134 @@ struct sigacts {
 
 enum pstat { SIDL = 1, SRUN, SSLEEP, SSTOP, SZOMB, SDEAD, SONPROC };
 
-struct proc {
-	TAILQ_ENTRY(proc)	p_runq;		/* run or sleep queue */
-	LIST_ENTRY(proc)	p_list;		/* allproc / zombproc */
-	LIST_ENTRY(proc)	p_hash;		/* pid hash */
-	LIST_ENTRY(proc)	p_sibling;
-	LIST_HEAD(, proc)	p_children;
-	LIST_ENTRY(proc)	p_pglist;
-	struct proc		*p_pptr;
-	struct pgrp		*p_pgrp;
+TAILQ_HEAD(threadlist, proc);
 
-	pid_t			p_pid;
+struct process {
+	struct proc		*ps_mainproc;	/* first thread; exits last */
+	struct ucred		*ps_ucred;	/* threads cache it in p_ucred */
+	LIST_ENTRY(process)	ps_list;	/* allprocess / zombprocess */
+	LIST_ENTRY(process)	ps_sibling;
+	LIST_HEAD(, process)	ps_children;
+	LIST_ENTRY(process)	ps_pglist;
+	struct process		*ps_pptr;
+	struct pgrp		*ps_pgrp;
+
+	struct threadlist	ps_threads;	/* live threads */
+	u_int			ps_threadcnt;	/* entries on ps_threads */
+	struct proc		*ps_single;	/* thread single-threading us */
+
+	pid_t			ps_pid;
+	int			ps_flags;	/* PS_* */
+	struct vmspace		*ps_vmspace;
+	struct filedesc		*ps_fd;
+	struct vnode		*ps_cwd, *ps_root;
+	struct vnode		*ps_textvp;
+	mode_t			ps_umask;
+
+	struct sigacts		*ps_sigacts;
+	sigset_t		ps_siglist;	/* pending, every thread blocks it */
+	siginfo_t		ps_si[NSIG];	/* info for ps_siglist */
+	int			ps_xstat;	/* exit status / stop signal */
+
+	struct rlimit		ps_rlimit[RLIM_NLIMITS];
+	struct itimerval	ps_itimer;	/* ITIMER_REAL */
+	uint64_t		ps_alarm_tick;
+	uint64_t		ps_uticks, ps_sticks;	/* all threads ever */
+	uint64_t		ps_cuticks, ps_csticks;	/* reaped children */
+	struct timespec		ps_start;
+	int			ps_nice;
+	char			ps_comm[MAXCOMLEN + 1];
+	vaddr_t			ps_sigcode;	/* trampoline in user VA */
+	char			ps_execpath[64];
+	char			ps_args[512];	/* argv strings, NUL-separated */
+	int			ps_argslen;
+	int			ps_argc;
+
+	/*
+	 * Per-process state of other subsystems goes below, in blocks
+	 * marked with the subsystem; it is zeroed by process_alloc and is
+	 * not copied on fork unless fork1() is taught to.
+	 */
+};
+
+struct proc {
+	TAILQ_ENTRY(proc)	p_runq;		/* run, sleep or dead queue */
+	TAILQ_ENTRY(proc)	p_thr_link;	/* ps_threads */
+	LIST_ENTRY(proc)	p_list;		/* allthreads */
+	struct process		*p_p;
+
+	pid_t			p_tid;		/* THREAD_PID_OFFSET + n */
 	volatile enum pstat	p_stat;
-	int			p_flag;
+	int			p_flag;		/* P_* */
 	int			p_cpu;		/* last cpu */
 	const volatile void	*p_wchan;
 	const char		*p_wmesg;
 	uint64_t		p_sleepend;	/* tick deadline, 0 none */
 	int			p_slptimeo;	/* set when timed out */
 	int			p_slice;	/* ticks left in quantum */
-	int			p_nice;
 
 	struct pcb		p_pcb;
 	vaddr_t			p_kstack;	/* base of kernel stack */
 	struct trapframe	*p_tf;		/* user frame (top of kstack) */
 	vaddr_t			p_onfault;	/* copyin/out recovery */
 
+	/* copies of the process's, valid while the thread lives */
 	struct vmspace		*p_vmspace;
 	struct filedesc		*p_fd;
-	struct vnode		*p_cwd, *p_root;
-	struct ucred		*p_ucred;
-	mode_t			p_umask;
+	struct ucred		*p_ucred;	/* holds a reference */
 
-	sigset_t		p_siglist;
+	sigset_t		p_siglist;	/* pending for this thread */
 	sigset_t		p_sigmask;
 	sigset_t		p_oldmask;	/* sigsuspend */
-	struct sigacts		*p_sigacts;
+	sigset_t		p_sigdivert;	/* __thrsigdivert waits for */
 	stack_t			p_sigstk;
-	siginfo_t		p_si[NSIG];	/* pending info */
-	int			p_xstat;	/* exit status / stop sig */
-	int			p_ptracesig;
+	siginfo_t		p_si[NSIG];	/* info for p_siglist */
+	int			p_sigwait;	/* signal diverted to us */
 
-	struct rlimit		p_rlimit[RLIM_NLIMITS];
-	struct itimerval	p_itimer;	/* ITIMER_REAL */
-	uint64_t		p_alarm_tick;
 	uint64_t		p_uticks, p_sticks;
-	uint64_t		p_cuticks, p_csticks;	/* reaped children */
-	struct timespec		p_start;
-	char			p_comm[MAXCOMLEN + 1];
-	vaddr_t			p_sigcode;	/* trampoline in user VA */
 	uint64_t		p_tcb;		/* tpidr_el0 */
-	struct vnode		*p_textvp;
-	char			p_execpath[64];
-	char			p_args[512];	/* argv strings, NUL-separated */
-	int			p_argslen;
-	int			p_argc;
+	char			p_name[MAXCOMLEN + 1];	/* setthrname */
 };
 
-/* p_flag */
-#define P_SYSTEM	0x0001		/* kernel thread */
-#define P_CONTROLT	0x0002		/* has a controlling tty */
-#define P_PPWAIT	0x0004		/* vfork parent waiting */
-#define P_WEXIT		0x0008		/* exiting */
-#define P_EXEC		0x0010		/* did exec */
-#define P_SUGID		0x0020
-#define P_WAITED	0x0040		/* stop reported to parent */
-#define P_SINTR		0x0080		/* sleep is interruptible */
-#define P_TRACED	0x0100
-#define P_CONTINUED	0x0200
-#define P_SIGSUSPEND	0x0400
-#define P_INEXEC	0x0800
+#define THREAD_PID_OFFSET	100000
+
+/* p_flag: per thread */
+#define P_SIGSUSPEND	0x00000008	/* restore p_oldmask after handler */
+#define P_SINTR		0x00000080	/* sleep is interruptible */
+#define P_SYSTEM	0x00000200	/* kernel thread */
+#define P_WEXIT		0x00002000	/* exiting */
+#define P_SUSPSINGLE	0x00080000	/* parked for single-threading */
+#define P_THREAD	0x04000000	/* not the main thread */
+#define P_SUSPSIG	0x08000000	/* stopped for a stop signal */
+#define P_WASSTOPPED	0x10000000	/* stopped inside cursig() */
+
+/* ps_flags: per process (OpenBSD values, ps(1) reads them) */
+#define PS_CONTROLT	0x00000001	/* has a controlling tty */
+#define PS_EXEC		0x00000002	/* did exec */
+#define PS_INEXEC	0x00000004	/* exec in progress */
+#define PS_EXITING	0x00000008
+#define PS_SUGID	0x00000010
+#define PS_PPWAIT	0x00000040	/* vfork parent waiting */
+#define PS_TRACED	0x00000200
+#define PS_WAITED	0x00000400	/* stop reported to parent */
+#define PS_SINGLEEXIT	0x00001000	/* other threads must exit */
+#define PS_SINGLEUNWIND	0x00002000	/* other threads must park */
+#define PS_SYSTEM	0x00010000	/* kernel thread */
+#define PS_ZOMBIE	0x00040000	/* dead, waiting for wait4 */
+#define PS_CONTINUED	0x20000000	/* continued, not yet waited for */
+#define PS_STOPPED	0x40000000	/* stopped by a signal */
+
+/* single_thread_set() modes */
+#define SINGLE_UNWIND	0x02		/* others park at the kernel boundary */
+#define SINGLE_EXIT	0x03		/* others exit */
+
+/* exit1() flags */
+#define EXIT_NORMAL	0x0001		/* the whole process */
+#define EXIT_THREAD	0x0002		/* just this thread */
+
+/* ptsignal() types */
+#define SPROCESS	0		/* any thread may take it */
+#define STHREAD		1		/* this thread (thrkill, faults) */
 
 /* sleep priorities (OpenBSD values; unoq does not use them to schedule) */
 #define PSWP	0
@@ -147,27 +209,40 @@ struct proc {
 #define PID_MAX		99999
 #define NO_PID		(PID_MAX + 1)
 
-extern LIST_HEAD(proclist, proc) allproc, zombproc;
+LIST_HEAD(processlist, process);
+LIST_HEAD(proclist, proc);
+extern struct processlist allprocess, zombprocess;
+extern struct proclist allthreads;
+extern struct process process0;
 extern struct proc proc0;
-extern struct proc *initproc;
+extern struct process *initprocess;
 extern struct spinlock sched_lock;
 extern int nprocs;
 
+#define P_HASSIBLING(p)	((p)->p_p->ps_threadcnt > 1)
+
 /* kern_proc.c */
-struct proc	*pfind(pid_t);
+struct process	*prfind(pid_t);
+struct proc	*tfind(pid_t);
 struct pgrp	*pgfind(pid_t);
-struct proc	*proc_alloc(void);
-void		 proc_free(struct proc *);
+struct process	*process_alloc(void);
+void		 process_free(struct process *);
+struct proc	*thread_alloc(void);
+void		 thread_free(struct proc *);
 pid_t		 pid_alloc(void);
-int		 enterpgrp(struct proc *, pid_t, int mksess);
-void		 leavepgrp(struct proc *);
+pid_t		 tid_alloc(void);
+void		 process_addthread(struct process *, struct proc *);
+int		 enterpgrp(struct process *, pid_t, int mksess);
+void		 leavepgrp(struct process *);
 void		 proc_init(void);
 void		 pgsignal(struct pgrp *, int sig, int checkctty);
-void		 fixjobc(struct proc *, struct pgrp *, int);
+void		 fixjobc(struct process *, struct pgrp *, int);
 struct ucred	*crget(void);
 struct ucred	*crdup(struct ucred *);
 void		 crfree(struct ucred *);
 void		 crhold(struct ucred *);
+void		 proc_setcred(struct proc *, struct ucred *);
+void		 refreshcreds(struct proc *);
 int		 suser(struct proc *);
 
 /* kern_synch.c */
@@ -180,6 +255,7 @@ int	 sleep_interlocked(const volatile void *, int, const char *, int,
 	    uint64_t (*)(void *), void *);
 void	 wakeup_one(const volatile void *);
 void	 setrunnable(struct proc *);
+void	 setrunnable_locked(struct proc *);
 void	 sched_add(struct proc *);
 void	 mi_switch(void);
 void	 yield(void);
@@ -188,32 +264,42 @@ void	 sched_tick(void);
 void	 sched_idle(void) __dead;
 void	 need_resched(void);
 void	 unsleep(struct proc *);
+void	 sched_kick(struct proc *);
 
 /* kern_fork.c */
-int	 fork1(struct proc *, int flags, struct proc **);
+int	 fork1(struct proc *, int flags, pid_t *);
 struct proc *kthread_create(void (*)(void *), void *, const char *);
 #define FORK_VFORK	0x1
 
 /* kern_exit.c */
-void	 exit1(struct proc *, int xstat) __dead;
+void	 exit1(struct proc *, int xstat, int flags) __dead;
 void	 proc_reap(void);
+int	 single_thread_set(struct proc *, int mode);
+void	 single_thread_clear(struct proc *);
+int	 single_thread_check(struct proc *, int deep);
+void	 reaper_start(void);
 
 /* kern_sig.c */
 void	 psignal(struct proc *, int);
+void	 prsignal(struct process *, int);
+void	 ptsignal(struct proc *, int, int type);
 void	 psignal_info(struct proc *, int, siginfo_t *);
 int	 issignal(struct proc *);
 void	 postsig(struct proc *, int);
-void	 siginit(struct proc *);
+void	 siginit(struct sigacts *);
 void	 execsigs(struct proc *);
 void	 sigexit(struct proc *, int) __dead;
 int	 cursig(struct proc *);
+int	 sleep_signal_check(struct proc *);
 void	 child_stopped(struct proc *);
+void	 proc_stop_check(struct proc *);
 
 /* machine dependent */
 void	 cpu_switchto(struct proc *old, struct proc *new);
 void	 cpu_fork(struct proc *parent, struct proc *child,
 	    void (*func)(void *), void *arg);
 void	 cpu_exec_setregs(struct proc *, vaddr_t entry, vaddr_t sp);
+void	 cpu_user_detach(void);
 void	 sendsig(struct proc *, int sig, sigset_t mask, siginfo_t *);
 void	 proc_trampoline(void);
 void	 userret(struct trapframe *);

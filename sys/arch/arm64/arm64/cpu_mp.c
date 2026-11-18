@@ -88,14 +88,15 @@ cpu_boot_secondaries(void)
 
 	for (int i = 1; i < found; i++) {
 		struct cpu_info *ci = &cpu_info[i];
-		struct proc *p = proc_alloc();
+		struct proc *p = thread_alloc();
 
-		p->p_pid = 0;
+		/* idle threads belong to process0 but are not on its list */
+		p->p_p = &process0;
 		p->p_flag = P_SYSTEM;
 		p->p_stat = SONPROC;
-		p->p_ucred = proc0.p_ucred;
-		p->p_sigacts = proc0.p_sigacts;
-		snprintf(p->p_comm, sizeof(p->p_comm), "idle%d", i);
+		p->p_ucred = process0.ps_ucred;
+		crhold(p->p_ucred);
+		snprintf(p->p_name, sizeof(p->p_name), "idle%d", i);
 		ci->ci_idleproc = p;
 		ci->ci_curproc = p;
 		mp_stack[i] = p->p_kstack + (PAGE_SIZE << 2) - 16;
