@@ -364,14 +364,24 @@ again:
 	    ME_STACK, NULL, 0, 0, 1)) != 0)
 		goto bad;
 	vm->vm_daddr = vm->vm_dend = round_page(li.dataend);
-	p->p_sigcode = uvm_sigcode_map(vm);
+	p->p_p->ps_sigcode = uvm_sigcode_map(vm);
 
+	/*
+	 * Committed: the other threads exit before the address space goes.
+	 * If another thread got there first (exit, exec), we unwind and die.
+	 */
+	if (P_HASSIBLING(p) && single_thread_set(p, SINGLE_EXIT) != 0) {
+		err = EINTR;
+		goto bad;
+	}
+	if (p->p_p->ps_single == p)
+		single_thread_clear(p);
 	oldvm = p->p_vmspace;
-	p->p_vmspace = vm;
+	p->p_vmspace = p->p_p->ps_vmspace = vm;
 	pmap_activate(vm->vm_pmap);
 	if ((err = copyargs(p, &ea, &li, path, &sp)) != 0) {
 		/* can't fail cleanly any more: back out */
-		p->p_vmspace = oldvm;
+		p->p_vmspace = p->p_p->ps_vmspace = oldvm;
 		pmap_activate(oldvm->vm_pmap);
 		goto bad;
 	}
@@ -380,25 +390,29 @@ again:
 
 	/* setuid/setgid */
 	if ((va.va_mode & (S_ISUID | S_ISGID)) &&
-	    !(p->p_flag & P_TRACED)) {
+	    !(p->p_p->ps_flags & PS_TRACED)) {
 		struct ucred *cr = crdup(p->p_ucred);
 		if (va.va_mode & S_ISUID)
 			cr->cr_uid = va.va_uid;
 		if (va.va_mode & S_ISGID)
 			cr->cr_gid = va.va_gid;
-		crfree(p->p_ucred);
-		p->p_ucred = cr;
-		p->p_flag |= P_SUGID;
+		proc_setcred(p, cr);
+		p->p_p->ps_flags |= PS_SUGID;
 	}
-	p->p_ucred->cr_svuid = p->p_ucred->cr_uid;
-	p->p_ucred->cr_svgid = p->p_ucred->cr_gid;
+	if (p->p_ucred->cr_svuid != p->p_ucred->cr_uid ||
+	    p->p_ucred->cr_svgid != p->p_ucred->cr_gid) {
+		struct ucred *cr = crdup(p->p_ucred);
+		cr->cr_svuid = cr->cr_uid;
+		cr->cr_svgid = cr->cr_gid;
+		proc_setcred(p, cr);
+	}
 
 	fdcloseexec(p);
 	execsigs(p);
 	{
 		const char *b = strrchr(path, '/');
-		strlcpy(p->p_comm, b ? b + 1 : path, sizeof(p->p_comm));
-		strlcpy(p->p_execpath, path, sizeof(p->p_execpath));
+		strlcpy(p->p_p->ps_comm, b ? b + 1 : path, sizeof(p->p_p->ps_comm));
+		strlcpy(p->p_p->ps_execpath, path, sizeof(p->p_p->ps_execpath));
 	}
 	/* keep the argument strings for ps (KERN_PROC_ARGS) */
 	{
@@ -407,24 +421,25 @@ again:
 		int c = 0;
 		for (; c < ea.argc; c++) {
 			size_t l = strlen(q) + 1;
-			if (n + l > sizeof(p->p_args))
+			if (n + l > sizeof(p->p_p->ps_args))
 				break;
-			memcpy(p->p_args + n, q, l);
+			memcpy(p->p_p->ps_args + n, q, l);
 			n += l;
 			q += l;
 		}
-		p->p_argslen = (int)n;
-		p->p_argc = c;
+		p->p_p->ps_argslen = (int)n;
+		p->p_p->ps_argc = c;
 	}
-	if (p->p_textvp)
-		vrele(p->p_textvp);
-	p->p_textvp = vp;
+	if (p->p_p->ps_textvp)
+		vrele(p->p_p->ps_textvp);
+	p->p_p->ps_textvp = vp;
 	vp = NULL;
-	p->p_flag |= P_EXEC;
-	if (p->p_pptr && (p->p_pptr->p_flag & P_PPWAIT)) {
-		p->p_pptr->p_flag &= ~P_PPWAIT;
-		wakeup(p->p_pptr);
+	p->p_p->ps_flags |= PS_EXEC;
+	if (p->p_p->ps_flags & PS_PPWAIT) {
+		p->p_p->ps_flags &= ~PS_PPWAIT;	/* vfork parent resumes */
+		wakeup(p->p_p->ps_pptr);
 	}
+	p->p_name[0] = '\0';
 	cpu_exec_setregs(p, li.entry, sp);
 	free(path, M_TEMP, MAXPATHLEN);
 	free(hdr, M_TEMP, PAGE_SIZE);

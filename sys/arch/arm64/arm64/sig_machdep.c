@@ -23,7 +23,7 @@ void
 sendsig(struct proc *p, int sig, sigset_t mask, siginfo_t *si)
 {
 	struct trapframe *tf = p->p_tf;
-	struct sigacts *ps = p->p_sigacts;
+	struct sigacts *ps = p->p_p->ps_sigacts;
 	struct sigframe *fp, frame;
 	vaddr_t sp = tf->tf_sp;
 
@@ -60,7 +60,7 @@ sendsig(struct proc *p, int sig, sigset_t mask, siginfo_t *si)
 	tf->tf_x[2] = (register_t)&fp->sf_sc;
 	tf->tf_lr = (register_t)ps->ps_sigact[sig].sa_handler;
 	tf->tf_sp = (register_t)fp;
-	tf->tf_elr = p->p_sigcode;
+	tf->tf_elr = p->p_p->ps_sigcode;
 }
 
 int

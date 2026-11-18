@@ -6,43 +6,43 @@
 
 #define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
 
-int sys_getpid(SYSARGS) { retval[0] = p->p_pid; return 0; }
-int sys_getppid(SYSARGS) { retval[0] = p->p_pptr ? p->p_pptr->p_pid : 0; return 0; }
+int sys_getpid(SYSARGS) { retval[0] = p->p_p->ps_pid; return 0; }
+int sys_getppid(SYSARGS) { retval[0] = p->p_p->ps_pptr ? p->p_p->ps_pptr->ps_pid : 0; return 0; }
 int sys_getuid(SYSARGS) { retval[0] = p->p_ucred->cr_ruid; return 0; }
 int sys_geteuid(SYSARGS) { retval[0] = p->p_ucred->cr_uid; return 0; }
 int sys_getgid(SYSARGS) { retval[0] = p->p_ucred->cr_rgid; return 0; }
 int sys_getegid(SYSARGS) { retval[0] = p->p_ucred->cr_gid; return 0; }
-int sys_getthrid(SYSARGS) { retval[0] = p->p_pid + 100000; return 0; }
-int sys_issetugid(SYSARGS) { retval[0] = (p->p_flag & P_SUGID) != 0; return 0; }
-int sys_getpgrp(SYSARGS) { retval[0] = p->p_pgrp->pg_id; return 0; }
+int sys_getthrid(SYSARGS) { retval[0] = p->p_tid; return 0; }
+int sys_issetugid(SYSARGS) { retval[0] = (p->p_p->ps_flags & PS_SUGID) != 0; return 0; }
+int sys_getpgrp(SYSARGS) { retval[0] = p->p_p->ps_pgrp->pg_id; return 0; }
 
 int
 sys_getpgid(SYSARGS)
 {
-	struct proc *t = args[0] ? pfind((pid_t)args[0]) : p;
+	struct process *t = args[0] ? prfind((pid_t)args[0]) : p->p_p;
 	if (t == NULL)
 		return ESRCH;
-	retval[0] = t->p_pgrp->pg_id;
+	retval[0] = t->ps_pgrp->pg_id;
 	return 0;
 }
 
 int
 sys_getsid(SYSARGS)
 {
-	struct proc *t = args[0] ? pfind((pid_t)args[0]) : p;
+	struct process *t = args[0] ? prfind((pid_t)args[0]) : p->p_p;
 	if (t == NULL)
 		return ESRCH;
-	retval[0] = t->p_pgrp->pg_session->s_sid;
+	retval[0] = t->ps_pgrp->pg_session->s_sid;
 	return 0;
 }
 
 int
 sys_setsid(SYSARGS)
 {
-	if (p->p_pgrp->pg_id == p->p_pid || pgfind(p->p_pid))
+	if (p->p_p->ps_pgrp->pg_id == p->p_p->ps_pid || pgfind(p->p_p->ps_pid))
 		return EPERM;
-	enterpgrp(p, p->p_pid, 1);
-	retval[0] = p->p_pid;
+	enterpgrp(p->p_p, p->p_p->ps_pid, 1);
+	retval[0] = p->p_p->ps_pid;
 	return 0;
 }
 
@@ -50,29 +50,29 @@ int
 sys_setpgid(SYSARGS)
 {
 	pid_t pid = (pid_t)args[0], pgid = (pid_t)args[1];
-	struct proc *t;
+	struct process *pr = p->p_p, *t;
 	struct pgrp *pg;
 
 	if (pgid < 0)
 		return EINVAL;
-	if (pid == 0 || pid == p->p_pid)
-		t = p;
+	if (pid == 0 || pid == pr->ps_pid)
+		t = pr;
 	else {
-		t = pfind(pid);
-		if (t == NULL || t->p_pptr != p)
+		t = prfind(pid);
+		if (t == NULL || t->ps_pptr != pr)
 			return ESRCH;
-		if (t->p_pgrp->pg_session != p->p_pgrp->pg_session)
+		if (t->ps_pgrp->pg_session != pr->ps_pgrp->pg_session)
 			return EPERM;
-		if (t->p_flag & P_EXEC)
+		if (t->ps_flags & PS_EXEC)
 			return EACCES;
 	}
-	if (t->p_pgrp->pg_session->s_leader == t)
+	if (t->ps_pgrp->pg_session->s_leader == t)
 		return EPERM;
 	if (pgid == 0)
-		pgid = t->p_pid;
-	if (pgid != t->p_pid) {
+		pgid = t->ps_pid;
+	if (pgid != t->ps_pid) {
 		pg = pgfind(pgid);
-		if (pg == NULL || pg->pg_session != p->p_pgrp->pg_session)
+		if (pg == NULL || pg->pg_session != pr->ps_pgrp->pg_session)
 			return EPERM;
 	}
 	return enterpgrp(t, pgid, 0);
@@ -83,10 +83,10 @@ setcred(struct proc *p, void (*f)(struct ucred *, uint64_t *), uint64_t *args)
 {
 	struct ucred *cr = crdup(p->p_ucred);
 	f(cr, args);
-	crfree(p->p_ucred);
-	p->p_ucred = cr;
+	proc_setcred(p, cr);
 	return 0;
 }
+
 
 static void f_setuid(struct ucred *c, uint64_t *a) { c->cr_uid = c->cr_ruid = c->cr_svuid = (uid_t)a[0]; }
 static void f_seteuid(struct ucred *c, uint64_t *a) { c->cr_uid = (uid_t)a[0]; }
@@ -258,15 +258,14 @@ sys_setgroups(SYSARGS)
 		return err;
 	}
 	c->cr_ngroups = n;
-	crfree(p->p_ucred);
-	p->p_ucred = c;
+	proc_setcred(p, c);
 	return 0;
 }
 
 int
 sys_getlogin_r(SYSARGS)
 {
-	struct session *s = p->p_pgrp->pg_session;
+	struct session *s = p->p_p->ps_pgrp->pg_session;
 	size_t len = (size_t)args[1], n = strnlen(s->s_login,
 	    sizeof(s->s_login));
 
@@ -278,7 +277,7 @@ sys_getlogin_r(SYSARGS)
 int
 sys_setlogin(SYSARGS)
 {
-	struct session *s = p->p_pgrp->pg_session;
+	struct session *s = p->p_p->ps_pgrp->pg_session;
 	int err;
 
 	if ((err = suser(p)) != 0)

@@ -321,24 +321,24 @@ tty_kthread_start(void)
 static int
 isbackground(struct proc *p, struct tty *tp)
 {
-	return (p->p_flag & P_CONTROLT) && p->p_pgrp &&
-	    p->p_pgrp->pg_session == tp->t_session && p->p_pgrp != tp->t_pgrp;
+	return (p->p_p->ps_flags & PS_CONTROLT) && p->p_p->ps_pgrp &&
+	    p->p_p->ps_pgrp->pg_session == tp->t_session && p->p_p->ps_pgrp != tp->t_pgrp;
 }
 
 int
 ttyopen(struct tty *tp, struct proc *p, int flags)
 {
-	struct session *s = p->p_pgrp ? p->p_pgrp->pg_session : NULL;
+	struct session *s = p->p_p->ps_pgrp ? p->p_p->ps_pgrp->pg_session : NULL;
 
 	tp->t_state |= TS_ISOPEN;
 	tp->t_openers++;
 	/* session leader without a tty acquires this one */
-	if (s && s->s_leader == p && s->s_ttyp == NULL &&
+	if (s && s->s_leader == p->p_p && s->s_ttyp == NULL &&
 	    tp->t_session == NULL && !(flags & O_NOCTTY)) {
 		s->s_ttyp = tp;
 		tp->t_session = s;
-		tp->t_pgrp = p->p_pgrp;
-		p->p_flag |= P_CONTROLT;
+		tp->t_pgrp = p->p_p->ps_pgrp;
+		p->p_p->ps_flags |= PS_CONTROLT;
 	}
 	return 0;
 }
@@ -363,10 +363,10 @@ ttread(struct tty *tp, struct uio *uio, int flag)
 	for (;;) {
 		if (isbackground(p, tp)) {
 			if ((p->p_sigmask & sigmask(SIGTTIN)) ||
-			    (p->p_sigacts->ps_sigignore & sigmask(SIGTTIN)) ||
-			    p->p_pgrp->pg_jobc == 0)
+			    (p->p_p->ps_sigacts->ps_sigignore & sigmask(SIGTTIN)) ||
+			    p->p_p->ps_pgrp->pg_jobc == 0)
 				return EIO;
-			pgsignal(p->p_pgrp, SIGTTIN, 1);
+			pgsignal(p->p_p->ps_pgrp, SIGTTIN, 1);
 			if ((err = tsleep(&lbolt_chan, PCATCH, "ttybg", hz)) &&
 			    err != EWOULDBLOCK)
 				return err;
@@ -424,10 +424,10 @@ ttwrite(struct tty *tp, struct uio *uio, int flag)
 
 	if (isbackground(p, tp) && (tp->t_lflag & TOSTOP) &&
 	    !(p->p_sigmask & sigmask(SIGTTOU)) &&
-	    !(p->p_sigacts->ps_sigignore & sigmask(SIGTTOU))) {
-		if (p->p_pgrp->pg_jobc == 0)
+	    !(p->p_p->ps_sigacts->ps_sigignore & sigmask(SIGTTOU))) {
+		if (p->p_p->ps_pgrp->pg_jobc == 0)
 			return EIO;
-		pgsignal(p->p_pgrp, SIGTTOU, 1);
+		pgsignal(p->p_p->ps_pgrp, SIGTTOU, 1);
 		return ERESTART;
 	}
 	while (uio->uio_resid > 0) {
@@ -455,8 +455,8 @@ ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
 	case TIOCSETAF:
 		if (isbackground(p, tp) &&
 		    !(p->p_sigmask & sigmask(SIGTTOU)) &&
-		    !(p->p_sigacts->ps_sigignore & sigmask(SIGTTOU))) {
-			pgsignal(p->p_pgrp, SIGTTOU, 1);
+		    !(p->p_p->ps_sigacts->ps_sigignore & sigmask(SIGTTOU))) {
+			pgsignal(p->p_p->ps_pgrp, SIGTTOU, 1);
 			return ERESTART;
 		}
 		if (cmd == TIOCSETAF) {
@@ -487,15 +487,15 @@ ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
 		}
 		return 0;
 	case TIOCGPGRP:
-		if (tp->t_session == NULL || !(p->p_flag & P_CONTROLT) ||
-		    p->p_pgrp->pg_session != tp->t_session)
+		if (tp->t_session == NULL || !(p->p_p->ps_flags & PS_CONTROLT) ||
+		    p->p_p->ps_pgrp->pg_session != tp->t_session)
 			return ENOTTY;
 		*(int *)data = tp->t_pgrp ? tp->t_pgrp->pg_id : NO_PID;
 		return 0;
 	case TIOCSPGRP: {
 		struct pgrp *pg = pgfind(*(int *)data);
-		if (tp->t_session == NULL || !(p->p_flag & P_CONTROLT) ||
-		    p->p_pgrp->pg_session != tp->t_session)
+		if (tp->t_session == NULL || !(p->p_p->ps_flags & PS_CONTROLT) ||
+		    p->p_p->ps_pgrp->pg_session != tp->t_session)
 			return ENOTTY;
 		if (pg == NULL)
 			return EINVAL;
@@ -510,8 +510,8 @@ ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
 		*(int *)data = tp->t_session->s_sid;
 		return 0;
 	case TIOCSCTTY: {
-		struct session *s = p->p_pgrp->pg_session;
-		if (s->s_leader != p)
+		struct session *s = p->p_p->ps_pgrp->pg_session;
+		if (s->s_leader != p->p_p)
 			return EPERM;
 		if (tp->t_session && tp->t_session != s && suser(p))
 			return EPERM;
@@ -519,20 +519,20 @@ ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
 			return EPERM;
 		s->s_ttyp = tp;
 		tp->t_session = s;
-		tp->t_pgrp = p->p_pgrp;
-		p->p_flag |= P_CONTROLT;
+		tp->t_pgrp = p->p_p->ps_pgrp;
+		p->p_p->ps_flags |= PS_CONTROLT;
 		return 0;
 	}
 	case TIOCNOTTY:
-		if (!(p->p_flag & P_CONTROLT) ||
-		    p->p_pgrp->pg_session->s_ttyp != tp)
+		if (!(p->p_p->ps_flags & PS_CONTROLT) ||
+		    p->p_p->ps_pgrp->pg_session->s_ttyp != tp)
 			return ENOTTY;
-		if (p->p_pgrp->pg_session->s_leader == p) {
+		if (p->p_p->ps_pgrp->pg_session->s_leader == p->p_p) {
 			tp->t_session = NULL;
 			tp->t_pgrp = NULL;
-			p->p_pgrp->pg_session->s_ttyp = NULL;
+			p->p_p->ps_pgrp->pg_session->s_ttyp = NULL;
 		}
-		p->p_flag &= ~P_CONTROLT;
+		p->p_p->ps_flags &= ~PS_CONTROLT;
 		return 0;
 	case TIOCFLUSH: {
 		int what = *(int *)data;

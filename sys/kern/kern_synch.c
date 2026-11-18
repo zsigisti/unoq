@@ -160,6 +160,8 @@ need_resched(void)
 	curcpu()->ci_want_resched = 1;
 }
 
+static void wake(struct proc *);
+
 /* Clock interrupt, every CPU. */
 void
 sched_tick(void)
@@ -181,9 +183,7 @@ sched_tick(void)
 		nq = TAILQ_NEXT(q, p_runq);
 		if (q->p_sleepend && q->p_sleepend <= ticks) {
 			q->p_slptimeo = 1;
-			TAILQ_REMOVE(&sleepq, q, p_runq);
-			q->p_wchan = NULL;
-			sched_add(q);
+			wake(q);	/* a stopped sleeper stays stopped */
 		}
 	}
 	if (TAILQ_FIRST(&runq) && ci->ci_curproc == ci->ci_idleproc)
@@ -212,13 +212,13 @@ sleep_interlocked(const volatile void *chan, int pri, const char *wmesg,
     int timo, uint64_t (*unlock)(void *), void *arg)
 {
 	struct proc *p = curproc;
-	int depth, sig = 0, err = 0;
+	int depth, err = 0;
 	uint64_t daif = INTR_KEEP;
 
 	KASSERT(p != curcpu()->ci_idleproc);
 	if (pri & PCATCH) {
 		/* check before sleeping so a pending signal is not lost */
-		if ((sig = cursig(p)) != 0)
+		if ((err = sleep_signal_check(p)) != 0)
 			goto signalled_unlock;
 	}
 	/*
@@ -229,9 +229,10 @@ sleep_interlocked(const volatile void *chan, int pri, const char *wmesg,
 	 * giant lock is a plain store, fine under sched_lock.
 	 */
 	spin_lock(&sched_lock);
-	if ((pri & PCATCH) && p->p_siglist & ~p->p_sigmask) {
+	if ((pri & PCATCH) && ((p->p_siglist | p->p_p->ps_siglist) &
+	    ~p->p_sigmask)) {
 		spin_unlock(&sched_lock);
-		if ((sig = cursig(p)) != 0)
+		if ((err = sleep_signal_check(p)) != 0)
 			goto signalled_unlock;
 		spin_lock(&sched_lock);
 	}
@@ -260,8 +261,8 @@ sleep_interlocked(const volatile void *chan, int pri, const char *wmesg,
 	kernel_lock_reacquire(depth);
 	if (err)
 		return err;
-	if ((pri & PCATCH) && (sig = cursig(p)) != 0)
-		goto signalled;
+	if ((pri & PCATCH) && (err = sleep_signal_check(p)) != 0)
+		return err;
 	return 0;
 
 signalled_unlock:
@@ -271,10 +272,7 @@ signalled_unlock:
 		if (daif != INTR_KEEP)
 			intr_restore(daif);
 	}
-signalled:
-	if (p->p_sigacts->ps_sigact[sig].sa_flags & SA_RESTART)
-		return ERESTART;
-	return EINTR;
+	return err;
 }
 
 int
@@ -352,11 +350,10 @@ unsleep(struct proc *p)
 		wake(p);
 }
 
-/* Make a stopped or sleeping process runnable. */
+/* Make a stopped or sleeping thread runnable.  sched_lock held. */
 void
-setrunnable(struct proc *p)
+setrunnable_locked(struct proc *p)
 {
-	spin_lock(&sched_lock);
 	switch (p->p_stat) {
 	case SSLEEP:
 		if (p->p_wchan)
@@ -372,7 +369,22 @@ setrunnable(struct proc *p)
 	default:
 		break;
 	}
+}
+
+void
+setrunnable(struct proc *p)
+{
+	spin_lock(&sched_lock);
+	setrunnable_locked(p);
 	spin_unlock(&sched_lock);
+}
+
+/* Get a thread running on another CPU into the kernel.  sched_lock held. */
+void
+sched_kick(struct proc *p)
+{
+	if (p->p_stat == SONPROC && p->p_cpu != cpu_number())
+		intr_send_ipi(p->p_cpu, IPI_RESCHED);
 }
 
 void
