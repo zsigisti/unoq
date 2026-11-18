@@ -381,7 +381,7 @@ uipc_bind(struct socket *so, struct mbuf *nam, struct proc *p)
 	if ((error = vn_access(nd.ni_dvp, W_OK, p->p_ucred)) == 0) {
 		memset(&vattr, 0xff, sizeof(vattr));
 		vattr.va_type = VSOCK;
-		vattr.va_mode = ACCESSPERMS & ~p->p_umask;
+		vattr.va_mode = ACCESSPERMS & ~p->p_p->ps_umask;
 		error = VOP(nd.ni_dvp, create)(nd.ni_dvp, &nd.ni_cnd, &vattr,
 		    &vp);
 	}

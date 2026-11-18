@@ -853,7 +853,7 @@ net_init(void)
 
 static void
 fill_file(struct kinfo_file *kf, struct file *fp, struct filedesc *fdp,
-    int fd, struct proc *owner, struct proc *p, int show_pointers)
+    int fd, struct process *owner, struct proc *p, int show_pointers)
 {
 	memset(kf, 0, sizeof(*kf));
 	kf->fd_fd = fd;
@@ -957,11 +957,11 @@ fill_file(struct kinfo_file *kf, struct file *fp, struct filedesc *fdp,
 	}
 	}
 	if (owner != NULL) {
-		kf->p_pid = owner->p_pid;
-		kf->p_uid = owner->p_ucred->cr_uid;
-		kf->p_gid = owner->p_ucred->cr_gid;
+		kf->p_pid = owner->ps_pid;
+		kf->p_uid = owner->ps_ucred->cr_uid;
+		kf->p_gid = owner->ps_ucred->cr_gid;
 		kf->p_tid = -1;
-		strlcpy(kf->p_comm, owner->p_comm, sizeof(kf->p_comm));
+		strlcpy(kf->p_comm, owner->ps_comm, sizeof(kf->p_comm));
 	}
 	if (fdp != NULL && fd >= 0)
 		kf->fd_ofileflags = fdp->fd_ofileflags[fd];
@@ -973,7 +973,7 @@ sysctl_file(int *name, u_int namelen, char *where, size_t *sizep,
 {
 	struct kinfo_file *kf;
 	struct file *fp;
-	struct proc *q;
+	struct process *q;
 	size_t buflen, elem_size, elem_count, outsize;
 	char *dp = where;
 	int arg, error = 0, show_pointers;
@@ -1020,17 +1020,17 @@ sysctl_file(int *name, u_int namelen, char *where, size_t *sizep,
 		break;
 	case KERN_FILE_BYPID:
 	case KERN_FILE_BYUID:
-		LIST_FOREACH(q, &allproc, p_list) {
-			struct filedesc *fdp = q->p_fd;
+		LIST_FOREACH(q, &allprocess, ps_list) {
+			struct filedesc *fdp = q->ps_fd;
 
-			if (q->p_stat == SIDL || q->p_stat == SZOMB ||
-			    fdp == NULL || (q->p_flag & P_SYSTEM))
+			if (fdp == NULL ||
+			    (q->ps_flags & (PS_SYSTEM | PS_EXITING | PS_ZOMBIE)))
 				continue;
 			if (op == KERN_FILE_BYPID && arg >= 0 &&
-			    q->p_pid != arg)
+			    q->ps_pid != arg)
 				continue;
 			if (op == KERN_FILE_BYUID && arg >= 0 &&
-			    q->p_ucred->cr_uid != (uid_t)arg)
+			    q->ps_ucred->cr_uid != (uid_t)arg)
 				continue;
 			for (int i = 0; i <= fdp->fd_lastfile; i++) {
 				if ((fp = fd_getfile(fdp, i)) == NULL)
