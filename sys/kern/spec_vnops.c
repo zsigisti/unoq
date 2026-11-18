@@ -198,9 +198,15 @@ static const struct cdevsw cons_sw = {
 static struct tty *
 ctty(struct proc *p)
 {
+	struct session *s;
+
 	if (!(p->p_p->ps_flags & PS_CONTROLT) || p->p_p->ps_pgrp == NULL)
 		return NULL;
-	return p->p_p->ps_pgrp->pg_session->s_ttyp;
+	s = p->p_p->ps_pgrp->pg_session;
+	/* a pty may have been handed to another session since */
+	if (s->s_ttyp && s->s_ttyp != constty && s->s_ttyp->t_session != s)
+		return NULL;
+	return s->s_ttyp;
 }
 
 static int
@@ -320,6 +326,7 @@ void
 cdev_init(void)
 {
 	tty_init(constty, "console", cons_oproc);
+	constty->t_dev = makedev(CDEV_CONS, 0);
 	cdev_register(CDEV_CONS, &cons_sw);
 	cdev_register(CDEV_CTTY, &ctty_sw);
 	cdev_register(CDEV_MEM, &mem_sw);

@@ -84,6 +84,7 @@ struct vnode {
 	dev_t		 v_rdev;	/* VCHR/VBLK */
 	int		 v_flag;
 	TAILQ_ENTRY(vnode) v_list;
+	void		*v_fifoinfo;	/* wave1-ipc: VFIFO buffer while open */
 };
 #define VROOT		0x01		/* root of its file system */
 
@@ -150,6 +151,14 @@ int	namei(struct nameidata *);
 void	ndinit(struct nameidata *, int op, int flags, struct proc *,
 	    int dirfd, const char *kpath);
 void	nddone(struct nameidata *);
+
+/* wave1-ipc: fifo_vnops.c, called by vfs_vnops.c for VFIFO vnodes */
+int	fifo_open(struct vnode *, int fmode, struct proc *);
+int	fifo_close(struct vnode *, int fflag, struct proc *);
+int	fifo_read(struct vnode *, struct uio *, int ioflag);
+int	fifo_write(struct vnode *, struct uio *, int ioflag);
+int	fifo_poll(struct vnode *, int fflag, int events, struct proc *);
+int	fifo_ioctl(struct vnode *, u_long, void *);
 
 #define VOP(vp, op)	((vp)->v_op->vop_##op)
 #endif

@@ -362,6 +362,13 @@ sys_mkfifo(SYSARGS)
 	    ((mode_t)args[1] & ALLPERMS) | S_IFIFO, 0, 0);
 }
 
+int
+sys_mkfifoat(SYSARGS)		/* wave1-ipc */
+{
+	return do_mknod(p, (int)args[0], (void *)args[1],
+	    ((mode_t)args[2] & ALLPERMS) | S_IFIFO, 0, 0);
+}
+
 static int
 sticky_ok(struct proc *p, struct vnode *dvp, struct vnode *vp)
 {
