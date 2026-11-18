@@ -1,6 +1,7 @@
 #!/bin/sh
 # Boot the image in QEMU with scripted console input; output to stdout.
 # usage: tools/qemu-run.sh <seconds> [input-file]
+# QEMU_EXTRA: more qemu arguments (e.g. test devices)
 secs=${1:-20}; input=${2:-/dev/null}
 cd "$(dirname "$0")/.."
 ( sleep 6; cat "$input"; sleep "$secs" ) | timeout "$secs" \
@@ -9,4 +10,4 @@ cd "$(dirname "$0")/.."
   -drive format=raw,file=fat:obj/esp,readonly=on -serial mon:stdio \
   -global virtio-mmio.force-legacy=false \
   -drive if=none,id=d0,format=raw,file=obj/disk.img \
-  -device virtio-blk-device,drive=d0 2>&1 | tr -d '\r'
+  -device virtio-blk-device,drive=d0 $QEMU_EXTRA 2>&1 | tr -d '\r'

@@ -57,6 +57,7 @@ ln -sf tput $R/usr/bin/clear
 tools/xcc -O2 -Wall -o $R/usr/bin/thrtest tests/thr/thrtest.c -lpthread || fail="$fail thrtest"
 # hassh64 (vendored from ~/projects/hassh): fast checksums, AES path on the A53
 tools/xcc -O3 -Wall -o $R/usr/bin/hassh64 userland/hassh64/hassh64.c || fail="$fail hassh64"
+tools/xcc -O2 -Wall -I sys/dev/sdmmc -o $R/usr/sbin/emmcctl userland/emmcctl/emmcctl.c || fail="$fail emmcctl"
 # GNU mtools (../ext/mtools-*, signature-checked tarball): the EFI partition
 MT=$(ls -d ../ext/mtools-*/ 2>/dev/null | tail -1)
 if [ -n "$MT" ]; then
