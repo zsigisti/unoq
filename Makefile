@@ -41,7 +41,8 @@ NETCFLAGS = -include sys/sys/net_compat.h -idirafter sys/netcompat -ferror-limit
 	   -Wno-pointer-sign -Wno-address-of-packed-member \
 	   -Wno-implicit-fallthrough -Wno-unused-label
 NETOBJS	 = $(filter $(OBJ)/sys/net/% $(OBJ)/sys/netinet/% $(OBJ)/sys/crypto/% \
-	   $(OBJ)/sys/kern/uipc_% $(OBJ)/sys/kern/sys_socket.c.o, $(KOBJS))
+	   $(OBJ)/sys/kern/uipc_% $(OBJ)/sys/kern/sys_socket.c.o \
+	   $(OBJ)/sys/dev/virtio/vionet.c.o, $(KOBJS))
 $(NETOBJS): KCFLAGS += $(NETCFLAGS)
 
 $(OBJ)/%.c.o: %.c | $(OBJ)/include/machine

@@ -42,6 +42,7 @@
 #include <sys/socketvar.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/poll.h>
 #include <sys/fcntl.h>
 
 #include <net/if.h>
@@ -50,10 +51,48 @@ const struct fileops socketops = {
 	.fo_read	= soo_read,
 	.fo_write	= soo_write,
 	.fo_ioctl	= soo_ioctl,
+	.fo_poll	= soo_poll,	/* unoq: poll/select use fo_poll */
 	.fo_kqfilter	= soo_kqfilter,
 	.fo_stat	= soo_stat,
 	.fo_close	= soo_close
 };
+
+/*
+ * unoq: poll(2)/select(2) call fo_poll; current OpenBSD only has the
+ * kqueue filters.  Same conditions as filt_soread/filt_sowrite in their
+ * __EV_POLL mode.  Waiters are woken through knote() (uipc_compat.c).
+ */
+int
+soo_poll(struct file *fp, int events, struct proc *p)
+{
+	struct socket *so = (struct socket *)fp->f_data;
+	int revents = 0;
+
+	solock_shared(so);
+	mtx_enter(&so->so_rcv.sb_mtx);
+	if (events & (POLLIN | POLLRDNORM)) {
+		if (so->so_options & SO_ACCEPTCONN) {
+			if (so->so_qlen > 0 || soreadable(so))
+				revents |= events & (POLLIN | POLLRDNORM);
+		} else if (soreadable(so))
+			revents |= events & (POLLIN | POLLRDNORM);
+	}
+	if (events & (POLLPRI | POLLRDBAND)) {
+		if (so->so_oobmark || (so->so_rcv.sb_state & SS_RCVATMARK))
+			revents |= events & (POLLPRI | POLLRDBAND);
+	}
+	mtx_leave(&so->so_rcv.sb_mtx);
+	/* POLLHUP and POLLOUT are mutually exclusive */
+	if (so->so_state & SS_ISDISCONNECTED)
+		revents |= POLLHUP;
+	else if ((events & (POLLOUT | POLLWRNORM)) &&
+	    !(so->so_options & SO_ACCEPTCONN) && sowriteable(so))
+		revents |= events & (POLLOUT | POLLWRNORM);
+	if (so->so_error && !(so->so_options & SO_ACCEPTCONN))
+		revents |= POLLERR & events;
+	sounlock_shared(so);
+	return (revents);
+}
 
 int
 soo_read(struct file *fp, struct uio *uio, int fflags)
@@ -98,6 +137,9 @@ soo_ioctl(struct file *fp, u_long cmd, void *data, struct proc *p)
 		}
 		mtx_leave(&so->so_snd.sb_mtx);
 		mtx_leave(&so->so_rcv.sb_mtx);
+		break;
+
+	case FIONBIO:		/* unoq: sys_ioctl() already set FNONBLOCK */
 		break;
 
 	case FIONREAD:

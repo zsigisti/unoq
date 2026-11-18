@@ -23,7 +23,7 @@
 #include <machine/cpu.h>
 
 /* ---- globals OpenBSD keeps in param.c, init_main.c, subr_prf.c ---- */
-int	nmbclust = NMBCLUSTERS;
+long	nmbclust = NMBCLUSTERS;
 int	securelevel;
 int	splassert_ctl;
 int	pdevinit_done;
@@ -795,4 +795,265 @@ sysctl_rdstruct(void *oldp, size_t *oldlenp, void *newp, const void *sp,
 	if (oldp)
 		error = copyout(sp, oldp, len);
 	return (error);
+}
+
+/*
+ * ---- network initialisation ----
+ * OpenBSD's main() order: mbufs and sockets, the interface layer and
+ * its softnet task queues, the default routing table, lo0, then the
+ * protocol domains.  Needs timeouts and task queues running.
+ */
+void	mbinit(void);
+void	soinit(void);
+void	ifinit(void);
+void	softnet_init(void);
+void	rtable_init(void);
+void	loopattach(int);
+void	domaininit(void);
+
+void
+net_init(void)
+{
+	KERNEL_LOCK();
+	mbinit();
+	soinit();
+	ifinit();
+	softnet_init();
+	rtable_init();
+	loopattach(1);
+	pdevinit_done = 1;
+	domaininit();
+	KERNEL_UNLOCK();
+}
+
+/*
+ * ---- sysctl kern.file (KERN_FILE) ----
+ * fstat(1) and netstat(1) (kvm_getfiles) read open files this way.
+ * BYFILE walks filehead, BYPID/BYUID the process descriptor tables.
+ */
+#include <sys/file.h>
+#include <sys/filedesc.h>
+#include <sys/vnode.h>
+#include <sys/socketvar.h>
+#include <sys/protosw.h>
+#include <sys/domain.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/unpcb.h>
+#include <net/if.h>
+#include <net/route.h>
+#include <netinet/in.h>
+#include <netinet/ip.h>
+#include <netinet/in_pcb.h>
+#include <netinet/tcp.h>
+#include <netinet/tcp_timer.h>
+#include <netinet/tcp_var.h>
+
+#define PTRTOINT64(_x)	((u_int64_t)(u_long)(_x))
+
+static void
+fill_file(struct kinfo_file *kf, struct file *fp, struct filedesc *fdp,
+    int fd, struct proc *owner, struct proc *p, int show_pointers)
+{
+	memset(kf, 0, sizeof(*kf));
+	kf->fd_fd = fd;
+	if (show_pointers) {
+		kf->f_fileaddr = PTRTOINT64(fp);
+		kf->f_ucred = PTRTOINT64(fp->f_cred);
+		kf->f_ops = PTRTOINT64(fp->f_ops);
+		kf->f_data = PTRTOINT64(fp->f_data);
+	}
+	kf->f_flag = fp->f_flag;
+	kf->f_iflags = fp->f_iflags;
+	kf->f_type = fp->f_type;
+	kf->f_count = fp->f_count;
+	if (fp->f_cred != NULL) {
+		kf->f_uid = fp->f_cred->cr_uid;
+		kf->f_gid = fp->f_cred->cr_gid;
+	}
+	kf->f_offset = fp->f_offset;
+	kf->f_rxfer = fp->f_rxfer;
+	kf->f_rwfer = fp->f_wxfer;
+	kf->f_rbytes = fp->f_rbytes;
+	kf->f_wbytes = fp->f_wbytes;
+
+	switch (kf->f_type) {
+	case DTYPE_VNODE: {
+		struct vnode *vp = fp->f_data;
+		struct vattr va;
+
+		kf->v_type = vp->v_type;
+		kf->v_flag = vp->v_flag;
+		if (show_pointers) {
+			kf->v_data = PTRTOINT64(vp->v_data);
+			kf->v_mount = PTRTOINT64(vp->v_mount);
+		}
+		if (vp->v_mount)
+			strlcpy(kf->f_mntonname, vp->v_mount->mnt_on,
+			    sizeof(kf->f_mntonname));
+		if (VOP(vp, getattr)(vp, &va) == 0) {
+			kf->va_fileid = va.va_fileid;
+			kf->va_mode = vttoif(va.va_type) | va.va_mode;
+			kf->va_size = va.va_size;
+			kf->va_rdev = va.va_rdev;
+			kf->va_fsid = va.va_fsid & 0xffffffff;
+			kf->va_nlink = va.va_nlink;
+		}
+		break;
+	}
+	case DTYPE_SOCKET: {
+		struct socket *so = fp->f_data;
+
+		solock_shared(so);
+		kf->so_type = so->so_type;
+		kf->so_state = so->so_state | so->so_snd.sb_state |
+		    so->so_rcv.sb_state;
+		kf->so_pcb = show_pointers ? PTRTOINT64(so->so_pcb) : -1;
+		kf->so_protocol = so->so_proto->pr_protocol;
+		kf->so_family = so->so_proto->pr_domain->dom_family;
+		kf->so_rcv_cc = so->so_rcv.sb_cc;
+		kf->so_snd_cc = so->so_snd.sb_cc;
+		if (so->so_pcb != NULL && kf->so_family == AF_INET) {
+			struct inpcb *inp = so->so_pcb;
+
+			if (show_pointers)
+				kf->inp_ppcb = PTRTOINT64(inp->inp_ppcb);
+			kf->inp_lport = inp->inp_lport;
+			kf->inp_laddru[0] = inp->inp_laddr.s_addr;
+			kf->inp_fport = inp->inp_fport;
+			kf->inp_faddru[0] = inp->inp_faddr.s_addr;
+			kf->inp_rtableid = inp->inp_rtableid;
+			if (so->so_type == SOCK_RAW)
+				kf->inp_proto = inp->inp_ip.ip_p;
+			if (so->so_proto->pr_protocol == IPPROTO_TCP &&
+			    inp->inp_ppcb != NULL) {
+				struct tcpcb *tp = intotcpcb(inp);
+
+				kf->t_rcv_wnd = tp->rcv_wnd;
+				kf->t_snd_wnd = tp->snd_wnd;
+				kf->t_snd_cwnd = tp->snd_cwnd;
+				kf->t_state = tp->t_state;
+			}
+		} else if (so->so_pcb != NULL && kf->so_family == AF_UNIX) {
+			struct unpcb *unp = so->so_pcb;
+
+			kf->f_msgcount = unp->unp_msgcount;
+			if (show_pointers) {
+				kf->unp_conn = PTRTOINT64(unp->unp_conn);
+				kf->v_un = PTRTOINT64(unp->unp_vnode);
+				kf->unp_addr = PTRTOINT64(unp->unp_addr);
+			}
+			if (unp->unp_addr != NULL) {
+				struct sockaddr_un *un = mtod(unp->unp_addr,
+				    struct sockaddr_un *);
+				size_t n = un->sun_len -
+				    offsetof(struct sockaddr_un, sun_path);
+				memcpy(kf->unp_path, un->sun_path,
+				    MIN(n, sizeof(kf->unp_path) - 1));
+			}
+		}
+		sounlock_shared(so);
+		break;
+	}
+	}
+	if (owner != NULL) {
+		kf->p_pid = owner->p_pid;
+		kf->p_uid = owner->p_ucred->cr_uid;
+		kf->p_gid = owner->p_ucred->cr_gid;
+		kf->p_tid = -1;
+		strlcpy(kf->p_comm, owner->p_comm, sizeof(kf->p_comm));
+	}
+	if (fdp != NULL && fd >= 0)
+		kf->fd_ofileflags = fdp->fd_ofileflags[fd];
+}
+
+int
+sysctl_file(int *name, u_int namelen, char *where, size_t *sizep,
+    struct proc *p)
+{
+	struct kinfo_file *kf;
+	struct file *fp;
+	struct proc *q;
+	size_t buflen, elem_size, elem_count, outsize;
+	char *dp = where;
+	int arg, error = 0, show_pointers;
+	size_t needed = 0;
+	u_int op;
+
+	if (namelen != 4)
+		return (namelen > 4 ? ENOTDIR : EINVAL);
+	if (name[2] < 1 || (size_t)name[2] > sizeof(*kf))
+		return (EINVAL);
+	buflen = where != NULL ? *sizep : 0;
+	op = name[0];
+	arg = name[1];
+	elem_size = name[2];
+	elem_count = name[3];
+	outsize = MIN(sizeof(*kf), elem_size);
+	show_pointers = suser(p) == 0;
+	kf = malloc(sizeof(*kf), M_TEMP, M_WAITOK);
+
+#define FILLIT(fp, fdp, i, owner) do {					\
+	if (buflen >= elem_size && elem_count > 0) {			\
+		fill_file(kf, fp, fdp, i, owner, p, show_pointers);	\
+		error = copyout(kf, dp, outsize);			\
+		if (error)						\
+			break;						\
+		dp += elem_size;					\
+		buflen -= elem_size;					\
+		elem_count--;						\
+	}								\
+	needed += elem_size;						\
+} while (0)
+
+	switch (op) {
+	case KERN_FILE_BYFILE:
+		LIST_FOREACH(fp, &filehead, f_list) {
+			if (fp->f_iflags & FIF_LARVAL)
+				continue;
+			if (arg != 0 && fp->f_type != arg)
+				continue;
+			FILLIT(fp, NULL, -1, NULL);
+			if (error)
+				break;
+		}
+		break;
+	case KERN_FILE_BYPID:
+	case KERN_FILE_BYUID:
+		LIST_FOREACH(q, &allproc, p_list) {
+			struct filedesc *fdp = q->p_fd;
+
+			if (q->p_stat == SIDL || q->p_stat == SZOMB ||
+			    fdp == NULL || (q->p_flag & P_SYSTEM))
+				continue;
+			if (op == KERN_FILE_BYPID && arg >= 0 &&
+			    q->p_pid != arg)
+				continue;
+			if (op == KERN_FILE_BYUID && arg >= 0 &&
+			    q->p_ucred->cr_uid != (uid_t)arg)
+				continue;
+			for (int i = 0; i <= fdp->fd_lastfile; i++) {
+				if ((fp = fd_getfile(fdp, i)) == NULL)
+					continue;
+				FILLIT(fp, fdp, i, q);
+				if (error)
+					break;
+			}
+			if (error)
+				break;
+		}
+		break;
+	default:
+		error = EINVAL;
+	}
+	free(kf, M_TEMP, sizeof(*kf));
+	if (!error) {
+		if (where == NULL)
+			needed += KERN_FILESLOP * elem_size;
+		else if (*sizep < needed)
+			error = ENOMEM;
+		*sizep = needed;
+	}
+	return (error);
+#undef FILLIT
 }

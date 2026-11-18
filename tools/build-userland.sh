@@ -13,6 +13,7 @@ $B lib gnu/lib/libcompiler_rt -D BUILD_CLANG=yes
 tools/build-csu.sh
 for l in libutil libm libz libkvm; do $B lib lib/$l; done
 $B lib lib/librthread	# libpthread.a
+tools/build-tls.sh	# libcrypto/libssl/libtls: nc(1) links them
 # curses, with common terminal descriptions compiled in (no terminfo db)
 $B lib lib/libcurses
 G=obj/build/libcurses/gen
@@ -33,11 +34,12 @@ ln -sf ksh $R/bin/sh
 
 BIN="cat chmod cp date dd df echo expr hostname kill ln ls md5 mkdir mv pax ps pwd
     rm rmdir sleep stty sync test"
-SBIN="dmesg reboot mount umount disklabel fdisk newfs fsck fsck_ffs mount_ffs dumpfs"
-USBIN="pwd_mkdb"
+SBIN="dmesg reboot mount umount disklabel fdisk newfs fsck fsck_ffs mount_ffs dumpfs
+    ping ifconfig route"
+USBIN="pwd_mkdb arp"
 UBIN="login su w mg top tput basename cmp compress cut diff dirname du env false find grep head hexdump id
     nice printf readlink sed seq sort stat tail tee time touch tr true
-    uname uniq uudecode uuencode wc which xargs yes"
+    uname uniq uudecode uuencode wc which xargs yes netstat nc"
 fail=""
 for p in $BIN; do $B prog bin/$p --out $R/bin/$p >/dev/null 2>&1 || fail="$fail bin/$p"; done
 for p in $SBIN; do $B prog sbin/$p --out $R/sbin/$p >/dev/null 2>&1 || fail="$fail sbin/$p"; done
@@ -71,6 +73,13 @@ if [ -n "$MT" ]; then
 else
 	fail="$fail mtools(no source in ../ext)"
 fi
+# network tests (tests/net) and the databases netstat/nc look names up in
+mkdir -p $R/usr/tests/net
+for t in tests/net/*.c; do
+	tools/xcc -O2 -Wall -o $R/usr/tests/net/$(basename $t .c) $t || fail="$fail $t"
+done
+cp ../src/etc/protocols ../src/etc/services $R/etc/
+printf '127.0.0.1\tlocalhost\n::1\t\tlocalhost\n' > $R/etc/hosts
 cp etc/rc etc/profile etc/master.passwd etc/group etc/login.conf etc/shells $R/etc/
 chmod 600 $R/etc/master.passwd
 install -m 755 etc/verify.sh $R/usr/sbin/unoq-verify

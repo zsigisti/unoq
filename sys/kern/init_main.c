@@ -296,12 +296,18 @@ main(void)
 	 * wedge the board; disks must exist before the root is mounted */
 	intr_enable();
 	led_rgb(0, 1, 0);	/* green: scheduler reached */
+	/* wave1-net: the network stack and its NIC drivers need timeouts
+	 * and task queues, so these start before the deferred drivers */
+	timeout_startup();
+	taskq_init();
+	{
+		extern void net_init(void);
+		net_init();
+	}
 	autoconf_deferred();
 	vfs_init_root();
 	disk_mknodes();
 	syncer_start();
-	timeout_startup();
-	taskq_init();
 	if (cmdline_get("selftest")) {
 		extern void selftest_start(void);
 		selftest_start();
