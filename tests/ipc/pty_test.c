@@ -13,6 +13,12 @@
 #include "tutil.h"
 
 static char buf[16384];
+
+static void
+writes(int fd, const char *s)
+{
+	write(fd, s, strlen(s));
+}
 static int repfd = -1;
 
 static void
@@ -41,10 +47,10 @@ test_shell(void)
 		_exit(127);
 	}
 	close(s);
-	write(m, "test -t 0 && echo hel''lo-$((6*7))\n", 34);
+	writes(m, "test -t 0 && echo hel''lo-$((6*7))\n");
 	CHECK("shell output via master", expect(m, "hello-42", 5000, buf,
 	    sizeof(buf)));
-	write(m, "exit 3\n", 7);
+	writes(m, "exit 3\n");
 	waitpid(pid, &st, 0);
 	CHECK("shell exit status", WIFEXITED(st) && WEXITSTATUS(st) == 3);
 	close(m);
@@ -83,10 +89,10 @@ test_signals(void)
 	close(p[1]);
 	CHECK("child took the slave as ctty", expect(p[0], "READY", 5000, buf,
 	    sizeof(buf)) && strstr(buf, "FG") && !strstr(buf, "NOCTTY"));
-	write(m, "\003", 1);
+	writes(m, "\003");
 	CHECK("^C -> SIGINT to foreground group", expect(p[0], "INT", 3000,
 	    buf, sizeof(buf)));
-	write(m, "\032", 1);
+	writes(m, "\032");
 	CHECK("^Z -> SIGTSTP to foreground group", expect(p[0], "TSTP", 3000,
 	    buf, sizeof(buf)));
 	ioctl(m, TIOCSWINSZ, &ws);
@@ -94,7 +100,7 @@ test_signals(void)
 	    buf, sizeof(buf)));
 	CHECK("TIOCGWINSZ on slave sees it", ioctl(s, TIOCGWINSZ, &ws2) == 0 &&
 	    ws2.ws_row == 40 && ws2.ws_col == 100);
-	write(m, "\034", 1);	/* ^\ = SIGQUIT, not caught: kills it */
+	writes(m, "\034");	/* ^\ = SIGQUIT, not caught: kills it */
 	pid_t r = 0;
 	for (long t = now_ms(); r == 0 && now_ms() - t < 3000; usleep(10000))
 		r = waitpid(pid, &st, WNOHANG);
@@ -169,22 +175,22 @@ test_ksh_jobs(void)
 	close(s);
 	expect(m, "ksh$ ", 5000, buf, sizeof(buf));
 	t0 = now_ms();
-	write(m, "sleep 30\n", 9);
+	writes(m, "sleep 30\n");
 	usleep(500000);
-	write(m, "\003", 1);
-	write(m, "echo after-$((1+1))\n", 20);
+	writes(m, "\003");
+	writes(m, "echo after-$((1+1))\n");
 	CHECK("ksh: ^C interrupts a foreground job",
 	    expect(m, "after-2", 8000, buf, sizeof(buf)) &&
 	    now_ms() - t0 < 10000);
-	write(m, "sleep 31\n", 9);
+	writes(m, "sleep 31\n");
 	usleep(500000);
-	write(m, "\032", 1);
+	writes(m, "\032");
 	CHECK("ksh: ^Z suspends a foreground job",
 	    expect(m, "Suspended", 5000, buf, sizeof(buf)));
-	write(m, "jobs -l; echo jobs-$((2+2))\n", 28);
+	writes(m, "jobs -l; echo jobs-$((2+2))\n");
 	CHECK("ksh: jobs lists it", expect(m, "jobs-4", 5000, buf,
 	    sizeof(buf)) && strstr(buf, "sleep 31"));
-	write(m, "kill -9 %1; wait; exit 0\n", 25);
+	writes(m, "kill -9 %1; wait; exit 0\n");
 	waitpid(pid, &st, 0);
 	CHECK("ksh exits cleanly", WIFEXITED(st) && WEXITSTATUS(st) == 0);
 	close(m);
@@ -318,6 +324,7 @@ main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	signal(SIGPIPE, SIG_IGN);
+	alarm(240);		/* a hang is a failure, not a stuck console */
 	test_shell();
 	test_signals();
 	test_hangup();

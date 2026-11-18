@@ -39,6 +39,7 @@ struct vmspace {
 	vaddr_t		 vm_taddr;
 	size_t		 vm_rss;
 	u_int		 vm_gen;	/* bumped by map changes */
+	void		*vm_shm;	/* wave1-ipc: SysV shm attachments */
 };
 
 struct vmspace	*uvmspace_alloc(void);
