@@ -50,10 +50,16 @@ hardclock(struct trapframe *tf)
 	struct proc *p = curproc;
 
 	if (p && !(p->p_flag & P_SYSTEM)) {
-		if (TRAPF_USERMODE(tf))
+		/* the process total is shared by threads on other CPUs */
+		if (TRAPF_USERMODE(tf)) {
 			p->p_uticks++;
-		else
+			__atomic_fetch_add(&p->p_p->ps_uticks, 1,
+			    __ATOMIC_RELAXED);
+		} else {
 			p->p_sticks++;
+			__atomic_fetch_add(&p->p_p->ps_sticks, 1,
+			    __ATOMIC_RELAXED);
+		}
 	}
 	sched_tick();
 	if (cpu_number() == 0) {
@@ -93,32 +99,32 @@ tv2ticks(const struct timeval *tv)
 static void
 recompute_next(void)
 {
-	struct proc *p;
+	struct process *p;
 	uint64_t n = 0;
 
-	LIST_FOREACH(p, &allproc, p_list)
-		if (p->p_alarm_tick && (n == 0 || p->p_alarm_tick < n))
-			n = p->p_alarm_tick;
+	LIST_FOREACH(p, &allprocess, ps_list)
+		if (p->ps_alarm_tick && (n == 0 || p->ps_alarm_tick < n))
+			n = p->ps_alarm_tick;
 	next_alarm = n;
 }
 
 static void
 alarmd(void *arg)
 {
-	struct proc *p;
+	struct process *p;
 
 	KERNEL_LOCK();
 	for (;;) {
-		LIST_FOREACH(p, &allproc, p_list) {
-			if (!p->p_alarm_tick || p->p_alarm_tick > ticks)
+		LIST_FOREACH(p, &allprocess, ps_list) {
+			if (!p->ps_alarm_tick || p->ps_alarm_tick > ticks)
 				continue;
-			psignal(p, SIGALRM);
-			uint64_t iv = tv2ticks(&p->p_itimer.it_interval);
+			prsignal(p, SIGALRM);
+			uint64_t iv = tv2ticks(&p->ps_itimer.it_interval);
 			if (iv)
-				p->p_alarm_tick = ticks + iv;
+				p->ps_alarm_tick = ticks + iv;
 			else {
-				p->p_alarm_tick = 0;
-				timerclear(&p->p_itimer.it_value);
+				p->ps_alarm_tick = 0;
+				timerclear(&p->ps_itimer.it_value);
 			}
 		}
 		recompute_next();
@@ -148,7 +154,9 @@ sys_clock_gettime(SYSARGS)
 		break;
 	case CLOCK_PROCESS_CPUTIME_ID:
 	case CLOCK_THREAD_CPUTIME_ID: {
-		uint64_t t = p->p_uticks + p->p_sticks;
+		uint64_t t = (int)args[0] == CLOCK_THREAD_CPUTIME_ID ?
+		    p->p_uticks + p->p_sticks :
+		    p->p_p->ps_uticks + p->p_p->ps_sticks;
 		ts.tv_sec = t / hz;
 		ts.tv_nsec = (t % hz) * (1000000000 / hz);
 		break;
@@ -279,10 +287,10 @@ sys_nanosleep(SYSARGS)
 static void
 itimer_get(struct proc *p, struct itimerval *itv)
 {
-	*itv = p->p_itimer;
-	if (p->p_alarm_tick) {
-		uint64_t left = p->p_alarm_tick > ticks ?
-		    p->p_alarm_tick - ticks : 1;
+	*itv = p->p_p->ps_itimer;
+	if (p->p_p->ps_alarm_tick) {
+		uint64_t left = p->p_p->ps_alarm_tick > ticks ?
+		    p->p_p->ps_alarm_tick - ticks : 1;
 		itv->it_value.tv_sec = left / hz;
 		itv->it_value.tv_usec = (left % hz) * (1000000 / hz);
 	} else
@@ -325,13 +333,13 @@ sys_setitimer(SYSARGS)
 		    itv.it_interval.tv_usec < 0 ||
 		    itv.it_interval.tv_usec >= 1000000)
 			return EINVAL;
-		p->p_itimer = itv;
+		p->p_p->ps_itimer = itv;
 		if (timerisset(&itv.it_value)) {
-			p->p_alarm_tick = ticks + tv2ticks(&itv.it_value);
-			if (next_alarm == 0 || p->p_alarm_tick < next_alarm)
-				next_alarm = p->p_alarm_tick;
+			p->p_p->ps_alarm_tick = ticks + tv2ticks(&itv.it_value);
+			if (next_alarm == 0 || p->p_p->ps_alarm_tick < next_alarm)
+				next_alarm = p->p_p->ps_alarm_tick;
 		} else
-			p->p_alarm_tick = 0;
+			p->p_p->ps_alarm_tick = 0;
 	}
 	if (args[2])
 		return copyout(&old, (void *)args[2], sizeof(old));
@@ -347,7 +355,7 @@ sys_getrlimit(SYSARGS)
 
 	if (r < 0 || r >= RLIM_NLIMITS)
 		return EINVAL;
-	return copyout(&p->p_rlimit[r], (void *)args[1], sizeof(struct rlimit));
+	return copyout(&p->p_p->ps_rlimit[r], (void *)args[1], sizeof(struct rlimit));
 }
 
 int
@@ -362,9 +370,9 @@ sys_setrlimit(SYSARGS)
 		return err;
 	if (rl.rlim_cur > rl.rlim_max)
 		return EINVAL;
-	if (rl.rlim_max > p->p_rlimit[r].rlim_max && suser(p))
+	if (rl.rlim_max > p->p_p->ps_rlimit[r].rlim_max && suser(p))
 		return EPERM;
-	p->p_rlimit[r] = rl;
+	p->p_p->ps_rlimit[r] = rl;
 	return 0;
 }
 
@@ -377,13 +385,16 @@ sys_getrusage(SYSARGS)
 	memset(&ru, 0, sizeof(ru));
 	switch ((int)args[0]) {
 	case RUSAGE_SELF:
+		u = p->p_p->ps_uticks;
+		s = p->p_p->ps_sticks;
+		break;
 	case RUSAGE_THREAD:
 		u = p->p_uticks;
 		s = p->p_sticks;
 		break;
 	case RUSAGE_CHILDREN:
-		u = p->p_cuticks;
-		s = p->p_csticks;
+		u = p->p_p->ps_cuticks;
+		s = p->p_p->ps_csticks;
 		break;
 	default:
 		return EINVAL;
@@ -400,7 +411,7 @@ sys_getrusage(SYSARGS)
 int
 sys_getpriority(SYSARGS)
 {
-	retval[0] = p->p_nice;
+	retval[0] = p->p_p->ps_nice;
 	return 0;
 }
 
@@ -413,9 +424,9 @@ sys_setpriority(SYSARGS)
 		n = PRIO_MIN;
 	if (n > PRIO_MAX)
 		n = PRIO_MAX;
-	if (n < p->p_nice && suser(p))
+	if (n < p->p_p->ps_nice && suser(p))
 		return EACCES;
-	p->p_nice = n;
+	p->p_p->ps_nice = n;
 	return 0;
 }
 

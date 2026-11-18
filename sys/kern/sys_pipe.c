@@ -63,7 +63,7 @@ pipe_write(struct file *fp, struct uio *uio, int flags)
 
 	while (uio->uio_resid > 0) {
 		if (pp->readers == 0) {
-			psignal(curproc, SIGPIPE);
+			ptsignal(curproc, SIGPIPE, STHREAD);
 			return EPIPE;
 		}
 		size_t space = PIPE_SIZE - pp->len;

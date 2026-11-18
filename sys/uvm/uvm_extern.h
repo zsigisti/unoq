@@ -38,6 +38,7 @@ struct vmspace {
 	vaddr_t		 vm_dend;	/* current break */
 	vaddr_t		 vm_taddr;
 	size_t		 vm_rss;
+	u_int		 vm_gen;	/* bumped by map changes */
 };
 
 struct vmspace	*uvmspace_alloc(void);

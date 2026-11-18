@@ -116,6 +116,7 @@ uvm_unmap(struct vmspace *vm, vaddr_t s, vaddr_t e)
 		if (ent->e_end > s && ent->e_start < e &&
 		    (ent->e_flags & ME_IMMUTABLE))
 			return EPERM;
+	vm->vm_gen++;
 	clip(vm, s);
 	clip(vm, e);
 	for (ent = TAILQ_FIRST(&vm->vm_entries); ent; ent = next) {
@@ -215,6 +216,7 @@ uvm_protect(struct vmspace *vm, vaddr_t s, vaddr_t e, int prot)
 
 	s = trunc_page(s);
 	e = round_page(e);
+	vm->vm_gen++;
 	clip(vm, s);
 	clip(vm, e);
 	TAILQ_FOREACH(ent, &vm->vm_entries, e_list) {
@@ -293,12 +295,28 @@ uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
 		if (rel < e->e_filesz) {
 			size_t n = MIN((off_t)PAGE_SIZE, e->e_filesz - rel);
 			size_t resid;
-			int err = vn_rdwr(UIO_READ, e->e_vp,
+			struct vnode *vp = e->e_vp;
+			u_int gen = vm->vm_gen;
+			int err;
+
+			vref(vp);
+			err = vn_rdwr(UIO_READ, vp,
 			    (void *)PHYS_TO_DMAP(npa), n, e->e_off + rel,
 			    &resid);
+			vrele(vp);
 			if (err) {
 				uvm_page_free_pa(npa);
 				return err;
+			}
+			/*
+			 * The read may have slept, and another thread of the
+			 * process may have faulted the page in or changed the
+			 * map meanwhile: let the access retry.
+			 */
+			pte = pmap_pte(vm->vm_pmap, va);
+			if (vm->vm_gen != gen || (pte && (*pte & 1))) {
+				uvm_page_free_pa(npa);
+				return 0;
 			}
 		}
 	}

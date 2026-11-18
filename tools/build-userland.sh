@@ -12,6 +12,7 @@ $B lib lib/libc -D YP=no
 $B lib gnu/lib/libcompiler_rt -D BUILD_CLANG=yes
 tools/build-csu.sh
 for l in libutil libm libz libkvm; do $B lib lib/$l; done
+$B lib lib/librthread	# libpthread.a
 # curses, with common terminal descriptions compiled in (no terminfo db)
 $B lib lib/libcurses
 G=obj/build/libcurses/gen
@@ -52,6 +53,8 @@ $B prog usr.bin/less/less --out $R/usr/bin/less >/dev/null 2>&1 || fail="$fail l
 $B prog usr.bin/vi/build --out $R/usr/bin/vi >/dev/null 2>&1 || fail="$fail vi"
 ln -sf less $R/usr/bin/more; ln -sf vi $R/usr/bin/ex; ln -sf vi $R/usr/bin/view
 ln -sf tput $R/usr/bin/clear
+# kernel thread tests (tests/thr)
+tools/xcc -O2 -Wall -o $R/usr/bin/thrtest tests/thr/thrtest.c -lpthread || fail="$fail thrtest"
 # hassh64 (vendored from ~/projects/hassh): fast checksums, AES path on the A53
 tools/xcc -O3 -Wall -o $R/usr/bin/hassh64 userland/hassh64/hassh64.c || fail="$fail hassh64"
 # GNU mtools (../ext/mtools-*, signature-checked tarball): the EFI partition
