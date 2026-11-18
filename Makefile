@@ -36,6 +36,7 @@ $(OBJ)/sys/kern/subr_hash.c.o: KCFLAGS += -Isys/lib/hassh
 
 # wave1-net: the OpenBSD network stack, built against its compat layer
 NETCFLAGS = -include sys/sys/net_compat.h -idirafter sys/netcompat -ferror-limit=0 \
+	   -DQUEUE_MACRO_DEBUG \
 	   -Wno-unused-variable -Wno-unused-but-set-variable \
 	   -Wno-unused-function -Wno-missing-field-initializers \
 	   -Wno-pointer-sign -Wno-address-of-packed-member \
