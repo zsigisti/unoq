@@ -18,7 +18,8 @@ RAW=/dev/rsd0a		# root partition (read only here)
 ESP=/dev/rsd0i		# EFI partition: small, rarely written
 fails=0
 b() { $CON sh "$1" "${2:-300}"; }
-v() { b "$1" "${2:-300}" | tr -d '\r'; }
+# kernel messages share the console: keep them out of captured results
+v() { b "$1" "${2:-300}" | tr -d '\r' | grep -v '^sdhc0: '; }
 ok() { echo "PASS $*"; }
 bad() { echo "FAIL $*"; fails=$((fails + 1)); }
 

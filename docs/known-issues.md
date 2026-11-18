@@ -15,9 +15,11 @@ first within each section.
 - Verified on the board: ecm0 ping (2000 fast pings, 0 lost), 50 MB TCP
   each way with matching sha256 (host->board ~19 MB/s); pty/SysV/FIFO
   (FIFO also on FFS /home), thrtest on 4 CPUs, fdpass, tmux.
-- eMMC board test: ~1 GB read and 33 MB written by DMA, 64 writes
-  verified, injected error fell back to PIO. The script reported
-  `1 failed` but its output was garbled; which check failed is unknown.
+- eMMC board test passes: DMA 40 MB/s vs PIO 6.4 MB/s raw read; DMA
+  reads equal PIO reads (root + ESP), DMA writes read back by DMA and
+  PIO, injected error falls back to PIO with correct data. The earlier
+  `1 failed` was the test capturing the kernel's "sdhc0: injecting" line
+  from the shared console; tools/emmc-test.sh now filters sdhc0 lines.
 - Diagnostics added: giant-lock hang report (and reset after 15 s with
   panic=reboot), mutex spin report, loader log in \EFI\unoq\efiboot.log,
   loader claims /reserved-memory from UEFI.
