@@ -76,6 +76,7 @@ if [ -n "$MT" ]; then
 else
 	fail="$fail mtools(no source in ../ext)"
 fi
+tools/build-locale.sh $R || fail="$fail locale"
 tests/ipc/build.sh $R || fail="$fail tests/ipc"
 # network tests (tests/net) and the databases netstat/nc look names up in
 mkdir -p $R/usr/tests/net

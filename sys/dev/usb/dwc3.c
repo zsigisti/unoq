@@ -645,6 +645,8 @@ acm_kick_tx(struct dwc3 *sc)
 void	(*ecm_input)(const uint8_t *, size_t);	/* set by the network side;
 						   called with the controller
 						   lock held: copy and return */
+void	(*ecm_txspace)(void);			/* a transmit slot freed;
+						   interrupt context */
 int	ecm_up;					/* host has the link open */
 const uint8_t ecm_mac[6] = { 0x02, 0x00, 0x00, 0x55, 0x4e, 0x02 };
 
@@ -679,6 +681,8 @@ net_kick_tx(struct dwc3 *sc)
 	len = sc->net_txq[sc->net_txq_head].len;
 	memcpy(sc->net_tx, sc->net_txq[sc->net_txq_head].data, len);
 	sc->net_txq_head = (sc->net_txq_head + 1) % NET_TXQ;
+	if (ecm_txspace)
+		ecm_txspace();
 	sc->net_tx_zlp = (len % HS_BULK_MPS) == 0;
 	sc->net_tx_busy = 1;
 	dcache_wb_poc((vaddr_t)sc->net_tx, len);
@@ -722,7 +726,16 @@ net_set_alt(struct dwc3 *sc, int alt)
 		printf("dwc3: ECM link %s\n", alt == 1 ? "up" : "down");
 }
 
-/* Queue one Ethernet frame (14-byte header included) for the host. */
+int
+ecm_present(void)
+{
+	return sc0 != NULL;
+}
+
+/*
+ * Queue one Ethernet frame (14-byte header included) for the host.
+ * frame == NULL only reports whether there is room (ENOBUFS if not).
+ */
 int
 ecm_output(const void *frame, size_t len)
 {
@@ -737,6 +750,8 @@ ecm_output(const void *frame, size_t len)
 		err = ENETDOWN;
 	else if (n == sc->net_txq_head)
 		err = ENOBUFS;
+	else if (frame == NULL)
+		;
 	else {
 		sc->net_txq[sc->net_txq_tail].len = (uint16_t)len;
 		memcpy(sc->net_txq[sc->net_txq_tail].data, frame, len);
