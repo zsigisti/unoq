@@ -141,7 +141,7 @@ sys_obreak(SYSARGS)
 
 	if (nend < vm->vm_daddr)
 		return EINVAL;
-	if (nend - vm->vm_daddr > p->p_rlimit[RLIMIT_DATA].rlim_cur)
+	if (nend - vm->vm_daddr > p->p_p->ps_rlimit[RLIMIT_DATA].rlim_cur)
 		return ENOMEM;
 	if (nend > oend) {
 		vaddr_t va = oend;

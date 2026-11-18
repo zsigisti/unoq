@@ -6,6 +6,7 @@
 #include <sys/filedesc.h>
 #include <sys/vnode.h>
 #include <sys/lock.h>
+#include <sys/unistd.h>
 #include <machine/cpu.h>
 #include <uvm/uvm_extern.h>
 
@@ -13,12 +14,6 @@ int	sys_fork(struct proc *, uint64_t *, register_t *);
 int	sys_vfork(struct proc *, uint64_t *, register_t *);
 int	sys___tfork(struct proc *, uint64_t *, register_t *);
 
-/* OpenBSD <sys/proc.h> struct __tfork */
-struct __tfork {
-	void	*tf_tcb;
-	pid_t	*tf_tid;
-	void	*tf_stack;
-};
 
 /* First code a forked user thread runs (on its own kernel stack). */
 static void

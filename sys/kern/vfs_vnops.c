@@ -126,7 +126,7 @@ vn_open(struct proc *p, int dirfd, const char *path, int fmode, mode_t cmode,
 			}
 			memset(&va, 0xff, sizeof(va));
 			va.va_type = VREG;
-			va.va_mode = cmode & ~p->p_umask & ALLPERMS;
+			va.va_mode = cmode & ~p->p_p->ps_umask & ALLPERMS;
 			err = VOP(nd.ni_dvp, create)(nd.ni_dvp, &nd.ni_cnd, &va,
 			    &nd.ni_vp);
 			if (err) {

@@ -40,11 +40,13 @@ syscall(struct trapframe *tf)
 		args[i] = tf->tf_x[i + shift];
 
 	KERNEL_LOCK();
+	if (p->p_ucred != p->p_p->ps_ucred)
+		refreshcreds(p);	/* another thread changed them */
 	if (code < (uint64_t)nsysent) {
 		err = sysent[code](p, args, rval);
 		if (err == ENOSYS && strace_on)
 			printf("pid %d (%s): unimplemented syscall %s\n",
-			    p->p_pid, p->p_comm, syscallnames[code]);
+			    p->p_p->ps_pid, p->p_p->ps_comm, syscallnames[code]);
 	} else
 		err = ENOSYS;
 	KERNEL_UNLOCK();

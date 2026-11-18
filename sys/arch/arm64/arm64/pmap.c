@@ -9,6 +9,8 @@
 #include <sys/malloc.h>
 #include <machine/pmap.h>
 #include <machine/cpufunc.h>
+#include <machine/cpu.h>
+#include <sys/lock.h>
 #include <uvm/uvm_page.h>
 
 struct pmap	kernel_pmap;
@@ -264,6 +266,15 @@ pmap_enter(pmap_t pm, vaddr_t va, paddr_t pa, int prot, int flags)
 		e = (e & ~ATTR_AP_MASK) | ATTR_AP_URO | ATTR_SW_COW;
 	if (!(old & 1))
 		pm->pm_resident++;
+	else if ((old & ATTR_ADDR_MASK) != (e & ATTR_ADDR_MASK)) {
+		/*
+		 * Break before make: other threads of the process may be
+		 * using the old translation on other CPUs right now.
+		 */
+		*pte = 0;
+		dsb_ish();
+		pmap_tlb_flush_va(pm, va);
+	}
 	*pte = e;
 	dsb_ish();
 	if (old & 1)
@@ -323,21 +334,74 @@ pmap_tlb_flush_asid(pmap_t pm)
 	    :: "r"(arg) : "memory");
 }
 
+/*
+ * ASIDs are handed out per generation.  When they run out, a new
+ * generation starts with a full TLB flush; the pmaps live on other CPUs
+ * at that moment keep their ASIDs (reserved), because those CPUs keep
+ * running with them in TTBR0 and must not share them with a newcomer.
+ * Threads of one process run on several CPUs with the same ASID.
+ * asid_lock orders it all (callers may hold sched_lock).
+ */
+static struct spinlock asid_lock;
+
+static void
+asid_alloc(pmap_t pm)
+{
+	static uint8_t reserved[MAXASID];
+	struct cpu_info *ci;
+	pmap_t opm;
+
+	if (asid_next >= MAXASID) {
+		asid_gen++;
+		asid_next = 1;
+		memset(reserved, 0, sizeof(reserved));
+		for (int i = 0; i < ncpus; i++) {
+			ci = &cpu_info[i];
+			if (ci == curcpu() || (opm = ci->ci_curpm) == NULL)
+				continue;
+			opm->pm_asid_gen = asid_gen;
+			reserved[opm->pm_asid] = 1;
+		}
+		__asm volatile("dsb ishst; tlbi vmalle1is; dsb ish; isb"
+		    ::: "memory");
+		if (pm->pm_asid_gen == asid_gen)
+			return;		/* live elsewhere: kept its ASID */
+	}
+	while (reserved[asid_next] && asid_next < MAXASID - 1)
+		asid_next++;
+	pm->pm_asid = asid_next++;
+	pm->pm_asid_gen = asid_gen;
+}
+
 void
 pmap_activate(pmap_t pm)
 {
-	if (pm->pm_asid_gen != asid_gen) {
-		if (asid_next >= MAXASID) {
-			/* new generation: everyone gets a fresh ASID */
-			asid_gen++;
-			asid_next = 1;
-			__asm volatile("dsb ishst; tlbi vmalle1is; dsb ish; isb"
-			    ::: "memory");
-		}
-		pm->pm_asid = asid_next++;
-		pm->pm_asid_gen = asid_gen;
-	}
+	spin_lock(&asid_lock);
+	if (pm->pm_asid_gen != asid_gen)
+		asid_alloc(pm);
+	curcpu()->ci_curpm = pm;
 	WRITE_SPECIALREG(ttbr0_el1, pm->pm_l1pa | ((uint64_t)pm->pm_asid << 48));
 	WRITE_SPECIALREG(tcr_el1, READ_SPECIALREG(tcr_el1) & ~(1ULL << 7));
 	isb();
+	spin_unlock(&asid_lock);
+}
+
+/*
+ * No user address space on this CPU: EPD0 stops TTBR0 walks, so
+ * speculation cannot pull entries from tables that are being freed.
+ */
+void
+pmap_deactivate(void)
+{
+	struct cpu_info *ci = curcpu();
+
+	if (ci->ci_curpm == NULL &&
+	    (READ_SPECIALREG(tcr_el1) & (1ULL << 7)))
+		return;
+	spin_lock(&asid_lock);
+	ci->ci_curpm = NULL;
+	WRITE_SPECIALREG(tcr_el1, READ_SPECIALREG(tcr_el1) | (1ULL << 7));
+	WRITE_SPECIALREG(ttbr0_el1, 0);
+	isb();
+	spin_unlock(&asid_lock);
 }

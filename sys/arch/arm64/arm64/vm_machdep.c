@@ -25,10 +25,14 @@ cpu_switchto(struct proc *old, struct proc *new)
 	new->p_stat = SONPROC;
 	new->p_cpu = ci->ci_cpuid;
 	if (!(new->p_flag & P_SYSTEM)) {
-		pmap_activate(new->p_vmspace->vm_pmap);
+		if (new->p_vmspace)
+			pmap_activate(new->p_vmspace->vm_pmap);
+		else
+			pmap_deactivate();	/* exiting, space gone */
 		fpu_load(&new->p_pcb.pcb_fp);
 		WRITE_SPECIALREG(tpidr_el0, new->p_tcb);
-	}
+	} else
+		pmap_deactivate();
 	if (old)
 		switch_stack(&old->p_pcb.pcb_sp, new->p_pcb.pcb_sp);
 	else {
@@ -98,4 +102,11 @@ cpu_exec_setregs(struct proc *p, vaddr_t entry, vaddr_t sp)
 	tf->tf_spsr = PSR_M_EL0t;
 	p->p_tcb = 0;
 	WRITE_SPECIALREG(tpidr_el0, 0);
+}
+
+/* The current thread is done with user space (exit). */
+void
+cpu_user_detach(void)
+{
+	pmap_deactivate();
 }

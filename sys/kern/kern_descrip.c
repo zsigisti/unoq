@@ -108,7 +108,7 @@ int
 fdalloc(struct proc *p, int want, int *result)
 {
 	struct filedesc *fdp = p->p_fd;
-	int lim = (int)MIN(p->p_rlimit[RLIMIT_NOFILE].rlim_cur, 4096);
+	int lim = (int)MIN(p->p_p->ps_rlimit[RLIMIT_NOFILE].rlim_cur, 4096);
 
 	for (int i = want; i < lim; i++) {
 		if (i >= fdp->fd_nfiles)
@@ -173,7 +173,7 @@ fd_dup(struct proc *p, int old, int new, int flags, int dup2, int *result)
 	if (fp == NULL)
 		return EBADF;
 	if (dup2) {
-		if (new < 0 || new >= (int)MIN(p->p_rlimit[RLIMIT_NOFILE].rlim_cur,
+		if (new < 0 || new >= (int)MIN(p->p_p->ps_rlimit[RLIMIT_NOFILE].rlim_cur,
 		    4096))
 			return EBADF;
 		if (new == old) {

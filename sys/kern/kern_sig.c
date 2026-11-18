@@ -46,10 +46,8 @@ static const int sigprop[NSIG] = {
 			 sigmask(SIGTTIN) | sigmask(SIGTTOU))
 
 void
-siginit(struct proc *p)
+siginit(struct sigacts *ps)
 {
-	struct sigacts *ps = p->p_sigacts;
-
 	memset(ps, 0, sizeof(*ps));
 	for (int i = 1; i < NSIG; i++)
 		if (sigprop[i] & SA_IGNORE && i != SIGCONT)
@@ -60,7 +58,8 @@ siginit(struct proc *p)
 void
 execsigs(struct proc *p)
 {
-	struct sigacts *ps = p->p_sigacts;
+	struct process *pr = p->p_p;
+	struct sigacts *ps = pr->ps_sigacts;
 
 	for (int i = 1; i < NSIG; i++) {
 		if (ps->ps_sigcatch & sigmask(i)) {
@@ -69,6 +68,7 @@ execsigs(struct proc *p)
 				if (i != SIGCONT)
 					ps->ps_sigignore |= sigmask(i);
 				p->p_siglist &= ~sigmask(i);
+				pr->ps_siglist &= ~sigmask(i);
 			}
 			ps->ps_sigact[i].sa_handler = SIG_DFL;
 		}
@@ -85,95 +85,231 @@ execsigs(struct proc *p)
 	p->p_sigstk.ss_sp = NULL;
 }
 
-void
-psignal_info(struct proc *p, int sig, siginfo_t *si)
+/* Pending for p: its own signals and the process's undirected ones. */
+static inline sigset_t
+sigpending_of(struct proc *p)
 {
+	return p->p_siglist | p->p_p->ps_siglist;
+}
+
+static void
+sigclear_all(struct process *pr, sigset_t mask)
+{
+	struct proc *q;
+
+	pr->ps_siglist &= ~mask;
+	TAILQ_FOREACH(q, &pr->ps_threads, p_thr_link)
+		q->p_siglist &= ~mask;
+}
+
+/*
+ * Thread to take a process-directed signal: one waiting for it in
+ * sigwait, else the hint (the sender, when it signals its own process),
+ * else any thread not blocking it.  NULL: all block it.
+ */
+static struct proc *
+sig_target(struct process *pr, struct proc *hint, int sig)
+{
+	sigset_t mask = sigmask(sig);
+	struct proc *q;
+
+	TAILQ_FOREACH(q, &pr->ps_threads, p_thr_link)
+		if (q->p_sigdivert & mask)
+			return q;
+	if (hint && hint->p_p == pr && !(hint->p_flag & P_WEXIT) &&
+	    !(hint->p_sigmask & mask))
+		return hint;
+	TAILQ_FOREACH(q, &pr->ps_threads, p_thr_link)
+		if (!(q->p_sigmask & mask))
+			return q;
+	return NULL;
+}
+
+/* SIGCONT (or SIGKILL): let the threads of a stopped process run. */
+static void
+process_continue(struct process *pr)
+{
+	struct proc *q;
+
+	pr->ps_flags &= ~PS_STOPPED;
+	spin_lock(&sched_lock);
+	TAILQ_FOREACH(q, &pr->ps_threads, p_thr_link)
+		if (q->p_flag & P_SUSPSIG) {
+			q->p_flag &= ~P_SUSPSIG;
+			if (q->p_stat == SSTOP)
+				setrunnable_locked(q);
+		}
+	spin_unlock(&sched_lock);
+}
+
+/*
+ * Post sig to process pr.  type STHREAD: to thread p itself (thrkill,
+ * faults); SPROCESS: to a thread chosen by sig_target, p (may be NULL)
+ * being the preferred one.
+ */
+static void
+ptsignal_info(struct process *pr, struct proc *p, int sig, siginfo_t *si,
+    int type)
+{
+	struct sigacts *ps = pr->ps_sigacts;
+	struct proc *q;
 	int prop;
 	sigset_t mask;
+	siginfo_t *sip;
 
 	if (sig <= 0 || sig >= NSIG)
 		return;
-	if (p->p_stat == SZOMB || p->p_stat == SDEAD ||
-	    (p->p_flag & P_SYSTEM))
+	if (pr->ps_flags & (PS_ZOMBIE | PS_SYSTEM | PS_EXITING))
+		return;
+	if (type == STHREAD && (p == NULL || p->p_p != pr ||
+	    (p->p_flag & P_WEXIT)))
 		return;
 	prop = sigprop[sig];
 	mask = sigmask(sig);
 
 	if (prop & SA_CONT)
-		p->p_siglist &= ~STOPSIGMASK;
+		sigclear_all(pr, STOPSIGMASK);
 	if (prop & SA_STOP) {
-		p->p_siglist &= ~sigmask(SIGCONT);
+		sigclear_all(pr, sigmask(SIGCONT));
 		/* tty stops to an orphaned group are discarded */
-		if ((prop & SA_TTYSTOP) && p->p_pgrp &&
-		    p->p_pgrp->pg_jobc == 0 &&
-		    p->p_sigacts->ps_sigact[sig].sa_handler == SIG_DFL)
+		if ((prop & SA_TTYSTOP) && pr->ps_pgrp &&
+		    pr->ps_pgrp->pg_jobc == 0 &&
+		    ps->ps_sigact[sig].sa_handler == SIG_DFL)
 			return;
 	}
-
-	if ((p->p_sigacts->ps_sigignore & mask) && !(prop & SA_CONT))
+	if ((ps->ps_sigignore & mask) && !(prop & SA_CONT))
 		return;
-	if (!(p->p_sigacts->ps_sigignore & mask)) {
-		p->p_siglist |= mask;
-		if (si)
-			p->p_si[sig] = *si;
-		else {
-			memset(&p->p_si[sig], 0, sizeof(siginfo_t));
-			p->p_si[sig].si_signo = sig;
-			p->p_si[sig].si_code = SI_USER;
-		}
-	}
 
-	switch (p->p_stat) {
-	case SSTOP:
-		if (sig == SIGKILL) {
-			setrunnable(p);
-		} else if (prop & SA_CONT) {
-			p->p_flag |= P_CONTINUED;
-			wakeup(p->p_pptr);
-			if (p->p_sigacts->ps_sigact[sig].sa_handler == SIG_DFL)
-				p->p_siglist &= ~mask;
-			setrunnable(p);
+	if (prop & SA_CONT) {
+		if (pr->ps_flags & PS_STOPPED) {
+			pr->ps_flags |= PS_CONTINUED;
+			process_continue(pr);
+			/* job-control shells learn about it via WCONTINUED */
+			if (!(pr->ps_pptr->ps_sigacts->ps_flags & SAS_NOCLDSTOP))
+				prsignal(pr->ps_pptr, SIGCHLD);
+			wakeup(pr->ps_pptr);
 		}
-		break;
-	case SSLEEP:
-		if ((p->p_flag & P_SINTR) &&
-		    ((p->p_siglist & ~p->p_sigmask) || sig == SIGKILL)) {
-			spin_lock(&sched_lock);
-			unsleep(p);
-			spin_unlock(&sched_lock);
-		}
-		break;
-	case SONPROC:
-		/* running on another CPU: it checks at userret */
-		break;
-	default:
-		break;
+		/* default SIGCONT: continuing was all there was to do */
+		if ((ps->ps_sigignore & mask) ||
+		    ps->ps_sigact[sig].sa_handler == SIG_DFL)
+			return;
 	}
+	if (sig == SIGKILL && (pr->ps_flags & PS_STOPPED))
+		process_continue(pr);
+
+	q = type == STHREAD ? p : sig_target(pr, p, sig);
+	if (q == NULL) {
+		pr->ps_siglist |= mask;
+		sip = &pr->ps_si[sig];
+	} else {
+		q->p_siglist |= mask;
+		sip = &q->p_si[sig];
+	}
+	if (si)
+		*sip = *si;
+	else {
+		memset(sip, 0, sizeof(*sip));
+		sip->si_signo = sig;
+		sip->si_code = SI_USER;
+	}
+	if (q == NULL)
+		return;
+	if (q->p_sigdivert & mask)
+		wakeup(&q->p_sigdivert);
+
+	spin_lock(&sched_lock);
+	if (q->p_stat == SSLEEP && (q->p_flag & P_SINTR) &&
+	    (!(q->p_sigmask & mask) || sig == SIGKILL))
+		unsleep(q);
+	else if (q->p_stat == SONPROC && q != curproc)
+		sched_kick(q);		/* it checks at userret */
+	spin_unlock(&sched_lock);
+}
+
+void
+psignal_info(struct proc *p, int sig, siginfo_t *si)
+{
+	ptsignal_info(p->p_p, p, sig, si, SPROCESS);
+}
+
+void
+ptsignal(struct proc *p, int sig, int type)
+{
+	ptsignal_info(p->p_p, p, sig, NULL, type);
 }
 
 void
 psignal(struct proc *p, int sig)
 {
-	psignal_info(p, sig, NULL);
+	ptsignal_info(p->p_p, p, sig, NULL, SPROCESS);
 }
 
-static void
-proc_stop(struct proc *p, int sig)
+void
+prsignal(struct process *pr, int sig)
 {
+	ptsignal_info(pr, NULL, sig, NULL, SPROCESS);
+}
+
+/*
+ * Stop the calling thread for a job-control stop of its process.
+ * Returns with the giant lock held again after SIGCONT.
+ */
+static void
+thread_stop_self(struct proc *p)
+{
+	struct process *pr = p->p_p;
 	int depth;
 
-	p->p_xstat = sig;
-	p->p_flag &= ~P_WAITED;
-	if (!(p->p_pptr->p_sigacts->ps_flags & SAS_NOCLDSTOP))
-		psignal(p->p_pptr, SIGCHLD);
-	wakeup(p->p_pptr);
-	/* stopped before the giant lock goes, as in tsleep: no lost SIGCONT */
 	spin_lock(&sched_lock);
+	if (!(pr->ps_flags & PS_STOPPED)) {
+		spin_unlock(&sched_lock);
+		return;
+	}
+	/* stopped before the giant lock goes, as in tsleep: no lost SIGCONT */
+	p->p_flag |= P_SUSPSIG | P_WASSTOPPED;
 	p->p_stat = SSTOP;
 	depth = kernel_lock_release_all();
 	mi_switch();
 	spin_unlock(&sched_lock);
 	kernel_lock_reacquire(depth);
+	p->p_flag &= ~P_SUSPSIG;
+}
+
+/* Job-control stop of the whole process, by thread p taking signal sig. */
+static void
+proc_stop(struct proc *p, int sig)
+{
+	struct process *pr = p->p_p;
+	struct proc *q;
+
+	pr->ps_xstat = sig;
+	pr->ps_flags |= PS_STOPPED;
+	pr->ps_flags &= ~(PS_WAITED | PS_CONTINUED);
+	if (!(pr->ps_pptr->ps_sigacts->ps_flags & SAS_NOCLDSTOP))
+		prsignal(pr->ps_pptr, SIGCHLD);
+	wakeup(pr->ps_pptr);
+	spin_lock(&sched_lock);
+	TAILQ_FOREACH(q, &pr->ps_threads, p_thr_link) {
+		if (q == p)
+			continue;
+		if (q->p_stat == SSLEEP && (q->p_flag & P_SINTR)) {
+			/* stays on the sleep queue: no wakeup is lost */
+			q->p_stat = SSTOP;
+			q->p_flag |= P_SUSPSIG;
+		} else if (q->p_stat == SONPROC)
+			sched_kick(q);
+	}
+	spin_unlock(&sched_lock);
+	thread_stop_self(p);
+}
+
+/* At the kernel boundary: stop if the process was stopped meanwhile. */
+void
+proc_stop_check(struct proc *p)
+{
+	if ((p->p_p->ps_flags & PS_STOPPED) && !(p->p_flag & P_SYSTEM) &&
+	    !(sigpending_of(p) & sigmask(SIGKILL)))
+		thread_stop_self(p);
 }
 
 /*
@@ -183,36 +319,45 @@ proc_stop(struct proc *p, int sig)
 int
 cursig(struct proc *p)
 {
+	struct process *pr = p->p_p;
+	struct sigacts *ps = pr->ps_sigacts;
+
 	for (;;) {
-		sigset_t pend = p->p_siglist & ~p->p_sigmask;
+		sigset_t pend;
 		int sig, prop;
 
-		if (p->p_flag & P_PPWAIT)
+		proc_stop_check(p);
+		pend = sigpending_of(p) & ~p->p_sigmask;
+		if (pr->ps_flags & PS_PPWAIT)
 			pend &= ~STOPSIGMASK;
 		if (pend == 0)
 			return 0;
 		sig = __builtin_ffs(pend);
 		prop = sigprop[sig];
 
-		if (p->p_sigacts->ps_sigignore & sigmask(sig)) {
+		if (ps->ps_sigignore & sigmask(sig)) {
 			p->p_siglist &= ~sigmask(sig);
+			pr->ps_siglist &= ~sigmask(sig);
 			continue;
 		}
-		if (p->p_sigacts->ps_sigact[sig].sa_handler == SIG_DFL) {
-			if (p->p_pid <= 1 && sig != SIGKILL) {
+		if (ps->ps_sigact[sig].sa_handler == SIG_DFL) {
+			if (pr->ps_pid <= 1 && sig != SIGKILL) {
 				p->p_siglist &= ~sigmask(sig);	/* init */
+				pr->ps_siglist &= ~sigmask(sig);
 				continue;
 			}
 			if (prop & SA_STOP) {
 				p->p_siglist &= ~sigmask(sig);
-				if ((prop & SA_TTYSTOP) && p->p_pgrp &&
-				    p->p_pgrp->pg_jobc == 0)
+				pr->ps_siglist &= ~sigmask(sig);
+				if ((prop & SA_TTYSTOP) && pr->ps_pgrp &&
+				    pr->ps_pgrp->pg_jobc == 0)
 					continue;
 				proc_stop(p, sig);
 				continue;
 			}
 			if (prop & SA_IGNORE) {
 				p->p_siglist &= ~sigmask(sig);
+				pr->ps_siglist &= ~sigmask(sig);
 				continue;
 			}
 		}
@@ -226,15 +371,53 @@ issignal(struct proc *p)
 	return cursig(p);
 }
 
+/*
+ * Before and after an interruptible sleep: single-threading, a stop, or
+ * a signal to act on end it.  Having been stopped before the sleep also
+ * ends it (ERESTART): a wakeup may have come and gone meanwhile.
+ */
+int
+sleep_signal_check(struct proc *p)
+{
+	int err, sig;
+
+	if ((err = single_thread_check(p, 1)) != 0)
+		return err;
+	p->p_flag &= ~P_WASSTOPPED;
+	if ((sig = cursig(p)) != 0)
+		return (p->p_p->ps_sigacts->ps_sigact[sig].sa_flags &
+		    SA_RESTART) ? ERESTART : EINTR;
+	if (p->p_flag & P_WASSTOPPED) {
+		p->p_flag &= ~P_WASSTOPPED;
+		return ERESTART;
+	}
+	return single_thread_check(p, 1);
+}
+
+/* Take pending sig off p (or its process), returning its info. */
+static void
+sigtake(struct proc *p, int sig, siginfo_t *si)
+{
+	struct process *pr = p->p_p;
+
+	if (p->p_siglist & sigmask(sig)) {
+		*si = p->p_si[sig];
+		p->p_siglist &= ~sigmask(sig);
+	} else {
+		*si = pr->ps_si[sig];
+		pr->ps_siglist &= ~sigmask(sig);
+	}
+}
+
 void
 postsig(struct proc *p, int sig)
 {
-	struct sigacts *ps = p->p_sigacts;
+	struct sigacts *ps = p->p_p->ps_sigacts;
 	struct sigaction *sa = &ps->ps_sigact[sig];
-	siginfo_t si = p->p_si[sig];
+	siginfo_t si;
 	sigset_t returnmask;
 
-	p->p_siglist &= ~sigmask(sig);
+	sigtake(p, sig, &si);
 	if (sa->sa_handler == SIG_DFL)
 		sigexit(p, sig);
 	if (p->p_flag & P_SIGSUSPEND) {
@@ -261,16 +444,18 @@ sigexit(struct proc *p, int sig)
 	int core = (sigprop[sig] & SA_CORE) ? WCOREFLAG : 0;
 
 	if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL)
-		printf("pid %d (%s): signal %d\n", p->p_pid, p->p_comm, sig);
+		printf("pid %d (%s): signal %d\n", p->p_p->ps_pid,
+		    p->p_p->ps_comm, sig);
 	(void)core;	/* no core dumps (yet) */
-	exit1(p, W_EXITCODE(0, sig));
+	exit1(p, W_EXITCODE(0, sig), EXIT_NORMAL);
 }
 
-/* Synchronous fault in user mode. */
+/* Synchronous fault in user mode: to the faulting thread. */
 void
 trapsignal_fault(struct trapframe *tf, int sig, int code)
 {
 	struct proc *p = curproc;
+	struct sigacts *ps = p->p_p->ps_sigacts;
 	siginfo_t si;
 
 	memset(&si, 0, sizeof(si));
@@ -279,31 +464,39 @@ trapsignal_fault(struct trapframe *tf, int sig, int code)
 	si.si_addr = (void *)tf->tf_far;
 	KERNEL_LOCK();
 	if ((p->p_sigmask & sigmask(sig)) ||
-	    (p->p_sigacts->ps_sigignore & sigmask(sig)) ||
-	    p->p_sigacts->ps_sigact[sig].sa_handler == SIG_DFL) {
+	    (ps->ps_sigignore & sigmask(sig)) ||
+	    ps->ps_sigact[sig].sa_handler == SIG_DFL) {
 		/* cannot be handled: unblock and kill */
 		p->p_sigmask &= ~sigmask(sig);
-		p->p_sigacts->ps_sigignore &= ~sigmask(sig);
-		p->p_sigacts->ps_sigact[sig].sa_handler = SIG_DFL;
+		ps->ps_sigignore &= ~sigmask(sig);
+		ps->ps_sigact[sig].sa_handler = SIG_DFL;
 	}
-	psignal_info(p, sig, &si);
+	ptsignal_info(p->p_p, p, sig, &si, STHREAD);
 	KERNEL_UNLOCK();
 }
 
-/* Return to user mode: deliver signals, honour reschedule requests. */
+/*
+ * Return to user mode: honour reschedule requests, single-threading,
+ * job-control stops and signals.
+ */
 void
 userret(struct trapframe *tf)
 {
 	struct proc *p = curproc;
+	struct process *pr = p->p_p;
 	int sig;
 
 	(void)tf;
 	if (curcpu()->ci_want_resched)
 		yield();
-	if (p->p_siglist & ~p->p_sigmask) {
+	if (pr->ps_single != NULL || (pr->ps_flags & PS_STOPPED) ||
+	    (sigpending_of(p) & ~p->p_sigmask)) {
 		KERNEL_LOCK();
-		while ((sig = cursig(p)) != 0)
-			postsig(p, sig);
+		do {
+			single_thread_check(p, 0);
+			while ((sig = cursig(p)) != 0)
+				postsig(p, sig);
+		} while (pr->ps_single != NULL && pr->ps_single != p);
 		KERNEL_UNLOCK();
 	}
 }
@@ -316,7 +509,7 @@ sys_sigaction(struct proc *p, uint64_t *args, register_t *retval)
 	int sig = (int)args[0];
 	const struct sigaction *nsa = (const void *)args[1];
 	struct sigaction *osa = (void *)args[2];
-	struct sigacts *ps = p->p_sigacts;
+	struct sigacts *ps = p->p_p->ps_sigacts;
 	struct sigaction sa;
 	sigset_t bit;
 	int err;
@@ -373,7 +566,7 @@ sys_sigaction(struct proc *p, uint64_t *args, register_t *retval)
 	}
 	if (sa.sa_handler == SIG_IGN ||
 	    (sa.sa_handler == SIG_DFL && (sigprop[sig] & SA_IGNORE))) {
-		p->p_siglist &= ~bit;
+		sigclear_all(p->p_p, bit);
 		if (sig != SIGCONT || sa.sa_handler == SIG_IGN)
 			ps->ps_sigignore |= bit;
 		ps->ps_sigcatch &= ~bit;
@@ -413,19 +606,34 @@ sys_sigprocmask(struct proc *p, uint64_t *args, register_t *retval)
 int
 sys_sigpending(struct proc *p, uint64_t *args, register_t *retval)
 {
-	retval[0] = p->p_siglist;
+	retval[0] = sigpending_of(p);
 	return 0;
 }
 
 int
 sys_sigsuspend(struct proc *p, uint64_t *args, register_t *retval)
 {
+	int err;
+
 	p->p_oldmask = p->p_sigmask;
 	p->p_flag |= P_SIGSUSPEND;
 	p->p_sigmask = (sigset_t)args[0] & ~CANTMASK;
-	while (tsleep(&p->p_sigacts, PCATCH, "pause", 0) == 0)
-		;
-	/* postsig restores p_oldmask through the signal frame */
+	for (;;) {
+		err = tsleep(&p->p_oldmask, PCATCH, "pause", 0);
+		if (err == 0)
+			continue;
+		/* a stop and continue is not a reason to return */
+		if (err == ERESTART && !(sigpending_of(p) & ~p->p_sigmask) &&
+		    !(p->p_p->ps_single && p->p_p->ps_single != p))
+			continue;
+		break;
+	}
+	if (!(sigpending_of(p) & ~p->p_sigmask)) {
+		/* nothing to deliver (single-threading): undo the mask now */
+		p->p_sigmask = p->p_oldmask;
+		p->p_flag &= ~P_SIGSUSPEND;
+	}
+	/* otherwise postsig restores p_oldmask through the signal frame */
 	return EINTR;
 }
 
@@ -453,47 +661,55 @@ sys_sigaltstack(struct proc *p, uint64_t *args, register_t *retval)
 }
 
 static int
-cansignal(struct proc *p, struct proc *q, int sig)
+cansignal(struct proc *p, struct process *qr, int sig)
 {
-	struct ucred *a = p->p_ucred, *b = q->p_ucred;
+	struct ucred *a = p->p_ucred, *b = qr->ps_ucred;
+	struct process *pr = p->p_p;
 
 	if (a->cr_uid == 0)
 		return 1;
 	if (a->cr_ruid == b->cr_ruid || a->cr_uid == b->cr_ruid ||
 	    a->cr_ruid == b->cr_svuid || a->cr_uid == b->cr_svuid)
 		return 1;
-	if (sig == SIGCONT && p->p_pgrp && q->p_pgrp &&
-	    p->p_pgrp->pg_session == q->p_pgrp->pg_session)
+	if (sig == SIGCONT && pr->ps_pgrp && qr->ps_pgrp &&
+	    pr->ps_pgrp->pg_session == qr->ps_pgrp->pg_session)
 		return 1;
 	return 0;
+}
+
+/* kill() to a process: prefer the calling thread when it is ours. */
+static void
+killsig(struct proc *cp, struct process *pr, int sig)
+{
+	ptsignal_info(pr, pr == cp->p_p ? cp : NULL, sig, NULL, SPROCESS);
 }
 
 static int
 killpg1(struct proc *cp, int sig, int pgid, int all)
 {
-	struct proc *p;
+	struct process *pr;
 	int nfound = 0;
 
 	if (all) {
-		LIST_FOREACH(p, &allproc, p_list) {
-			if (p->p_pid <= 1 || (p->p_flag & P_SYSTEM) ||
-			    p == cp || !cansignal(cp, p, sig))
+		LIST_FOREACH(pr, &allprocess, ps_list) {
+			if (pr->ps_pid <= 1 || (pr->ps_flags & PS_SYSTEM) ||
+			    pr == cp->p_p || !cansignal(cp, pr, sig))
 				continue;
 			nfound++;
 			if (sig)
-				psignal(p, sig);
+				killsig(cp, pr, sig);
 		}
 	} else {
-		struct pgrp *pg = pgid == 0 ? cp->p_pgrp : pgfind(pgid);
+		struct pgrp *pg = pgid == 0 ? cp->p_p->ps_pgrp : pgfind(pgid);
 		if (pg == NULL)
 			return ESRCH;
-		LIST_FOREACH(p, &pg->pg_members, p_pglist) {
-			if (p->p_pid <= 1 || (p->p_flag & P_SYSTEM) ||
-			    !cansignal(cp, p, sig))
+		LIST_FOREACH(pr, &pg->pg_members, ps_pglist) {
+			if (pr->ps_pid <= 1 || (pr->ps_flags & PS_SYSTEM) ||
+			    !cansignal(cp, pr, sig))
 				continue;
 			nfound++;
 			if (sig)
-				psignal(p, sig);
+				killsig(cp, pr, sig);
 		}
 	}
 	return nfound ? 0 : ESRCH;
@@ -503,17 +719,17 @@ int
 sys_kill(struct proc *cp, uint64_t *args, register_t *retval)
 {
 	int pid = (int)args[0], sig = (int)args[1];
-	struct proc *p;
+	struct process *pr;
 
 	if (sig < 0 || sig >= NSIG)
 		return EINVAL;
 	if (pid > 0) {
-		if ((p = pfind(pid)) == NULL)
+		if ((pr = prfind(pid)) == NULL)
 			return ESRCH;
-		if (!cansignal(cp, p, sig))
+		if (!cansignal(cp, pr, sig))
 			return EPERM;
 		if (sig)
-			psignal(p, sig);
+			killsig(cp, pr, sig);
 		return 0;
 	}
 	if (pid == -1)
@@ -521,17 +737,84 @@ sys_kill(struct proc *cp, uint64_t *args, register_t *retval)
 	return killpg1(cp, sig, -pid, 0);
 }
 
-/* OpenBSD thrkill(tid, sig, tcb): single-threaded, so tid 0/self only. */
+/*
+ * thrkill(tid, sig, tcb): to one thread of the caller's process; tid 0
+ * is the caller.  A non-NULL tcb must match the target's (pthread_kill
+ * guards against a recycled tid with it).
+ */
 int
 sys_thrkill(struct proc *p, uint64_t *args, register_t *retval)
 {
-	int tid = (int)args[0], sig = (int)args[1];
+	pid_t tid = (pid_t)args[0];
+	int sig = (int)args[1];
+	uint64_t tcb = args[2];
+	struct proc *q;
 
 	if (sig < 0 || sig >= NSIG)
 		return EINVAL;
-	if (tid != 0 && tid != p->p_pid + 100000)
+	if (tid == 0)
+		q = p;
+	else if ((q = tfind(tid)) == NULL || q->p_p != p->p_p ||
+	    (q->p_flag & P_WEXIT))
+		return ESRCH;
+	if (tcb != 0 && tcb != q->p_tcb)
 		return ESRCH;
 	if (sig)
-		psignal(p, sig);
+		ptsignal(q, sig, STHREAD);
 	return 0;
+}
+
+/*
+ * __thrsigdivert(set, info, timeout): sigwait.  The signals in set are
+ * blocked; a pending one is taken at once, otherwise we wait with
+ * p_sigdivert set so that ptsignal hands the next one to us.
+ */
+int
+sys___thrsigdivert(struct proc *p, uint64_t *args, register_t *retval)
+{
+	sigset_t mask = (sigset_t)args[0] & ~CANTMASK;
+	siginfo_t *uinfo = (siginfo_t *)args[1];
+	const struct timespec *uts = (const struct timespec *)args[2];
+	uint64_t deadline = 0, now;
+	struct timespec ts;
+	siginfo_t si;
+	sigset_t pend;
+	int err, sig;
+
+	if (uts != NULL) {
+		if ((err = copyin(uts, &ts, sizeof(ts))) != 0)
+			return err;
+		if (ts.tv_sec < 0 || ts.tv_nsec < 0 ||
+		    ts.tv_nsec >= 1000000000)
+			return EINVAL;
+		deadline = nsecuptime() + (uint64_t)ts.tv_sec * 1000000000ULL +
+		    ts.tv_nsec;
+	}
+	for (;;) {
+		pend = sigpending_of(p) & mask;
+		if (pend) {
+			sig = __builtin_ffs(pend);
+			sigtake(p, sig, &si);
+			if (uinfo && (err = copyout(&si, uinfo, sizeof(si))))
+				return err;
+			retval[0] = sig;
+			return 0;
+		}
+		if (uts != NULL) {
+			now = nsecuptime();
+			if (now >= deadline)
+				return EAGAIN;
+		}
+		p->p_sigdivert = mask;
+		err = tsleep_nsec(&p->p_sigdivert, PCATCH, "sigwait",
+		    uts ? deadline - now : 0);
+		p->p_sigdivert = 0;
+		if (err == EWOULDBLOCK)
+			continue;	/* rechecks, then EAGAIN */
+		if (err) {
+			if (sigpending_of(p) & mask)
+				continue;
+			return err == ERESTART ? EINTR : err;
+		}
+	}
 }

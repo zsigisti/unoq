@@ -198,9 +198,9 @@ static const struct cdevsw cons_sw = {
 static struct tty *
 ctty(struct proc *p)
 {
-	if (!(p->p_flag & P_CONTROLT) || p->p_pgrp == NULL)
+	if (!(p->p_p->ps_flags & PS_CONTROLT) || p->p_p->ps_pgrp == NULL)
 		return NULL;
-	return p->p_pgrp->pg_session->s_ttyp;
+	return p->p_p->ps_pgrp->pg_session->s_ttyp;
 }
 
 static int
