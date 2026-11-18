@@ -181,7 +181,8 @@ extern struct rwlock netlock;
 extern int splassert_ctl;
 void	splassert_fail(int, int, const char *);
 extern int pdevinit_done;
-#define _Q_INVALID	((void *)-1)
+/* -DQUEUE_MACRO_DEBUG: removed entries are poisoned, as DIAGNOSTIC
+ * kernels do; OpenBSD asserts that and our KASSERT is always on */
 
 /* giant lock; unoq has no MP-safe paths, everything runs under it */
 #define KERNEL_ASSERT_LOCKED()	KASSERT(KERNEL_LOCKED())
