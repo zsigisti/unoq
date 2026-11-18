@@ -70,7 +70,8 @@ msgbuf_persist(paddr_t pa, size_t len)
 {
 	struct pram_hdr *h = (struct pram_hdr *)PHYS_TO_DMAP(pa);
 	uint32_t cap = (uint32_t)(len - sizeof(*h));
-	char saved[sizeof(early_buf)];
+	/* static: the 16 KiB boot stack cannot hold a copy of early_buf */
+	static char saved[sizeof(early_buf)];
 	size_t n = msgbuf_read(saved, 0, sizeof(saved));
 	uint64_t s = intr_disable();
 

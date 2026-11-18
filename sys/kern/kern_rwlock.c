@@ -24,19 +24,44 @@ _mtx_init(struct mutex *m, int ipl)
 	m->mtx_lock.locked = 0;
 	m->mtx_lock.owner = -1;
 	m->mtx_name = NULL;
+	m->mtx_caller = NULL;
 }
 
+/*
+ * spin_lock() with a report: a mutex is only held for short stretches,
+ * so ~1 s of spinning means a lock-order or lost-unlock bug.
+ */
 void
 mtx_enter(struct mutex *m)
 {
-	KASSERT(!spin_held(&m->mtx_lock));	/* not recursive */
-	spin_lock(&m->mtx_lock);
+	struct spinlock *l = &m->mtx_lock;
+	uint64_t daif;
+	unsigned long n = 0;
+
+	KASSERT(!spin_held(l));		/* not recursive */
+	daif = intr_disable();
+	while (__atomic_exchange_n(&l->locked, 1, __ATOMIC_ACQUIRE)) {
+		while (l->locked) {
+			__asm volatile("yield");
+			if (++n == (1UL << 28))
+				printf("mtx: cpu%d spins on %p from %p; held by "
+				    "cpu%d, taken at %p\n", cpu_number(), m,
+				    __builtin_return_address(0), l->owner,
+				    m->mtx_caller);
+		}
+	}
+	l->saved_daif = daif;
+	l->owner = cpu_number();
+	m->mtx_caller = __builtin_return_address(0);
 }
 
 int
 mtx_enter_try(struct mutex *m)
 {
-	return spin_trylock(&m->mtx_lock);
+	if (!spin_trylock(&m->mtx_lock))
+		return 0;
+	m->mtx_caller = __builtin_return_address(0);
+	return 1;
 }
 
 void

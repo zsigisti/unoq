@@ -157,6 +157,15 @@ timeout_del_barrier(struct timeout *to)
 	return removed;
 }
 
+/* for the hang report: the callback softclock is running, or NULL */
+void *
+timeout_running_fn(void)
+{
+	struct timeout *to = tmo_running;
+
+	return to ? (void *)to->to_func : NULL;
+}
+
 /* hardclock, CPU 0, interrupt context */
 void
 timeout_hardclock_update(void)

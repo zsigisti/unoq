@@ -28,6 +28,55 @@ static TAILQ_HEAD(, proc) sleepq = TAILQ_HEAD_INITIALIZER(sleepq);
 static volatile uint32_t biglock;
 static int		 biglock_owner = -1;
 static int		 biglock_depth;
+static volatile unsigned long biglock_gen;	/* acquisitions, for the watch */
+
+/*
+ * Hang report, from hardclock on CPU 0: the giant lock held by the same
+ * CPU for 5 s means something spins with it.  Printed once per stretch.
+ */
+void
+biglock_watch(void)
+{
+	static unsigned long last = ~0UL;
+	static int reported;
+	static uint64_t since;
+	int o = biglock_owner;
+	unsigned long g = biglock_gen;
+
+	/* same acquisition still held: back-to-back syscalls do not count */
+	if (o < 0 || g != last) {
+		last = g;
+		since = ticks;
+		reported = 0;
+		return;
+	}
+	if (reported == 1 && ticks - since >= 15 * (uint64_t)hz &&
+	    cmdline_get("panic") && strcmp(cmdline_get("panic"), "reboot") == 0) {
+		reported = 2;
+		printf("hang: still held after 15 s, resetting (panic=reboot)\n");
+		cpu_reset();
+	}
+	if (reported || ticks - since < 5 * (uint64_t)hz)
+		return;
+	reported = 1;
+	printf("\nhang: giant lock held by cpu%d for 5 s (depth %d)\n", o,
+	    biglock_depth);
+	for (int i = 0; i < MAXCPUS; i++) {
+		struct proc *p = cpu_info[i].ci_curproc;
+
+		if (!(cpu_info[i].ci_flags & CPUF_PRESENT))
+			continue;
+		printf("hang: cpu%d: %s tid %d stat %d wmesg %s\n", i,
+		    p && p->p_p ? p->p_p->ps_comm : "-", p ? p->p_tid : -1,
+		    p ? (int)p->p_stat : -1,
+		    p && p->p_wmesg ? p->p_wmesg : "-");
+	}
+	{
+		void *timeout_running_fn(void), taskq_report(void);
+		printf("hang: softclock runs %p\n", timeout_running_fn());
+		taskq_report();
+	}
+}
 
 void
 KERNEL_LOCK(void)
@@ -43,6 +92,7 @@ KERNEL_LOCK(void)
 			__asm volatile("yield");
 	biglock_owner = me;
 	biglock_depth = 1;
+	biglock_gen++;
 }
 
 void

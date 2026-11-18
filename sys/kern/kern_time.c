@@ -65,6 +65,10 @@ hardclock(struct trapframe *tf)
 	if (cpu_number() == 0) {
 		rnd_tick();
 		dwc3_tick();
+		{
+			void biglock_watch(void);
+			biglock_watch();
+		}
 		if (ticks % hz == 0) {
 			qcwdt_pet();
 			led_tick();
