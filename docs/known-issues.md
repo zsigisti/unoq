@@ -80,7 +80,7 @@ first within each section.
 - Internet downloads on the board reach ~2-2.5 MB/s (HTTP, 45 ms path)
   while the PC gets 12.8 MB/s from the same server; the receive window
   does grow (~360 KB) and there are no long stalls. Not found yet.
-- No DHCP client, no sshd yet (net phases 4-5 in `docs/netport.md`).
+- No sshd yet (net phase 4 in `docs/netport.md`).
 - No sshd yet.
 - DHCP (2026-11-19, QEMU only so far): /etc/rc runs resolvd and
   dhcpleased and sets `inet autoconf` on ecm0/vio0. An interface without
