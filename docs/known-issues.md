@@ -70,13 +70,20 @@ first within each section.
   routing table 0 exists.
 - No sshd yet.
 - DHCP (2026-11-19, QEMU only so far): /etc/rc runs resolvd and
-  dhcpleased and sets `inet autoconf` on ecm0/vio0; an interface without
-  a lease after 5 s gets a fallback address (ecm0 10.0.0.2/24, vio0
-  10.0.2.15/24) and dhcpleased keeps trying. A lease that arrives later
-  is added next to the fallback address, which stays. Not run on the
-  board: ecm0 reports its link as always up (above), so dhcpleased sends
-  DISCOVERs into a closed link until the host opens it, and boot waits
-  the full 5 s whenever the host side has no DHCP server.
+  dhcpleased and sets `inet autoconf` on ecm0/vio0. An interface without
+  a lease after 5 s gets a fallback: ecm0 10.0.0.2/24 plus a default
+  route (priority 48) and `nameserver 10.0.0.1 # rc: fallback ecm0` in
+  resolv.conf; vio0 only 10.0.2.15/24. dhcpleased keeps trying. A later
+  lease is added next to the fallback, and its default route (priority
+  8) wins; the fallback address, route and resolv.conf line stay until
+  the next boot (rc removes stale `# rc: fallback` lines). With both
+  addresses in 10.0.0.0/24, locally started connections may use either
+  as source address. Relayed DHCP (unicast offers with giaddr, broadcast
+  flag unset, off-link server identifier, unicast renewal through the
+  gateway) is tested against tests/net/dhcprelay.py, not a real relay.
+  Not run on the board: ecm0 reports its link as always up (above), so
+  dhcpleased sends DISCOVERs into a closed link until the host opens it,
+  and boot waits the full 5 s whenever the host side has no DHCP server.
 - resolvd uses kevent(2) directly; it is linked with userland/kqshim, a
   poll(2)/fstat(2) emulation of kqueue. It sees /etc/resolv.conf being
   written or deleted within a second, but not renamed away (NOTE_RENAME).
@@ -86,8 +93,6 @@ first within each section.
   detaches its bpf descriptors are detached and wake with EIO instead of
   being revoked. pledge/unveil remain stubs, so dhcpleased and tcpdump
   run without their sandboxes (privilege drop to _dhcp/_tcpdump works).
-- The late-lease case (no DHCP at boot, a server appearing later) was not
-  tested; QEMU's user network can't switch its DHCP server on later.
 - Throughput in QEMU: ~52-59 MB/s guest->host, ~39 MB/s host->guest.
 
 ## IPC / tty
