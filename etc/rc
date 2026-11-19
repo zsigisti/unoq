@@ -68,14 +68,33 @@ umask 022
 # Network: DHCP through dhcpleased(8) on the board's USB Ethernet link
 # (ecm0) and QEMU's NIC (vio0); resolvd(8) writes /etc/resolv.conf from
 # the name servers it learns.  An interface with no lease after
-# $dhcp_wait seconds gets a fixed fallback address (ecm0: 10.0.0.2/24,
-# the host side being 10.0.0.1); dhcpleased keeps trying, and a later
-# lease is added next to it.
+# $dhcp_wait seconds gets a fixed fallback (net_fallback below) while
+# dhcpleased keeps trying; a later lease is added next to it and wins.
+#   ecm0: 10.0.0.2/24, default route and name server 10.0.0.1 (the PC
+#         side NATs 10.0.0.0/24 and runs a DNS forwarder)
+#   vio0: 10.0.2.15/24 only (QEMU user networking)
 dhcp_wait=5
+
+# net_fallback if addr [gateway [nameserver]]
+net_fallback() {
+	echo "rc: no DHCP lease on $1, using $2${3:+ via $3}"
+	ifconfig $1 inet $2
+	[ -n "$3" ] || return 0
+	# a worse priority than the static (8) one dhcpleased adds, so a
+	# lease that comes later takes over the default route
+	route -qn add -priority 48 default $3
+	# resolvd keeps lines it did not write, after its own
+	[ -n "$4" ] && echo "nameserver $4 # rc: fallback $1" >> /etc/resolv.conf
+	return 0
+}
+
 dhcp_ifs=
 for i in ecm0 vio0; do
 	ifconfig $i >/dev/null 2>&1 && dhcp_ifs="$dhcp_ifs $i"
 done
+# fallback name servers from the last boot (the root may be on disk)
+[ -f /etc/resolv.conf ] && grep -q '# rc: fallback' /etc/resolv.conf &&
+    sed -i '/# rc: fallback/d' /etc/resolv.conf
 if [ -n "$dhcp_ifs" ]; then
 	mkdir -p /var/db/dhcpleased /var/empty
 	[ -x /sbin/resolvd ] && resolvd
@@ -96,11 +115,9 @@ if [ -n "$dhcp_ifs" ]; then
 	done
 	for i in $pending; do
 		case $i in
-		ecm0)	a=10.0.0.2/24 ;;
-		vio0)	a=10.0.2.15/24 ;;	# QEMU user networking
+		ecm0)	net_fallback ecm0 10.0.0.2/24 10.0.0.1 10.0.0.1 ;;
+		vio0)	net_fallback vio0 10.0.2.15/24 ;;
 		esac
-		echo "rc: no DHCP lease on $i, using $a"
-		ifconfig $i inet $a
 	done
 fi
 
