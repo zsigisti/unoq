@@ -49,6 +49,8 @@
 #define CACHELINESIZE	64
 #define NMBCLUSTERS	(16 * 1024)	/* hard limit on 2 KiB clusters */
 #define MAXLOGNAME	32
+#define MAXTSLP		(UINT64_MAX - 1)	/* *sleep_nsec() longest */
+#define MALLOC_MAX	(65535 * PAGE_SIZE)	/* bpf: buffer size cap */
 #define hzto(tv)	tvtohz(tv)
 
 /* OpenBSD's min() is unsigned; unoq's param.h has an int one */
