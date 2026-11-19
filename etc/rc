@@ -18,6 +18,16 @@ if ifconfig ecm0 >/dev/null 2>&1; then
 	ifconfig ecm0 inet 10.0.0.2/24 up
 fi
 
+# The STM32 MCU: BOOT0 (gpio37) low so it runs its flashed app, not ST's
+# ROM bootloader, then one reset (NRST, gpio38, active low) to apply it.
+if [ -c /dev/gpio0 ] && [ -x /usr/sbin/gpioctl ]; then
+	gpioctl -q gpio0 37 set out; gpioctl -q gpio0 37 0
+	gpioctl -q gpio0 38 set out; gpioctl -q gpio0 38 0
+	sleep 1; gpioctl -q gpio0 38 1
+fi
+# programs installed by duo (the app platform) live here
+PATH=$PATH:/usr/local/bin
+
 # A root file system that was not unmounted cleanly is mounted
 # read-only by the kernel: repair it and boot again.
 set -- $(mount | grep ' on / ')
