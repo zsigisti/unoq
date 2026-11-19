@@ -240,7 +240,7 @@ struct dwc3 {
 	uint8_t		*net_rx, *net_tx, *net_ntf;
 	int		 net_rx_busy, net_tx_busy, net_tx_zlp;
 	uint32_t	 net_rx_req;
-#define NET_TXQ		16
+#define NET_TXQ		128
 	struct {
 		uint16_t len;
 		uint8_t	 data[1536];

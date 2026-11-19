@@ -70,6 +70,12 @@ first within each section.
   routing table 0 exists.
 - No DHCP client, no sshd yet (net phases 4-5 in `docs/netport.md`).
 - Throughput in QEMU: ~52-59 MB/s guest->host, ~39 MB/s host->guest.
+- Board over USB (ecm0, 2026-11-19): host->board 20 MB/s, board->host
+  14-19 MB/s (100 MB nc). Fixed: board->host was 1.3 MB/s because
+  poll(2) on a socket never got woken (TCP only wakes writers when
+  sb_notify() is true, which needs SB_WAIT or a kqueue knote; kqueue is
+  unported), so every full send buffer cost poll's 100 ms re-scan nap.
+  soo_poll now sets SB_WAIT on a buffer it found not ready.
 
 ## IPC / tty
 - FIFOs were tested on /tmp (tmpfs) only in this round, not on FFS.
