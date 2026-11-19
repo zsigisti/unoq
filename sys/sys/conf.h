@@ -16,6 +16,19 @@ struct cdevsw {
 	struct tty *(*d_tty)(dev_t);
 };
 
+/*
+ * Cloning devices (OpenBSD's D_CLONE, spec_open_clone()): after
+ * cdev_setclone(major), an open of the node gets a private vnode whose
+ * minor is (unit << CLONE_SHIFT), unit >= 1.
+ */
+#define CLONE_SHIFT	8
+#define CLONE_MAX	256	/* units per cloning major */
+struct vnode;
+void	cdev_setclone(int major);
+int	spec_isclone(struct vnode *);
+int	spec_open_clone(struct vnode *, int mode, struct proc *,
+	    struct vnode **);
+
 struct buf;
 struct bdevsw {
 	const char *d_name;
@@ -39,6 +52,7 @@ const struct bdevsw *bdevsw_lookup(dev_t);
 #define CDEV_RDISK	4	/* raw disks (rvd0a, rsd0c, ...) */
 #define CDEV_RTC	5	/* /dev/rtc: wall-clock offset of a read-only RTC */
 #define CDEV_QCUART	6	/* /dev/ttyQ<n>: GENI UARTs (MCU link, Bluetooth) */
+#define CDEV_BPF	7	/* /dev/bpf: packet filter, cloning (net/bpf.c) */
 /* wave1-ipc: pseudo-terminals (OpenBSD names, our own majors) */
 #define CDEV_PTS	13	/* /dev/ttyXX: pty slaves */
 #define CDEV_PTC	14	/* /dev/ptyXX: pty masters */
