@@ -72,4 +72,6 @@ pwd_mkdb -p /etc/master.passwd 2>/dev/null
 umask 022
 # vi(1) crash recovery area, as OpenBSD's rc creates it
 mkdir -p /tmp/vi.recover && chmod 1777 /tmp/vi.recover
+# the duo app chosen with "duo enable APP" (writes this script)
+[ -x /usr/local/duo/autostart ] && /usr/local/duo/autostart
 echo "rc: $(uname -sr) up, $(date)"
