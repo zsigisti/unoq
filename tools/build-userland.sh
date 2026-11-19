@@ -36,7 +36,7 @@ BIN="cat chmod cp date dd df echo expr hostname kill ln ls md5 mkdir mv pax ps p
     rm rmdir sleep stty sync test"
 SBIN="dmesg reboot mount umount disklabel fdisk newfs fsck fsck_ffs mount_ffs dumpfs
     mknod ping ifconfig route"
-USBIN="pwd_mkdb arp"
+USBIN="pwd_mkdb arp gpioctl"
 UBIN="login su w mg top tput basename cmp compress cut diff dirname du env false find grep head hexdump id
     nice printf readlink sed seq sort stat tail tee time touch tr true
     uname uniq uudecode uuencode wc which xargs yes

@@ -27,6 +27,8 @@ for f in endian.h fcntl.h syslog.h termios.h stdarg.h stdint.h varargs.h; do
 	ln -sf sys/$f "$INC/$f"
 done
 ln -sf machine/frame.h "$INC/frame.h"
+# unoq extensions to OpenBSD headers (GPIOPINBATCH)
+cp "$ROOT/sys/sys/gpio.h" "$INC/sys/gpio.h"
 # library headers
 cp "$SRC/lib/libutil/util.h" "$SRC/lib/libutil/imsg.h" "$INC/"
 cp "$SRC/lib/libevent/event.h" "$SRC/lib/libevent/evutil.h" "$INC/"
