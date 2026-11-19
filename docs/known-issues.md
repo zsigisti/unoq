@@ -29,10 +29,17 @@ first within each section.
 ## Hardware ports in progress
 - GENI UART (sys/dev/qcom/qcuart.c, port of OpenBSD qcuart + engine
   setup, QUP clocks in qcgcc.c, pinctrl in qctlmm.c): /dev/ttyQ1 = MCU
-  link (UART2), /dev/ttyQ2 = Bluetooth (UART3). The first board try
-  (2026-11-18) left the board off USB entirely, likely a bus stall on an
-  engine register; only a replug recovers. The driver now attaches only
-  with the boot option `qcuart` and prints each attach step.
+  link (UART2), /dev/ttyQ2 = Bluetooth (UART3). Verified on the board
+  2026-11-19 with the engine's internal loopback (boot option
+  `qcuart=loop`): 4 KB random data byte-identical at 115200 and 3000000.
+  Still opt-in (boot option `qcuart`, now set in the board's
+  loader/entries/unoq.conf). The very first try (2026-11-18) left the
+  board off USB; two later boots of the same code attached fine, cause
+  not found.
+- Bluetooth (WCN3988 on UART3) does not answer HCI Reset: it needs PMIC
+  rails L10/L13/L15/L22 (DT vddrf/vddxo/vddio/vddch0), which are voted
+  through the RPM (SMD-RPM regulators). No RPM driver yet; then QCA
+  rampatch/NVM download (firmware from linux-firmware qca/).
 
 ## Untested on the board
 - **ecm0 (USB Ethernet through the real stack).** `sys/net/if_ecm.c` is new

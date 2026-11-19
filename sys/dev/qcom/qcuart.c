@@ -64,6 +64,7 @@
 #define GENI_RX_PACKING_CFG0		0x284
 #define GENI_RX_PACKING_CFG1		0x288
 #define UART_RX_WORD_LEN		0x28c
+#define UART_LOOPBACK_CFG	0x22c
 #define UART_RX_STALE_CNT		0x294
 #define UART_TX_PARITY_CFG		0x2a4
 #define UART_RX_PARITY_CFG		0x2a8
@@ -396,6 +397,9 @@ qcuart_hwinit(struct qcuart_softc *sc)
 	/* interrupts on only once opened */
 	wr(sc, GENI_M_IRQ_EN, 0);
 	wr(sc, GENI_S_IRQ_EN, 0);
+	/* boot option qcuart=loop: TX->RX and RFR->CTS inside the engine */
+	if (strcmp(cmdline_get("qcuart"), "loop") == 0)
+		wr(sc, UART_LOOPBACK_CFG, 3);
 }
 
 static int
