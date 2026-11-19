@@ -326,12 +326,9 @@ main(void)
 	}
 	tty_kthread_start();
 	{
-		extern void ecm_probe_start(void), ecm_attach(void);
+		extern void ecm_attach(void);
 		extern int ecm_present(void);
-		/* the stack's ecm0, or the old standalone responder */
-		if (cmdline_get("netprobe"))
-			ecm_probe_start();
-		else if (ecm_present())
+		if (ecm_present())
 			ecm_attach();
 	}
 	time_init();

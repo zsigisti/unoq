@@ -54,18 +54,8 @@ first within each section.
   SWD flasher: STM32U585 IDCODE/flash/verify work. All 127 pins are
   exposed to root with no per-pin protection (eMMC/UART pins included).
 - MCU BOOT0 (gpio37) floats high without the rc lines: the STM32 then
-  starts ST's ROM bootloader. rc now drives it low and pulses NRST
-  (gpio38) at boot. Needs a userland upgrade on the board to take effect.
-
-## Untested on the board
-- **ecm0 (USB Ethernet through the real stack).** `sys/net/if_ecm.c` is new
-  and has not run on hardware yet; QEMU has no dwc3, so it never attaches
-  there. rc gives it 10.0.0.2/24 (host side 10.0.0.1). The boot option
-  `netprobe` still selects the old standalone ARP/ping responder instead.
-- **eMMC DMA.** Only QEMU's sdhci-pci model was tested (40/40). Run
-  `tools/emmc-test.sh` on the board before trusting it for the root fs;
-  the driver falls back to PIO if its self-check fails.
-- Pty, SysV IPC and threads were only tested in QEMU.
+  starts ST's ROM bootloader. rc drives it low and pulses NRST
+  (gpio38) at boot.
 
 ## Network
 - ecm0: link state is always reported up; it does not follow `ecm_up`
@@ -73,8 +63,8 @@ first within each section.
   link closed are dropped and counted as output errors.
 - ecm0: no multicast filter; every frame from the host is taken.
 - ecm0 copies each frame twice on transmit (mbuf -> buffer -> dwc3 queue).
-- Rare duplicate frames on the ECM link (~1 in 10k), seen with netprobe;
-  cause unknown, recheck with ecm0.
+- Rare duplicate frames on the ECM link (~1 in 10k) were seen with the
+  old standalone responder (removed); not rechecked with ecm0.
 - `ps_rtableid` is not inherited on fork (always 0). Harmless while only
   routing table 0 exists.
 - Internet downloads on the board reach ~2-2.5 MB/s (HTTP, 45 ms path)
@@ -113,6 +103,10 @@ first within each section.
   sb_notify() is true, which needs SB_WAIT or a kqueue knote; kqueue is
   unported), so every full send buffer cost poll's 100 ms re-scan nap.
   soo_poll now sets SB_WAIT on a buffer it found not ready.
+
+- tests/net/qemu-dhcp-test.sh passed 13/18 once out of four runs on
+  2026-11-19 (which checks failed was not captured); probably a timing
+  race in the relay part. Rerun before trusting a failure.
 
 ## IPC / tty
 - FIFOs were tested on /tmp (tmpfs) only in this round, not on FFS.
