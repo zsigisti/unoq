@@ -81,13 +81,30 @@ soo_poll(struct file *fp, int events, struct proc *p)
 		if (so->so_oobmark || (so->so_rcv.sb_state & SS_RCVATMARK))
 			revents |= events & (POLLPRI | POLLRDBAND);
 	}
+	/*
+	 * Not readable yet: mark the buffer waited-on so sb_notify() is
+	 * true and the protocol calls sorwakeup() (the old SB_SEL; with
+	 * kqueue unported the knote list that OpenBSD relies on is empty,
+	 * and poll fell back to its 100 ms re-scan nap).
+	 */
+	if ((events & (POLLIN | POLLRDNORM | POLLPRI | POLLRDBAND)) &&
+	    revents == 0)
+		so->so_rcv.sb_flags |= SB_WAIT;
 	mtx_leave(&so->so_rcv.sb_mtx);
 	/* POLLHUP and POLLOUT are mutually exclusive */
 	if (so->so_state & SS_ISDISCONNECTED)
 		revents |= POLLHUP;
 	else if ((events & (POLLOUT | POLLWRNORM)) &&
-	    !(so->so_options & SO_ACCEPTCONN) && sowriteable(so))
-		revents |= events & (POLLOUT | POLLWRNORM);
+	    !(so->so_options & SO_ACCEPTCONN)) {
+		if (sowriteable(so))
+			revents |= events & (POLLOUT | POLLWRNORM);
+		else {
+			/* same for space: sowwakeup() once ACKs free it */
+			mtx_enter(&so->so_snd.sb_mtx);
+			so->so_snd.sb_flags |= SB_WAIT;
+			mtx_leave(&so->so_snd.sb_mtx);
+		}
+	}
 	if (so->so_error && !(so->so_options & SO_ACCEPTCONN))
 		revents |= POLLERR & events;
 	sounlock_shared(so);
