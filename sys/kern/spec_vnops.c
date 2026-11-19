@@ -8,6 +8,7 @@
 #include <sys/poll.h>
 #include <sys/fcntl.h>
 #include <sys/stat.h>
+#include <sys/malloc.h>
 #include <machine/cpu.h>
 
 const struct cdevsw *cdevsw[NCDEV];
@@ -125,6 +126,98 @@ const struct vops spec_vops = {
 	.vop_setattr = tmpfs_spec_setattr,
 	.vop_inactive = tmpfs_spec_inactive,
 };
+
+/*
+ * ---------------- cloning devices ----------------
+ * As OpenBSD's spec_open_clone(): an open of a D_CLONE node allocates a
+ * unit and opens minor (unit << CLONE_SHIFT) on a private vnode that
+ * points back at the node (attributes come from there).  The unit is
+ * released when the last reference to the private vnode goes away.
+ */
+static uint8_t clone_units[NCDEV][CLONE_MAX / 8];
+static uint8_t cdev_cloning[NCDEV];
+
+void
+cdev_setclone(int maj)
+{
+	if (maj >= 0 && maj < NCDEV)
+		cdev_cloning[maj] = 1;
+}
+
+int
+spec_isclone(struct vnode *vp)
+{
+	const struct cdevsw *sw = sw_of(vp);
+	return sw != NULL && cdev_cloning[major(vp->v_rdev)] &&
+	    (minor(vp->v_rdev) >> CLONE_SHIFT) == 0;
+}
+
+static int
+clone_getattr(struct vnode *vp, struct vattr *va)
+{
+	struct vnode *pvp = vp->v_data;
+	int err = VOP(pvp, getattr)(pvp, va);
+
+	if (err == 0)
+		va->va_rdev = vp->v_rdev;
+	return err;
+}
+
+static int
+clone_setattr(struct vnode *vp, struct vattr *va)
+{
+	struct vnode *pvp = vp->v_data;
+	return VOP(pvp, setattr)(pvp, va);
+}
+
+static void
+clone_inactive(struct vnode *vp)
+{
+	unsigned maj = major(vp->v_rdev);
+	unsigned unit = minor(vp->v_rdev) >> CLONE_SHIFT;
+
+	clone_units[maj][unit / 8] &= ~(1 << (unit % 8));
+	vrele(vp->v_data);
+	free(vp, M_DEVBUF, sizeof(*vp));
+}
+
+static const struct vops clone_vops = {
+	.vop_open = spec_open,
+	.vop_close = spec_close,
+	.vop_read = spec_read,
+	.vop_write = spec_write,
+	.vop_ioctl = spec_ioctl,
+	.vop_poll = spec_poll,
+	.vop_fsync = spec_fsync,
+	.vop_getattr = clone_getattr,
+	.vop_setattr = clone_setattr,
+	.vop_inactive = clone_inactive,
+};
+
+int
+spec_open_clone(struct vnode *vp, int mode, struct proc *p,
+    struct vnode **vpp)
+{
+	unsigned maj = major(vp->v_rdev), unit;
+	struct vnode *cvp;
+	int err;
+
+	for (unit = 1; unit < CLONE_MAX; unit++)
+		if (!(clone_units[maj][unit / 8] & (1 << (unit % 8))))
+			break;
+	if (unit == CLONE_MAX)
+		return EBUSY;
+	clone_units[maj][unit / 8] |= 1 << (unit % 8);
+	vref(vp);
+	cvp = vnalloc(VCHR, &clone_vops, vp, vp->v_mount);
+	cvp->v_rdev = makedev(maj, minor(vp->v_rdev) | unit << CLONE_SHIFT);
+	if ((err = spec_open(cvp, mode, p)) != 0) {
+		vrele(cvp);
+		return err;
+	}
+	*vpp = cvp;
+	return 0;
+}
 
 /* ---------------- console tty ---------------- */
 

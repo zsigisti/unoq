@@ -810,6 +810,7 @@ void	softnet_init(void);
 void	rtable_init(void);
 void	loopattach(int);
 void	domaininit(void);
+void	bpfilterattach(int);
 
 void
 net_init(void)
@@ -821,6 +822,7 @@ net_init(void)
 	softnet_init();
 	rtable_init();
 	loopattach(1);
+	bpfilterattach(1);
 	pdevinit_done = 1;
 	domaininit();
 	KERNEL_UNLOCK();

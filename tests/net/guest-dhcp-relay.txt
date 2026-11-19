@@ -1,0 +1,9 @@
+eval "$(sed -n '/^net_fallback()/,/^}/p' /etc/rc)"; net_fallback vio0 10.0.0.2/24 10.0.0.1 10.0.0.1
+route -n show -inet
+cat /etc/resolv.conf
+ping -c 2 10.0.0.1
+dhcpleasectl -w 40 vio0
+sleep 2; ifconfig vio0; route -n show -inet; cat /etc/resolv.conf
+sleep 30; dhcpleasectl -l vio0; ping -c 2 10.0.0.1
+echo RELAYTEST-DONE
+reboot

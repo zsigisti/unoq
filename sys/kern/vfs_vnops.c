@@ -3,6 +3,7 @@
 #include <sys/proc.h>
 #include <sys/file.h>
 #include <sys/vnode.h>
+#include <sys/conf.h>
 #include <sys/uio.h>
 #include <sys/stat.h>
 #include <sys/fcntl.h>
@@ -192,6 +193,12 @@ vn_open(struct proc *p, int dirfd, const char *path, int fmode, mode_t cmode,
 	if (vp->v_type == VFIFO) {	/* wave1-ipc */
 		if ((err = fifo_open(vp, fmode, p)) != 0)
 			goto bad;
+	} else if (vp->v_type == VCHR && spec_isclone(vp)) {
+		struct vnode *cvp;	/* the open gets its own vnode */
+		if ((err = spec_open_clone(vp, fmode, p, &cvp)) != 0)
+			goto bad;
+		vrele(vp);
+		vp = cvp;
 	} else if (VOP(vp, open) && (err = VOP(vp, open)(vp, fmode, p)) != 0)
 		goto bad;
 	if (fmode & FWRITE)
