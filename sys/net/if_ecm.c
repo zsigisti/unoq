@@ -17,6 +17,7 @@
 #include <net/if_var.h>
 #include <netinet/in.h>
 #include <netinet/if_ether.h>
+#include <net/bpf.h>
 
 extern void (*ecm_input)(const uint8_t *, size_t);
 extern void (*ecm_txspace)(void);
@@ -92,6 +93,8 @@ ecm_start(struct ifqueue *ifq)
 			return;
 		}
 		ifq_deq_commit(ifq, m);
+		if (ifp->if_bpf)
+			bpf_mtap_ether(ifp->if_bpf, m, BPF_DIRECTION_OUT);
 		m_freem(m);
 		if (err)		/* ENETDOWN: host has not opened the link */
 			ifp->if_oerrors++;

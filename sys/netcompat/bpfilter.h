@@ -1,1 +1,1 @@
-#define NBPFILTER 0	/* config(8) count: unoq builds no bpfilter */
+#define NBPFILTER 1	/* config(8) count: bpf(4) is built (net/bpf.c) */

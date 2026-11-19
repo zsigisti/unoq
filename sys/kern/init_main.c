@@ -149,6 +149,8 @@ vfs_init_root(void)
 	make_node("/dev/arandom", VCHR, 0644, makedev(CDEV_RANDOM, 0));
 	if (cdevsw[CDEV_RTC] != NULL)
 		make_node("/dev/rtc", VCHR, 0644, makedev(CDEV_RTC, 0));
+	if (cdevsw[CDEV_BPF] != NULL)
+		make_node("/dev/bpf", VCHR, 0600, makedev(CDEV_BPF, 0));
 	mount_on("/tmp", tmpfs_mount("tmp", 01777));
 }
 
