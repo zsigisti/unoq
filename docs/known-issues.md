@@ -36,10 +36,17 @@ first within each section.
   loader/entries/unoq.conf). The very first try (2026-11-18) left the
   board off USB; two later boots of the same code attached fine, cause
   not found.
-- Bluetooth (WCN3988 on UART3) does not answer HCI Reset: it needs PMIC
-  rails L10/L13/L15/L22 (DT vddrf/vddxo/vddio/vddch0), which are voted
-  through the RPM (SMD-RPM regulators). No RPM driver yet; then QCA
-  rampatch/NVM download (firmware from linux-firmware qca/).
+- RPM link (sys/dev/qcom/qcrpm.c: GLINK over the RPM message RAM,
+  command handling from OpenBSD qcpas, plus SMD-RPM regulator requests):
+  works on the board 2026-11-19, opt-in boot option `qcrpm` (set in the
+  board's unoq.conf). Polled, no interrupt; only regulator enable + voltage
+  so far (no load votes, no clocks, no disable).
+- Bluetooth (WCN3988 on /dev/ttyQ2): powered (L15/L13/L10/L22 through
+  qcrpm) and answers HCI Reset with Command Complete after the wcn399x
+  power pulses (0xC0 at 2400 baud, then 0xFC at 115200, flow control
+  off); done by hand from the shell so far. Missing: an HCI stack in the
+  kernel or userland, QCA rampatch/NVM download (linux-firmware qca/),
+  and the first byte after power-up is a stray 0x00.
 
 ## Untested on the board
 - **ecm0 (USB Ethernet through the real stack).** `sys/net/if_ecm.c` is new
