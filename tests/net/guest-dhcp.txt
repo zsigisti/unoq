@@ -1,0 +1,8 @@
+ifconfig vio0
+route -n show -inet
+cat /etc/resolv.conf
+dhcpleasectl -l vio0
+ping -c 3 10.0.2.2
+tcpdump -n -i vio0 -c 2 icmp & sleep 2; ping -c 1 10.0.2.2; wait
+echo DHCPTEST-DONE
+reboot

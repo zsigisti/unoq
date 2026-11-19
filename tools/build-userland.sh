@@ -11,7 +11,7 @@ tools/mksysroot.sh
 $B lib lib/libc -D YP=no
 $B lib gnu/lib/libcompiler_rt -D BUILD_CLANG=yes
 tools/build-csu.sh
-for l in libutil libm libz libkvm libevent; do $B lib lib/$l; done
+for l in libutil libm libz libkvm libevent libpcap; do $B lib lib/$l; done
 $B lib lib/librthread	# libpthread.a
 tools/build-tls.sh	# libcrypto/libssl/libtls: nc(1) links them
 # curses, with common terminal descriptions compiled in (no terminfo db)
@@ -35,8 +35,8 @@ ln -sf ksh $R/bin/sh
 BIN="cat chmod cp date dd df echo expr hostname kill ln ls md5 mkdir mv pax ps pwd
     rm rmdir sleep stty sync test"
 SBIN="dmesg reboot mount umount disklabel fdisk newfs fsck fsck_ffs mount_ffs dumpfs
-    mknod ping ifconfig route"
-USBIN="pwd_mkdb arp"
+    mknod ping ifconfig route dhcpleased"
+USBIN="pwd_mkdb arp dhcpleasectl tcpdump"
 UBIN="login su w mg top tput basename cmp compress cut diff dirname du env false find grep head hexdump id
     nice printf readlink sed seq sort stat tail tee time touch tr true
     uname uniq uudecode uuencode wc which xargs yes
@@ -46,6 +46,12 @@ for p in $BIN; do $B prog bin/$p --out $R/bin/$p >/dev/null 2>&1 || fail="$fail 
 for p in $SBIN; do $B prog sbin/$p --out $R/sbin/$p >/dev/null 2>&1 || fail="$fail sbin/$p"; done
 for p in $USBIN; do $B prog usr.sbin/$p --out $R/usr/sbin/$p >/dev/null 2>&1 || fail="$fail usr.sbin/$p"; done
 for p in $UBIN; do $B prog usr.bin/$p --out $R/usr/bin/$p >/dev/null 2>&1 || fail="$fail usr.bin/$p"; done
+# resolvd calls kevent(2) itself: kqueue emulated over poll (userland/kqshim)
+tools/xcc -O2 -Wall -c userland/kqshim/kqshim.c -o obj/build/kqshim.o &&
+    llvm-ar rcs obj/sysroot/usr/lib/libkqshim.a obj/build/kqshim.o &&
+    $B prog sbin/resolvd -l kqshim --out $R/sbin/resolvd >/dev/null 2>&1 ||
+    fail="$fail sbin/resolvd"
+mkdir -p $R/var/db/dhcpleased $R/var/empty
 ln -sf ../../bin/test $R/bin/[
 ln -sf w $R/usr/bin/uptime
 ln -sf ../../sbin/mknod $R/usr/bin/mkfifo

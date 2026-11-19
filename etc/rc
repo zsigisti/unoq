@@ -13,10 +13,6 @@ fi
 hostname unoq
 # loopback, as OpenBSD's netstart sets it up
 [ -x /sbin/ifconfig ] && ifconfig lo0 inet 127.0.0.1/8 up 2>/dev/null
-# the board's USB Ethernet link; the host side is 10.0.0.1
-if ifconfig ecm0 >/dev/null 2>&1; then
-	ifconfig ecm0 inet 10.0.0.2/24 up
-fi
 
 # A root file system that was not unmounted cleanly is mounted
 # read-only by the kernel: repair it and boot again.
@@ -58,8 +54,56 @@ fi
     cat /var/db/rtc.offset > /dev/rtc
 
 umask 077
+# accounts added after a disk root was installed (an upgrade from
+# base.tgz keeps the local master.passwd and group)
+for u in '_tcpdump:76:tcpdump privsep' '_dhcp:77:DHCP programs'; do
+	n=${u%%:*}; id=${u#*:}; gecos=${id#*:}; id=${id%%:*}
+	grep -q "^$n:" /etc/master.passwd || echo \
+	    "$n:*:$id:$id::0:0:$gecos:/var/empty:/sbin/nologin" >> /etc/master.passwd
+	grep -q "^$n:" /etc/group || echo "$n:*:$id:" >> /etc/group
+done
 pwd_mkdb -p /etc/master.passwd 2>/dev/null
 umask 022
+
+# Network: DHCP through dhcpleased(8) on the board's USB Ethernet link
+# (ecm0) and QEMU's NIC (vio0); resolvd(8) writes /etc/resolv.conf from
+# the name servers it learns.  An interface with no lease after
+# $dhcp_wait seconds gets a fixed fallback address (ecm0: 10.0.0.2/24,
+# the host side being 10.0.0.1); dhcpleased keeps trying, and a later
+# lease is added next to it.
+dhcp_wait=5
+dhcp_ifs=
+for i in ecm0 vio0; do
+	ifconfig $i >/dev/null 2>&1 && dhcp_ifs="$dhcp_ifs $i"
+done
+if [ -n "$dhcp_ifs" ]; then
+	mkdir -p /var/db/dhcpleased /var/empty
+	[ -x /sbin/resolvd ] && resolvd
+	[ -x /sbin/dhcpleased ] && dhcpleased
+	for i in $dhcp_ifs; do
+		ifconfig $i inet autoconf up
+	done
+	n=0
+	while :; do
+		pending=
+		for i in $dhcp_ifs; do
+			ifconfig $i | grep -q 'inet ' || pending="$pending $i"
+		done
+		[ -z "$pending" ] && break
+		[ $n -ge $((dhcp_wait * 4)) ] && break
+		sleep 0.25
+		n=$((n + 1))
+	done
+	for i in $pending; do
+		case $i in
+		ecm0)	a=10.0.0.2/24 ;;
+		vio0)	a=10.0.2.15/24 ;;	# QEMU user networking
+		esac
+		echo "rc: no DHCP lease on $i, using $a"
+		ifconfig $i inet $a
+	done
+fi
+
 # vi(1) crash recovery area, as OpenBSD's rc creates it
 mkdir -p /tmp/vi.recover && chmod 1777 /tmp/vi.recover
 echo "rc: $(uname -sr) up, $(date)"
