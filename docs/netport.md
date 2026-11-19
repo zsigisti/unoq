@@ -81,7 +81,7 @@ These exist and only need extending: ioctl 54 (`sys_generic.c`; socket ioctls su
 | 2 | Socket layer, syscalls, UDP, raw IP, AF_UNIX, `soo_poll`. | OpenBSD `ping 10.0.0.1` from the board; `nc -u` both ways; a socketpair test in `tests/`. |
 | 3 | TCP. | `nc -l 1234` on the guest with QEMU slirp `hostfwd=tcp::1234-:1234`; push 100 MB through and check the hash; then sshd. |
 | 4 | Routing socket, `CTL_NET` sysctl, `KERN_FILE`, ifioctl. | `ifconfig vio0 inet …`, `route add default`, `netstat -rn`/`-an`/`-s`/`-i`. Then remove the command-line address hack. |
-| 5 | bpf and its cdev. | dhcpleased gets a lease from slirp's DHCP server (10.0.2.2) and from the host's dnsmasq over ECM. |
+| 5 | bpf and its cdev. **Done 2026-11-19** (QEMU): `net/bpf.c` + `bpf_filter.c`, cloning `/dev/bpf`, dhcpleased/dhcpleasectl/resolvd/tcpdump in the image, DHCP in `/etc/rc`; see known-issues. | dhcpleased gets a lease from slirp's DHCP server (10.0.2.2) and from the host's dnsmasq over ECM. |
 | 6 | pf (about 25k lines: `pf.c`, `pf_ioctl`, `pf_norm`, `pf_table`, `pf_lb`, `pf_ruleset`, `pf_if`, `pf_osfp`, `pf_syncookies`) plus `/dev/pf`. | `pfctl -f` loads a rule blocking port 1234; nc to that port fails. |
 
 ## 5. Risks and traps
