@@ -41,6 +41,10 @@ printf '#include <sys/types.h>\ntypedef int bool_t;\n#define TRUE 1\n#define FAL
 cc -O1 -w -I"$ROOT/obj/host/inc" -o "$ROOT/obj/host/rpcgen" \
 	"$SRC"/usr.bin/rpcgen/*.c -D'__dead=__attribute__((noreturn))' \
 	-D'pledge(a,b)=0'
+# OpenBSD's yacc for the host: grammars expect it, not bison
+# (libpcap's grammar.y only defines pcap_parse() when YYBISON is unset)
+cc -O1 -w -o "$ROOT/obj/host/yacc" "$SRC"/usr.bin/yacc/*.c \
+	-D'__dead=__attribute__((noreturn))' -D'pledge(a,b)=0'
 cp "$SRC/lib/librpcsvc/yp.x" "$INC/rpcsvc/"
 (cd "$INC/rpcsvc" && "$ROOT/obj/host/rpcgen" -h -o yp.h yp.x)
 # curses headers (libcurses installs these in its includes target)
