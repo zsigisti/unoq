@@ -41,6 +41,7 @@ struct tty {
 	 */
 	void		 (*t_start)(struct tty *);
 	void		 (*t_notify)(struct tty *, int pkt);
+	int		 (*t_param)(struct tty *, struct termios *);	/* hw: speed etc. */
 	void		*t_sc;		/* driver data */
 	const char	*t_name;
 };
