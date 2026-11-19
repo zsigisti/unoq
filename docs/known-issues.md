@@ -26,6 +26,14 @@ first within each section.
 - Usable RAM on the board dropped from 1777 to 1639 MiB with the bigger
   kernel/ramdisk image; not looked into.
 
+## Hardware ports in progress
+- GENI UART (sys/dev/qcom/qcuart.c, port of OpenBSD qcuart + engine
+  setup, QUP clocks in qcgcc.c, pinctrl in qctlmm.c): /dev/ttyQ1 = MCU
+  link (UART2), /dev/ttyQ2 = Bluetooth (UART3). The first board try
+  (2026-11-18) left the board off USB entirely, likely a bus stall on an
+  engine register; only a replug recovers. The driver now attaches only
+  with the boot option `qcuart` and prints each attach step.
+
 ## Untested on the board
 - **ecm0 (USB Ethernet through the real stack).** `sys/net/if_ecm.c` is new
   and has not run on hardware yet; QEMU has no dwc3, so it never attaches

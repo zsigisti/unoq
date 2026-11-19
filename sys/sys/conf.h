@@ -38,6 +38,7 @@ const struct bdevsw *bdevsw_lookup(dev_t);
 #define CDEV_RANDOM	3
 #define CDEV_RDISK	4	/* raw disks (rvd0a, rsd0c, ...) */
 #define CDEV_RTC	5	/* /dev/rtc: wall-clock offset of a read-only RTC */
+#define CDEV_QCUART	6	/* /dev/ttyQ<n>: GENI UARTs (MCU link, Bluetooth) */
 /* wave1-ipc: pseudo-terminals (OpenBSD names, our own majors) */
 #define CDEV_PTS	13	/* /dev/ttyXX: pty slaves */
 #define CDEV_PTC	14	/* /dev/ptyXX: pty masters */

@@ -562,6 +562,11 @@ ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
 		{
 			struct termios *t = data;
 			int wascanon = tp->t_lflag & ICANON;
+			if (tp->t_param) {	/* hardware tty: may refuse */
+				int err = tp->t_param(tp, t);
+				if (err)
+					return err;
+			}
 			tp->t_termios = *t;
 			if (wascanon && !(t->c_lflag & ICANON)) {
 				/* pending partial line becomes readable */

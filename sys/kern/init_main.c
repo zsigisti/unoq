@@ -308,6 +308,10 @@ main(void)
 	vfs_init_root();
 	disk_mknodes();
 	ptyinit();		/* wave1-ipc: /dev/ptm */
+	{
+		extern void qcuart_mknodes(void);
+		qcuart_mknodes();
+	}
 	syncer_start();
 	if (cmdline_get("selftest")) {
 		extern void selftest_start(void);

@@ -119,3 +119,98 @@ qcgcc_qusb2_reset(int assert)
 	if (gcc)
 		mmio_write32(gcc + GCC_QUSB2PHY_PRIM_BCR, assert ? 1 : 0);
 }
+
+/*
+ * QUPv3 wrapper 0 serial engines (s0..s5): the wrapper's AHB/core
+ * clocks and one SE clock, set to the table rate that gives an exact
+ * divider for `want` Hz.  Offsets and the M/N table from Linux
+ * gcc-qcm2290.c; GPLL0_OUT_AUX2 (RCG source 2) runs at 300 MHz.
+ */
+#define GCC_APCS_CLOCK_BRANCH_ENA_VOTE_1	0x7900c
+static const struct {
+	uint32_t	rcgr, cbcr, vote;
+} qup_se[6] = {
+	{ 0x1f148, 0x1f144, 10 }, { 0x1f278, 0x1f274, 11 },
+	{ 0x1f3a8, 0x1f3a4, 12 }, { 0x1f4d8, 0x1f4d4, 13 },
+	{ 0x1f608, 0x1f604, 14 }, { 0x1f738, 0x1f734, 15 },
+};
+static const struct {
+	uint32_t	hz;
+	uint8_t		src, prediv;	/* prediv = 2 * divider - 1 */
+	uint16_t	m, n;
+} qup_ftbl[] = {
+	{ 7372800, 2, 1, 384, 15625 },	{ 14745600, 2, 1, 768, 15625 },
+	{ 19200000, 0, 1, 0, 0 },	{ 29491200, 2, 1, 1536, 15625 },
+	{ 32000000, 2, 1, 8, 75 },	{ 48000000, 2, 1, 4, 25 },
+	{ 64000000, 2, 1, 16, 75 },	{ 75000000, 2, 7, 0, 0 },
+	{ 80000000, 2, 1, 4, 15 },	{ 96000000, 2, 1, 8, 25 },
+	{ 100000000, 2, 5, 0, 0 },	{ 102400000, 2, 1, 128, 375 },
+	{ 112000000, 2, 1, 28, 75 },	{ 117964800, 2, 1, 6144, 15625 },
+	{ 120000000, 2, 4, 0, 0 },
+};
+
+static int
+gcc_map(void)
+{
+	int node = fdt_find_compatible("qcom,gcc-qcm2290");
+	struct fdt_reg reg;
+
+	if (gcc)
+		return 0;
+	if (node <= 0 || fdt_get_reg(fdt_node(node), 0, &reg))
+		return -1;
+	gcc = pmap_mapdev(reg.addr, reg.size);
+	return 0;
+}
+
+/* Returns the SE clock rate chosen (a multiple of want if possible), 0 on error. */
+uint32_t
+qcgcc_qup_enable(int se, uint32_t want)
+{
+	uint32_t vote, cfg, best = 0;
+	int bi = -1;
+
+	if (se < 0 || se >= 6 || gcc_map())
+		return 0;
+	/* smallest table rate that is an exact multiple, else the closest */
+	for (int i = 0; i < (int)nitems(qup_ftbl); i++)
+		if (qup_ftbl[i].hz >= want && qup_ftbl[i].hz % want == 0) {
+			bi = i;
+			break;
+		}
+	if (bi < 0)
+		for (int i = 0; i < (int)nitems(qup_ftbl); i++) {
+			uint32_t d = (qup_ftbl[i].hz + want - 1) / want;
+			uint32_t err = qup_ftbl[i].hz / d > want ?
+			    qup_ftbl[i].hz / d - want : want - qup_ftbl[i].hz / d;
+			if (bi < 0 || err < best) {
+				bi = i;
+				best = err;
+			}
+		}
+
+	/* wrapper m/s AHB (6, 7), core (8), core_2x (9) and the SE clock */
+	vote = mmio_read32(gcc + GCC_APCS_CLOCK_BRANCH_ENA_VOTE_1);
+	vote |= (0xfU << 6) | (1U << qup_se[se].vote);
+	mmio_write32(gcc + GCC_APCS_CLOCK_BRANCH_ENA_VOTE_1, vote);
+
+	uint32_t r = qup_se[se].rcgr;
+	uint16_t m = qup_ftbl[bi].m, n = qup_ftbl[bi].n;
+	if (n) {
+		mmio_write32(gcc + r + 8, m);
+		mmio_write32(gcc + r + 0xc, ~(uint32_t)(n - m) & 0xffff);
+		mmio_write32(gcc + r + 0x10, ~(uint32_t)n & 0xffff);
+	}
+	cfg = mmio_read32(gcc + r + 4);
+	cfg &= ~((7U << 8) | 0x1fU | (3U << 12));
+	cfg |= ((uint32_t)qup_ftbl[bi].src << 8) | qup_ftbl[bi].prediv;
+	if (n && m != n)
+		cfg |= 2U << 12;		/* dual-edge M/N mode */
+	mmio_write32(gcc + r + 4, cfg);
+	mmio_write32(gcc + r, mmio_read32(gcc + r) | RCG_CMD_UPDATE);
+	if (wait_clear(gcc + r, RCG_CMD_UPDATE, "qup rcg update"))
+		return 0;
+	if (wait_clear(gcc + qup_se[se].cbcr, CBCR_OFF, "qup se clock"))
+		return 0;
+	return qup_ftbl[bi].hz;
+}
