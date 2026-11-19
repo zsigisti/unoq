@@ -48,6 +48,15 @@ first within each section.
   kernel or userland, QCA rampatch/NVM download (linux-firmware qca/),
   and the first byte after power-up is a stray 0x00.
 
+- gpio(4) (sys/dev/gpio/gpio.c, OpenBSD port; TLMM ops in qctlmm.c):
+  /dev/gpio0 + gpioctl(8) work on the board 2026-11-19. Unoq extension
+  GPIOPINBATCH (list of pin ops in one ioctl) drives the duo project's
+  SWD flasher: STM32U585 IDCODE/flash/verify work. All 127 pins are
+  exposed to root with no per-pin protection (eMMC/UART pins included).
+- MCU BOOT0 (gpio37) floats high without the rc lines: the STM32 then
+  starts ST's ROM bootloader. rc now drives it low and pulses NRST
+  (gpio38) at boot. Needs a userland upgrade on the board to take effect.
+
 ## Untested on the board
 - **ecm0 (USB Ethernet through the real stack).** `sys/net/if_ecm.c` is new
   and has not run on hardware yet; QEMU has no dwc3, so it never attaches
@@ -68,6 +77,9 @@ first within each section.
   cause unknown, recheck with ecm0.
 - `ps_rtableid` is not inherited on fork (always 0). Harmless while only
   routing table 0 exists.
+- Internet downloads on the board reach ~2-2.5 MB/s (HTTP, 45 ms path)
+  while the PC gets 12.8 MB/s from the same server; the receive window
+  does grow (~360 KB) and there are no long stalls. Not found yet.
 - No DHCP client, no sshd yet (net phases 4-5 in `docs/netport.md`).
 - Throughput in QEMU: ~52-59 MB/s guest->host, ~39 MB/s host->guest.
 - Board over USB (ecm0, 2026-11-19): host->board 20 MB/s, board->host
