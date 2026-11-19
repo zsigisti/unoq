@@ -5,6 +5,7 @@ void	qcgcc_qusb2_reset(int assert);
 uint32_t qcgcc_qup_enable(int se, uint32_t want);
 int	qctlmm_apply_pinctrl(int node, const char *state);
 void	qctlmm_gpio_out(int pin, int on);
+void	qctlmm_gpio_attach(void);
 int	qcsmmu_bypass(int iommu_phandle, uint32_t sid);
 int	qusb2phy_init(int node);
 void	qcsmmu_report(void);

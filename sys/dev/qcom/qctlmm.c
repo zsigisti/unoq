@@ -116,3 +116,75 @@ qctlmm_gpio_out(int pin, int on)
 	mmio_write32(tlmm + 0x1000 * pin, (1U << 9));
 	mmio_write32(tlmm + 0x1000 * pin + 4, on ? 2 : 0);
 }
+
+/* --- gpio(4) controller: /dev/gpio0 --- */
+
+#include <sys/malloc.h>
+#include <sys/queue.h>
+#include <sys/gpio.h>
+#include <dev/gpio/gpiovar.h>
+
+#define TLMM_OE		(1U << 9)
+#define TLMM_IN		(1U << 0)
+#define TLMM_OUT	(1U << 1)
+
+static int
+tlmm_pin_read(void *cookie, int pin)
+{
+	return mmio_read32(tlmm + 0x1000 * pin + 4) & TLMM_IN;
+}
+
+static void
+tlmm_pin_write(void *cookie, int pin, int val)
+{
+	mmio_write32(tlmm + 0x1000 * pin + 4, val ? TLMM_OUT : 0);
+}
+
+/* GPIO_PIN_* flags -> TLMM CFG: function 0 (gpio), 2 mA, OE, bias */
+static void
+tlmm_pin_ctl(void *cookie, int pin, int flags)
+{
+	uint32_t cfg = mmio_read32(tlmm + 0x1000 * pin);
+
+	cfg &= ~(0x1ffU | TLMM_OE);
+	if (flags & GPIO_PIN_PULLUP)
+		cfg |= 3;
+	else if (flags & GPIO_PIN_PULLDOWN)
+		cfg |= 1;
+	if (flags & GPIO_PIN_OUTPUT)
+		cfg |= TLMM_OE;
+	mmio_write32(tlmm + 0x1000 * pin, cfg);
+}
+
+static struct gpio_chipset_tag tlmm_gc = {
+	NULL, tlmm_pin_read, tlmm_pin_write, tlmm_pin_ctl
+};
+
+/* Register the TLMM pins as /dev/gpio0 (from main, after autoconf). */
+void
+qctlmm_gpio_attach(void)
+{
+	gpio_pin_t *pins;
+
+	if (tlmm == 0) {
+		int t = fdt_find_compatible("qcom,qcm2290-tlmm");
+		struct fdt_reg reg;
+
+		if (t <= 0 || fdt_get_reg(fdt_node(t), 0, &reg))
+			return;
+		tlmm = pmap_mapdev(reg.addr, reg.size);
+	}
+	pins = malloc(TLMM_NPINS * sizeof(*pins), M_DEVBUF, M_WAITOK | M_ZERO);
+	for (int i = 0; i < TLMM_NPINS; i++) {
+		uint32_t cfg = mmio_read32(tlmm + 0x1000 * i);
+
+		pins[i].pin_num = i;
+		pins[i].pin_caps = GPIO_PIN_INPUT | GPIO_PIN_OUTPUT |
+		    GPIO_PIN_PULLUP | GPIO_PIN_PULLDOWN;
+		pins[i].pin_flags = (cfg & TLMM_OE) ? GPIO_PIN_OUTPUT :
+		    GPIO_PIN_INPUT;
+		pins[i].pin_state = (mmio_read32(tlmm + 0x1000 * i + 4) &
+		    TLMM_OUT) ? 1 : 0;
+	}
+	gpio_register(&tlmm_gc, pins, TLMM_NPINS);
+}

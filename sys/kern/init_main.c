@@ -312,6 +312,11 @@ main(void)
 		extern void qcuart_mknodes(void);
 		qcuart_mknodes();
 	}
+	{
+		extern void qctlmm_gpio_attach(void), gpio_mknodes(void);
+		qctlmm_gpio_attach();	/* no TLMM (QEMU): no /dev/gpio0 */
+		gpio_mknodes();
+	}
 	syncer_start();
 	if (cmdline_get("selftest")) {
 		extern void selftest_start(void);
