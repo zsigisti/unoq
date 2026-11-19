@@ -29,6 +29,7 @@
 #include <net/if_media.h>
 #include <netinet/in.h>
 #include <netinet/if_ether.h>
+#include <net/bpf.h>
 
 #define VIRTIO_MAGIC		0x000
 #define VIRTIO_VERSION		0x004
@@ -251,6 +252,8 @@ vionet_start(struct ifqueue *ifq)
 		}
 		memset(b, 0, HDRLEN);
 		m_copydata(m, 0, m->m_pkthdr.len, b + HDRLEN);
+		if (ifp->if_bpf)
+			bpf_mtap_ether(ifp->if_bpf, m, BPF_DIRECTION_OUT);
 		q->desc[slot].len = HDRLEN + m->m_pkthdr.len;
 		q->desc[slot].flags = 0;
 		m_freem(m);
