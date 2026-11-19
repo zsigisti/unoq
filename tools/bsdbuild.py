@@ -180,11 +180,22 @@ def build(kind, d, name=None, out=None, extra=(), libs=()):
             src = find(s, paths, d)
             gen = outdir / 'gen' / (Path(s).stem + '.c')
             gen.parent.mkdir(parents=True, exist_ok=True)
+            # YFLAGS/LFLAGS carry symbol prefixes (libpcap: -ppcap_yy)
+            yfl = [f for f in v.get('YFLAGS', []) if f != '-d']
             if s.endswith('.y'):
-                e = run(['byacc', '-d', '-o', str(gen), str(src)]) if \
-                    subprocess.run(['which', 'byacc'], capture_output=True
-                                   ).returncode == 0 else \
-                    run(['bison', '-y', '-d', '-o', str(gen), str(src)])
+                # OpenBSD's own yacc (host build, tools/mksysroot.sh):
+                # bison defines YYBISON, which libpcap's grammar tests
+                hy = OBJ / 'host' / 'yacc'
+                if hy.exists():
+                    e = run([str(hy), '-d'] + yfl + ['-o', str(gen),
+                                                     str(src)])
+                elif subprocess.run(['which', 'byacc'], capture_output=True
+                                    ).returncode == 0:
+                    e = run(['byacc', '-d'] + yfl + ['-o', str(gen),
+                                                     str(src)])
+                else:
+                    e = run(['bison', '-y', '-d'] + yfl + ['-o', str(gen),
+                                                           str(src)])
                 hdr = gen.with_suffix('.h')
                 if hdr.exists():
                     (outdir / 'gen' / (Path(s).stem + '.h')).write_bytes(
@@ -193,7 +204,8 @@ def build(kind, d, name=None, out=None, extra=(), libs=()):
                     (outdir / 'gen' / (Path(s).stem + '.tab.h')).write_bytes(
                         hdr.read_bytes())
             else:
-                e = run(['flex', '-o', str(gen), str(src)])
+                e = run(['flex'] + v.get('LFLAGS', []) + ['-o', str(gen),
+                                                          str(src)])
             if e:
                 sys.exit(e)
             fl = fl + ['-I' + str(outdir / 'gen')]
@@ -207,6 +219,16 @@ def build(kind, d, name=None, out=None, extra=(), libs=()):
             src.write_text('const unsigned char manpage[] = "see the '
                            'manual page\\n";\nconst int manpage_sz = '
                            'sizeof(manpage);\n')
+        if src is None and s.endswith('.c'):
+            # a source made by a rule of the Makefile (libpcap's version.c)
+            gdir = outdir / 'gen'
+            gdir.mkdir(parents=True, exist_ok=True)
+            r = subprocess.run(['bmake', '-m', str(MK), '-C', str(d),
+                                'MACHINE=arm64', *extra, s],
+                               env=dict(os.environ, MAKEOBJDIR=str(gdir)),
+                               capture_output=True, text=True)
+            if r.returncode == 0 and (gdir / s).exists():
+                src = gdir / s
         if src is None:
             print(f'warning: {s} not found', file=sys.stderr)
             continue
