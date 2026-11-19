@@ -10,4 +10,6 @@ int	qusb2phy_init(int node);
 void	qcsmmu_report(void);
 int	qcsmmu_dma_direct(int iommu_phandle, uint32_t sid, int *cbp);
 uint32_t qcsmmu_cb_fault(int cb, uint64_t *far, int clear);
+int	qcrpm_write(uint32_t type, uint32_t id, const uint32_t *kv, int nkv);
+int	qcrpm_supply_enable(int node, const char *name);
 #endif

@@ -464,8 +464,12 @@ qcuart_attach(struct device *self, struct fdt_attach_args *fa)
 	}
 	/* a chip on the line (Bluetooth): power it with its enable pin */
 	for (int c = OF_child(node); c; c = OF_peer(c)) {
+		static const char *const sup[] =
+		    { "vddio", "vddxo", "vddrf", "vddch0" };
 		uint32_t g[3];
 
+		for (int i = 0; i < 4; i++)
+			qcrpm_supply_enable(c, sup[i]);
 		if (OF_getpropintarray(c, "enable-gpios", g, sizeof(g)) >= 8)
 			qctlmm_gpio_out((int)g[1], !(g[2] & 1));
 	}
