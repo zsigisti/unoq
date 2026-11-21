@@ -16,6 +16,7 @@
 static struct vm_page	*pages;
 static paddr_t		 pbase;
 static size_t		 npages;
+int			 physmem;	/* pages of RAM we manage, as OpenBSD names it */
 static uint32_t		 freelist[MAXORDER + 1];
 static size_t		 nfree, ntotal;
 static int		 ready;
@@ -120,6 +121,7 @@ uvm_page_init(struct bootinfo *bi)
 	}
 	pbase = lo & ~((PAGE_SIZE << MAXORDER) - 1);
 	npages = atop(hi - pbase);
+	physmem = npages;
 	arrsz = round_page(npages * sizeof(struct vm_page));
 
 	/* carve the array out of the largest free region's top */

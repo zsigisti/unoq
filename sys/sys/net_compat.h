@@ -74,6 +74,7 @@ static inline u_long ulmax(u_long a, u_long b) { return a > b ? a : b; }
 #define M_IOCTLOPS	14
 #define M_IOV		19
 #define M_SIGIO		40
+#define M_PF		73
 #define M_IPMOPTS	53
 #define M_IPMADDR	54
 #define M_IFMADDR	55
@@ -226,5 +227,11 @@ void	pgsigio(struct sigio_ref *, int, int);
 #define pledge_namei(p, n, o)		0
 #define pledge_dns(p, a, b)		0
 #define KTRPOINT(p, t)			0
+
+extern int physmem;		/* pages of RAM (uvm_page.c); pf sizes limits by it */
+
+/* the kernel doesn't preempt: long loops never get asked to yield */
+#define sched_should_yield()	0
+#define sched_pause(func)	do { } while (0)
 
 #endif /* _SYS_NET_COMPAT_H_ */

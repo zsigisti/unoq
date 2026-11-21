@@ -817,7 +817,8 @@ void	bpfilterattach(int);
 void
 net_init(void)
 {
-	extern void wgattach(int), pfattach(int);
+	extern void wgattach(int), pfattach(int), pf_cdev_attach(void);
+	extern void stoeplitz_init(void);
 
 	KERNEL_LOCK();
 	mbinit();
@@ -831,7 +832,9 @@ net_init(void)
 	wgattach(1);
 #endif
 #if NPF > 0
+	stoeplitz_init();	/* pf hashes its states with it */
 	pfattach(1);
+	pf_cdev_attach();
 #endif
 	pdevinit_done = 1;
 	domaininit();

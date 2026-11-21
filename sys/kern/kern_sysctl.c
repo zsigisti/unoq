@@ -32,6 +32,7 @@
 #define KERN_ARND	37
 #define KERN_MSGBUFSIZE	38
 #define KERN_MSGBUF	48
+#define KERN_MAXCLUSTERS 67
 #define KERN_CONSDEV	75
 #define VM_LOADAVG	2
 #define HW_MACHINE	1
@@ -184,6 +185,11 @@ sys_sysctl(SYSARGS)
 		case KERN_MAXFILES:
 			err = out_int(uold, &oldlen, 8192);
 			break;
+		case KERN_MAXCLUSTERS: {	/* read-only here */
+			extern long nmbclust;
+			err = out_int(uold, &oldlen, (int)nmbclust);
+			break;
+		}
 		case KERN_ARGMAX:
 			err = out_int(uold, &oldlen, 256 * 1024);
 			break;

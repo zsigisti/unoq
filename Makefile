@@ -23,8 +23,10 @@ KOPT_ALL	 = wg pf
 KOPT_SRCS_wg	 = sys/net/if_wg.c sys/net/wg_noise.c sys/net/wg_cookie.c \
 		   sys/crypto/blake2s.c sys/crypto/chachapoly.c \
 		   sys/crypto/curve25519.c \
-		   sys/crypto/poly1305.c sys/kern/kern_wgcompat.c
-KOPT_SRCS_pf	 = $(wildcard sys/net/pf*.c) sys/kern/kern_pfcompat.c
+		   sys/crypto/poly1305.c
+KOPT_SRCS_pf	 = $(wildcard sys/net/pf*.c) sys/net/hfsc.c sys/net/fq_codel.c \
+		   sys/net/radix.c sys/net/toeplitz.c sys/netinet/ip_divert.c \
+		   sys/crypto/md5.c sys/kern/subr_tree.c sys/kern/kern_pfcompat.c
 KOPTIONS	 =
 include profiles/$(PROFILE)/kernel.mk
 KOPTIONS	:= $(sort $(KOPTIONS))
@@ -69,6 +71,9 @@ KOPT_GEN := $(shell mkdir -p $(OBJ)/include; \
 
 # hassh.h wants <stdint.h>/<stddef.h>: map them to <sys/types.h>
 $(OBJ)/sys/kern/subr_hash.c.o: KCFLAGS += -Isys/lib/hassh
+# pf_norm declares some locals only under DIAGNOSTIC, but our KASSERT
+# always evaluates
+$(OBJ)/sys/net/pf_norm.c.o: KCFLAGS += -DDIAGNOSTIC
 
 # the OpenBSD network stack, built against its compat layer
 NETCFLAGS = -include sys/sys/net_compat.h -idirafter sys/netcompat -ferror-limit=0 \
@@ -79,7 +84,7 @@ NETCFLAGS = -include sys/sys/net_compat.h -idirafter sys/netcompat -ferror-limit
 	   -Wno-implicit-fallthrough -Wno-unused-label
 NETOBJS	 = $(filter $(OBJ)/sys/net/% $(OBJ)/sys/netinet/% $(OBJ)/sys/crypto/% \
 	   $(OBJ)/sys/kern/uipc_% $(OBJ)/sys/kern/sys_socket.c.o \
-	   $(OBJ)/sys/kern/kern_wgcompat.c.o $(OBJ)/sys/kern/kern_pfcompat.c.o \
+	   $(OBJ)/sys/kern/kern_pfcompat.c.o $(OBJ)/sys/kern/subr_tree.c.o \
 	   $(OBJ)/sys/dev/virtio/vionet.c.o, $(KOBJS))
 $(NETOBJS): KCFLAGS += $(NETCFLAGS)
 

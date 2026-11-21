@@ -84,15 +84,20 @@ pwd_mkdb -p /etc/master.passwd 2>/dev/null
 umask 022
 
 # Packet filter first, as OpenBSD does: no interface is up without the
-# rules.  A rule set that fails to load leaves pf blocking everything
-# but the console's own link, never open.
-if yes "$pf" && [ -x /sbin/pfctl ] && [ -c /dev/pf ]; then
-	if pfctl -f "$pf_rules"; then
+# rules.  When the rule set doesn't load, a block-all fallback keeps only
+# lo0 and the console's USB link open; if pf can't be enabled at all,
+# the box stays a plain host: no forwarding, no tunnels (pf_failed).
+pf_failed=
+if yes "$pf"; then
+	if [ -x /sbin/pfctl ] && [ -c /dev/pf ] && pfctl -f "$pf_rules"; then
 		pfctl -qe
 	else
 		echo "rc: $pf_rules did not load, blocking all but lo0/ecm0"
-		printf 'set skip on { lo0 ecm0 }\nblock all\n' | pfctl -f - && pfctl -qe
+		printf 'set skip on { lo0 ecm0 }\nblock all\n' | pfctl -f - 2>/dev/null &&
+		    pfctl -qe || pf_failed=1
 	fi
+	[ -n "$pf_failed" ] &&
+	    echo "rc: pf is not running: forwarding and tunnels stay off"
 fi
 
 # Network.  dhcpleased(8) takes the interfaces marked for DHCP, resolvd(8)
@@ -170,9 +175,10 @@ for f in /etc/hostname.*; do
 	[ -f "$f" ] || continue
 	i=${f#/etc/hostname.}
 	case " $net_ifs " in *" $i "*) continue;; esac
+	[ -n "$pf_failed" ] && continue
 	netif $i
 done
-[ "${ip_forwarding:-0}" != 0 ] && [ -x /sbin/sysctl ] &&
+[ "${ip_forwarding:-0}" != 0 ] && [ -z "$pf_failed" ] && [ -x /sbin/sysctl ] &&
     sysctl -q net.inet.ip.forwarding=$ip_forwarding
 
 # vi(1) crash recovery area, as OpenBSD's rc creates it

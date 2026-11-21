@@ -54,6 +54,7 @@ const struct bdevsw *bdevsw_lookup(dev_t);
 #define CDEV_QCUART	6	/* /dev/ttyQ<n>: GENI UARTs (MCU link, Bluetooth) */
 #define CDEV_GPIO	7	/* /dev/gpio0: TLMM pins (gpio(4)) */
 #define CDEV_BPF	8	/* /dev/bpf: packet filter, cloning (net/bpf.c) */
+#define CDEV_PF		9	/* /dev/pf: pf(4) control, cloning (KOPTIONS pf) */
 /* wave1-ipc: pseudo-terminals (OpenBSD names, our own majors) */
 #define CDEV_PTS	13	/* /dev/ttyXX: pty slaves */
 #define CDEV_PTC	14	/* /dev/ptyXX: pty masters */
