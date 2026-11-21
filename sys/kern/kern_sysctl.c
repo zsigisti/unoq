@@ -51,7 +51,7 @@
 static char	hostname[256] = "unoq";
 static char	domainname[256];
 extern struct timespec boottime_ts;
-static const char version[] = OSNAME " " OSRELEASE " (GENERIC) #0: "
+static const char version[] = OSNAME " " OSRELEASE " (" KPROFILE ") #0: "
     __DATE__ " " __TIME__ "\n";
 
 extern const char kern_buildid[];

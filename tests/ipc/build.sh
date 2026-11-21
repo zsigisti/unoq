@@ -1,8 +1,8 @@
 #!/bin/sh
-# Build the ipc tests into <root>/usr/tests/ipc (default obj/root).
+# Build the ipc tests into <root>/usr/tests/ipc (default obj/base/root).
 set -e
 cd "$(dirname "$0")/../.."
-R=${1:-obj/root}
+R=${1:-obj/base/root}
 D=$R/usr/tests/ipc
 mkdir -p $D
 for t in tests/ipc/*_test.c; do

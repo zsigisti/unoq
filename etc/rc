@@ -1,22 +1,30 @@
 #!/bin/ksh
-# /etc/rc: system startup
+# /etc/rc: system startup.  Settings: /etc/rc.conf (defaults), then
+# /etc/rc.conf.profile (the profile this system was built as), then
+# /etc/rc.conf.local (local, kept across upgrades).
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export PATH
+for f in /etc/rc.conf /etc/rc.conf.profile /etc/rc.conf.local; do
+	[ -f $f ] && . $f
+done
+yes() { case $1 in [Yy][Ee][Ss]) return 0;; esac; return 1; }
+
 # reboot(8) and halt run "rc shutdown": keep the clock's offset from the
 # PMIC RTC counter (the RTC itself is read-only on this board)
 if [ "$1" = shutdown ]; then
+	[ -x /etc/rc.shutdown ] && . /etc/rc.shutdown
 	[ -c /dev/rtc ] && o=$(cat /dev/rtc) && [ -n "$o" ] &&
 	    echo "$o" > /var/db/rtc.offset
 	exit 0
 fi
 
-hostname unoq
+hostname ${hostname:-unoq}
 # loopback, as OpenBSD's netstart sets it up
 [ -x /sbin/ifconfig ] && ifconfig lo0 inet 127.0.0.1/8 up 2>/dev/null
 
 # The STM32 MCU: BOOT0 (gpio37) low so it runs its flashed app, not ST's
 # ROM bootloader, then one reset (NRST, gpio38, active low) to apply it.
-if [ -c /dev/gpio0 ] && [ -x /usr/sbin/gpioctl ]; then
+if yes "$mcu_reset" && [ -c /dev/gpio0 ] && [ -x /usr/sbin/gpioctl ]; then
 	gpioctl -q gpio0 37 set out; gpioctl -q gpio0 37 0
 	gpioctl -q gpio0 38 set out; gpioctl -q gpio0 38 0
 	sleep 1; gpioctl -q gpio0 38 1
@@ -75,15 +83,22 @@ done
 pwd_mkdb -p /etc/master.passwd 2>/dev/null
 umask 022
 
-# Network: DHCP through dhcpleased(8) on the board's USB Ethernet link
-# (ecm0) and QEMU's NIC (vio0); resolvd(8) writes /etc/resolv.conf from
-# the name servers it learns.  An interface with no lease after
-# $dhcp_wait seconds gets a fixed fallback (net_fallback below) while
+# Packet filter first, as OpenBSD does: no interface is up without the
+# rules.  A rule set that fails to load leaves pf blocking everything
+# but the console's own link, never open.
+if yes "$pf" && [ -x /sbin/pfctl ] && [ -c /dev/pf ]; then
+	if pfctl -f "$pf_rules"; then
+		pfctl -qe
+	else
+		echo "rc: $pf_rules did not load, blocking all but lo0/ecm0"
+		printf 'set skip on { lo0 ecm0 }\nblock all\n' | pfctl -f - && pfctl -qe
+	fi
+fi
+
+# Network.  dhcpleased(8) takes the interfaces marked for DHCP, resolvd(8)
+# writes /etc/resolv.conf from the name servers it learns.  An interface
+# with no lease after $dhcp_wait seconds gets its fallback_IF while
 # dhcpleased keeps trying; a later lease is added next to it and wins.
-#   ecm0: 10.0.0.2/24, default route and name server 10.0.0.1 (the PC
-#         side NATs 10.0.0.0/24 and runs a DNS forwarder)
-#   vio0: 10.0.2.15/24 only (QEMU user networking)
-dhcp_wait=5
 
 # net_fallback if addr [gateway [nameserver]]
 net_fallback() {
@@ -99,12 +114,34 @@ net_fallback() {
 }
 
 dhcp_ifs=
-for i in ecm0 vio0; do
-	ifconfig $i >/dev/null 2>&1 && dhcp_ifs="$dhcp_ifs $i"
-done
+# netif IF: configure one interface from /etc/hostname.IF, the OpenBSD
+# format: each line is ifconfig arguments, "dhcp" (or "inet autoconf")
+# hands it to dhcpleased, "!cmd" runs cmd with $if set.  The file may hold
+# secrets (wgkey): keep it mode 600.
+netif() {
+	if=$1 f=/etc/hostname.$1
+	if [ ! -f $f ]; then
+		ifconfig $if >/dev/null 2>&1 && dhcp_ifs="$dhcp_ifs $if"
+		return
+	fi
+	case $if in wg*|lo[1-9]*|vether*) ifconfig $if create 2>/dev/null;; esac
+	while read -r line; do
+		case $line in
+		""|\#*)	;;
+		dhcp|"inet autoconf")
+			dhcp_ifs="$dhcp_ifs $if" ;;
+		!*)	eval "${line#!}" ;;
+		*)	eval "ifconfig $if $line" ||
+			    echo "rc: hostname.$if: '${line%% wgkey*}' failed" ;;
+		esac
+	done < $f
+	ifconfig $if up
+}
+
 # fallback name servers from the last boot (the root may be on disk)
 [ -f /etc/resolv.conf ] && grep -q '# rc: fallback' /etc/resolv.conf &&
     sed -i '/# rc: fallback/d' /etc/resolv.conf
+for i in $net_ifs; do netif $i; done
 if [ -n "$dhcp_ifs" ]; then
 	mkdir -p /var/db/dhcpleased /var/empty
 	[ -x /sbin/resolvd ] && resolvd
@@ -124,15 +161,25 @@ if [ -n "$dhcp_ifs" ]; then
 		n=$((n + 1))
 	done
 	for i in $pending; do
-		case $i in
-		ecm0)	net_fallback ecm0 10.0.0.2/24 10.0.0.1 10.0.0.1 ;;
-		vio0)	net_fallback vio0 10.0.2.15/24 ;;
-		esac
+		eval "fb=\$fallback_$i"
+		[ -n "$fb" ] && net_fallback $i $fb
 	done
 fi
+# the rest (tunnels and other virtual interfaces) once the uplink is up
+for f in /etc/hostname.*; do
+	[ -f "$f" ] || continue
+	i=${f#/etc/hostname.}
+	case " $net_ifs " in *" $i "*) continue;; esac
+	netif $i
+done
+[ "${ip_forwarding:-0}" != 0 ] && [ -x /sbin/sysctl ] &&
+    sysctl -q net.inet.ip.forwarding=$ip_forwarding
 
 # vi(1) crash recovery area, as OpenBSD's rc creates it
 mkdir -p /tmp/vi.recover && chmod 1777 /tmp/vi.recover
+# the profile's own startup, then local additions
+[ -f /etc/rc.profile ] && . /etc/rc.profile
 # the duo app chosen with "duo enable APP" (writes this script)
-[ -x /usr/local/duo/autostart ] && /usr/local/duo/autostart
-echo "rc: $(uname -sr) up, $(date)"
+yes "$duo" && [ -x /usr/local/duo/autostart ] && /usr/local/duo/autostart
+[ -f /etc/rc.local ] && . /etc/rc.local
+echo "rc: $(uname -sr) ($(cat /etc/unoq.profile 2>/dev/null)) up, $(date)"
