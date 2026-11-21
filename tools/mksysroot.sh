@@ -4,7 +4,7 @@
 # so these headers are used verbatim.
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-SRC=$(cd "$(dirname "$0")/../../src" && pwd)
+SRC=$ROOT/contrib/openbsd
 OUT=${1:-$(cd "$(dirname "$0")/.." && pwd)/obj/sysroot}
 INC=$OUT/usr/include
 rm -rf "$INC"
@@ -17,6 +17,7 @@ for d in arpa protocols rpc rpcsvc; do
 done
 for d in crypto ddb dev isofs miscfs msdosfs net netinet netinet6 \
     netmpls net80211 nfs ntfs scsi sys ufs uvm; do
+	[ -d "$SRC/sys/$d" ] || continue	# contrib/openbsd holds only what is used
 	(cd "$SRC/sys" && find "$d" -name '*.h' | while read -r f; do
 		mkdir -p "$INC/$(dirname "$f")"; cp "$f" "$INC/$f"; done)
 done

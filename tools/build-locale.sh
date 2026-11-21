@@ -5,7 +5,7 @@
 #   usage: tools/build-locale.sh <root>
 set -e
 cd "$(dirname "$0")/.."
-S=$(cd ../src && pwd)
+S=$(cd contrib/openbsd && pwd)
 R=$1
 D=obj/build/mklocale
 mkdir -p $D/locale

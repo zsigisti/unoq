@@ -1,0 +1,7 @@
+Third-party sources built into the userland, unmodified.
+
+openbsd/        OpenBSD base sources (see openbsd/README)
+mtools-4.0.48/  GNU mtools, the EFI partition tools board.sh upgrades
+                use; from https://ftp.gnu.org/gnu/mtools/mtools-4.0.48.tar.gz
+                (signature checked when fetched; sha256
+                88f273c6629ad5464482e98a9980727f585eead8736c50717c95e36f05ca05dc)
