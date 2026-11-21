@@ -1,10 +1,11 @@
 #!/bin/sh
 # Drive the Arduino UNO Q running unoq, over its USB console (tools/con.py).
+# PROFILE=relay board.sh upgrade installs that profile (default: base).
 #
-#   board.sh upgrade    build userland + kernel, install obj/base.tgz, try
+#   board.sh upgrade    build userland + kernel, install base.tgz, try
 #                       the new kernel once, promote it to known-good if it
 #                       comes up
-#   board.sh try        kernel only: put obj/efiboot.efi on the board as a
+#   board.sh try        kernel only: put efiboot.efi on the board as a
 #                       one-time try boot, reboot, report what came up
 #                       (promote with "board.sh promote")
 #   board.sh promote    make the running try kernel the known-good one
@@ -16,6 +17,7 @@
 # so a bad update costs one reset, never the board.
 set -e
 cd "$(dirname "$0")/.."
+P=${PROFILE:-base}; O=obj/$P; mkdir -p $O
 
 CON=tools/con.py
 ESPDEV=/dev/sd0i
@@ -44,12 +46,12 @@ con_reboot() {
 upgrade() {
 	# base.tgz (and the ramdisk in the loader) only come from the userland
 	# build; plain make would ship a stale /etc/rc or stale binaries
-	tools/build-userland.sh >obj/userland.log 2>&1 ||
-	    { tail -20 obj/userland.log; exit 1; }
-	make -s
-	id=$(sed -n 's/.*"\(.*\)".*/\1/p' obj/buildid.c)
-	$CON put obj/base.tgz /tmp/base.tgz
-	$CON put obj/efiboot.efi /tmp/unoq.efi
+	tools/build-userland.sh $P >$O/userland.log 2>&1 ||
+	    { tail -20 $O/userland.log; exit 1; }
+	make -s PROFILE=$P
+	id=$(sed -n 's/.*"\(.*\)".*/\1/p' $O/buildid.c)
+	$CON put $O/base.tgz /tmp/base.tgz
+	$CON put $O/efiboot.efi /tmp/unoq.efi
 	$CON sh "set -e; cd / && tar -xzpf /tmp/base.tgz && rm /tmp/base.tgz
 	sync; unoq-verify | tail -1
 	mcopy -o -i $ESPDEV /tmp/unoq.efi ::/EFI/unoq/unoq.efi
@@ -67,8 +69,8 @@ upgrade() {
 }
 
 try_kernel() {
-	make -s
-	$CON put obj/efiboot.efi /tmp/unoq.efi
+	make -s PROFILE=$P
+	$CON put $O/efiboot.efi /tmp/unoq.efi
 	$CON sh "set -e; mcopy -o -i $ESPDEV /tmp/unoq.efi ::/EFI/unoq/unoq.efi
 	: > /tmp/try; mcopy -o -i $ESPDEV /tmp/try ::/EFI/unoq/try; sync" 300
 	con_reboot
@@ -82,13 +84,13 @@ promote() {
 }
 
 esp_setup() {
-	make -s
-	$CON put obj/efiboot.efi /tmp/unoq.efi
+	make -s PROFILE=$P
+	$CON put $O/efiboot.efi /tmp/unoq.efi
 	printf 'title   unoq\nefi     /EFI/unoq/good.efi\noptions %s\n' \
-	    "$BOOTOPTS" > obj/unoq.conf
-	printf 'default unoq.conf\ntimeout 0\n' > obj/loader.conf
-	$CON put obj/unoq.conf /tmp/unoq.conf
-	$CON put obj/loader.conf /tmp/loader.conf
+	    "$BOOTOPTS" > $O/unoq.conf
+	printf 'default unoq.conf\ntimeout 0\n' > $O/loader.conf
+	$CON put $O/unoq.conf /tmp/unoq.conf
+	$CON put $O/loader.conf /tmp/loader.conf
 	$CON sh "set -e; E=$ESPDEV
 	mcopy -o -i \$E /tmp/unoq.efi ::/EFI/unoq/good.efi
 	mcopy -o -i \$E /tmp/unoq.efi ::/EFI/unoq/unoq.efi

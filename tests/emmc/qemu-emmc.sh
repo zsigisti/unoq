@@ -9,7 +9,7 @@
 cd "$(dirname "$0")/../.."
 T=${TMPDIR:-/tmp}/emmc-qemu.$$
 mkdir -p $T
-CMDLINE=obj/esp/cmdline.txt
+CMDLINE=obj/${PROFILE:-base}/esp/cmdline.txt
 saved=$(cat $CMDLINE 2>/dev/null)
 trap 'printf "%s\n" "$saved" > $CMDLINE; rm -rf $T' EXIT
 fails=0
