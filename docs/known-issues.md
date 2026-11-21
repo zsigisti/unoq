@@ -58,6 +58,22 @@ first within each section.
   (gpio38) at boot.
 
 ## Network
+- USB link is CDC-NCM since 2026-11-21 (was ECM): Windows has a driver
+  for it. Measured on the board with Linux cdc_ncm, 50 MiB nc with
+  matching hashes: host->board 23.9 MiB/s (ECM ~20), board->host
+  11.7 MiB/s (ECM 14-19). Blocks are 16 KiB to the host, 4 KiB from it
+  (a 16 KiB limit halved board->host: Linux holds the ACKs back); host
+  cdc_ncm tx_timer_usecs made no difference. Not found yet.
+- Windows 11 (Tiny11 in QEMU, board passed through, 2026-11-21): UsbNcm
+  and the COM port bind with no driver install (Microsoft OS descriptor,
+  compatible ID WINNCM); ping, 20 MiB TCP each way with matching hashes.
+  Two board bugs found that Linux hosts never trigger: a bus reset in the
+  middle of a control transfer left ep0 deaf (now ep0_restart), and
+  Windows continues a block that is a multiple of 512 bytes with the next
+  one in the same transfer (the parser now walks every block in it).
+  Speed through the passthrough was 1.6 MiB/s board->Windows, which
+  says more about QEMU's usb-host than the board; not measured on a real
+  Windows PC.
 - ecm0: link state is always reported up; it does not follow `ecm_up`
   (host opening/closing the link). Frames sent while the host has the
   link closed are dropped and counted as output errors.

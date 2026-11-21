@@ -33,6 +33,8 @@ including base's files and editing them; nothing is copied.
   profile's settings; `rc.profile` runs at the end of boot.
 - anything else the profile's own steps install (the relay's `relayctl`).
 
+The OpenBSD userland sources and GNU mtools the build uses are vendored in
+`contrib/` (see `contrib/README`); nothing outside this tree is read.
 Libraries, the sysroot and host tools are built once in `obj/` and shared.
 Everything a profile builds goes to `obj/<name>/`. The build id (`uname -v`)
 and `kern.version` carry the profile name, and `/etc/unoq.profile` holds it.
@@ -62,15 +64,22 @@ tunnel: private and LAN ranges, the relay's own addresses, and any connection
 to the relay itself. The one exception is ping to its wg0 address, for health
 checks. The relay can't be used to reach the network it sits in.
 
-Uplink: USB Ethernet (CDC-ECM, `ecm0`) over the board's USB-C port. The host
-side has to speak CDC-ECM. Linux does (`cdc_ether`), and so does OpenWrt with
-`kmod-usb-net-cdc-ether`. Most ISP routers, the Technicolor gateway included,
-use their USB port for storage only and won't see it as a network card.
+Uplink: USB Ethernet over the board's USB-C port, CDC-NCM (`ecm0` on the
+board; the name stayed from the older ECM link). Linux (`cdc_ncm`), macOS,
+OpenWrt (`kmod-usb-net-cdc-ncm`) and Windows 10 2004+/11 (UsbNcm, picked
+by the board's Microsoft OS descriptor, no driver install) all have it.
+Most ISP routers, the Technicolor gateway included, use their USB port for
+storage only and won't see it as a network card.
 
-- **OpenWrt router**: install `kmod-usb-net-cdc-ether` and add `usb0` to
+- **OpenWrt router**: install `kmod-usb-net-cdc-ncm` and add `usb0` to
   the `lan` bridge. The relay then gets a normal LAN lease from the router.
-- **PC**: duo-netd (`../duo/host/net`) relays DHCP to the home router, or
-  NATs 10.0.0.0/24. Without either, rc falls back to 10.0.0.2 via 10.0.0.1.
+- **Linux PC**: duo-netd (`../duo/host/net`) relays DHCP to the home
+  router, or NATs 10.0.0.0/24. Without either, rc falls back to 10.0.0.2
+  via 10.0.0.1.
+- **Windows PC**: the board shows up as a network adapter ("UsbNcm Host
+  Device") and a COM port. For internet, share the PC's own connection
+  with it (adapter properties, Sharing tab, Internet Connection Sharing):
+  Windows then hands the board a 192.168.137.x lease.
 
 Setting one up:
 

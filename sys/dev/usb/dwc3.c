@@ -124,12 +124,23 @@ struct trb {
 #define EP_DATA_OUT	2	/* ep1 OUT */
 #define EP_DATA_IN	3	/* ep1 IN */
 #define EP_NOTIFY_IN	5	/* ep2 IN */
-#define EP_NET_NOTIFY	7	/* ep3 IN: CDC-ECM notifications */
+#define EP_NET_NOTIFY	7	/* ep3 IN: CDC-NCM notifications */
 #define EP_NET_OUT	8	/* ep4 OUT: frames from the host */
 #define EP_NET_IN	9	/* ep4 IN: frames to the host */
 #define NET_IFACE_COMM	2
 #define NET_IFACE_DATA	3
 #define HS_BULK_MPS	512
+/*
+ * NCM transfer block sizes.  To the host: big blocks, several full frames
+ * per transfer.  From the host: small, because Linux's cdc_ncm holds
+ * outgoing frames until a block fills or its timer runs out, and in a
+ * board->host stream those frames are the ACKs (16 KiB halved that
+ * direction's throughput).
+ */
+#define NTB_MAX		16384	/* to the host (dwNtbInMaxSize) */
+#define NTB_OUT_MAX	4096	/* from the host (dwNtbOutMaxSize) */
+#define NTB_ORDER	2	/* NTB_MAX as contiguous pages: 2^2 */
+#define MS_VENDOR_CODE	0x5a	/* bRequest for the Microsoft OS descriptor */
 
 /* ---- USB protocol ---- */
 struct usb_setup {
@@ -157,7 +168,7 @@ static const uint8_t dev_desc[18] = {
 	0xef, 0x02, 0x01,		/* misc / IAD */
 	64,
 	0x09, 0x12, 0x01, 0x00,		/* pid.codes test VID 0x1209 PID 0x0001 */
-	0x00, 0x01,			/* bcdDevice 1.00 */
+	0x01, 0x01,			/* bcdDevice 1.01 (NCM; hosts re-read) */
 	1, 2, 3, 1
 };
 
@@ -165,7 +176,7 @@ static const uint8_t qual_desc[10] = {
 	10, 6, 0x00, 0x02, 0xef, 0x02, 0x01, 64, 1, 0
 };
 
-#define CFG_LEN	154
+#define CFG_LEN	160
 static const uint8_t cfg_desc[CFG_LEN] = {
 	9, 2, CFG_LEN, 0, 4, 1, 0, 0x80, 250,	/* config: 4 ifaces, 500 mA */
 	8, 11, 0, 2, 2, 2, 1, 0,		/* IAD: ifaces 0-1, CDC ACM */
@@ -178,24 +189,53 @@ static const uint8_t cfg_desc[CFG_LEN] = {
 	9, 4, 1, 0, 2, 0x0a, 0, 0, 0,		/* iface 1: data, 2 eps */
 	7, 5, 0x01, 2, 0x00, 0x02, 0,		/* ep1 OUT bulk 512 */
 	7, 5, 0x81, 2, 0x00, 0x02, 0,		/* ep1 IN bulk 512 */
-	/* CDC-ECM: USB Ethernet to the host (net/if_ecm.c side: dwc3 below) */
-	8, 11, 2, 2, 2, 6, 0, 0,		/* IAD: ifaces 2-3, CDC ECM */
-	9, 4, 2, 0, 1, 2, 6, 0, 0,		/* iface 2: comm, 1 ep */
+	/*
+	 * CDC-NCM: USB Ethernet to the host (net/if_ecm.c side: dwc3 below).
+	 * NCM rather than ECM because Windows 10/11 ship a driver for it
+	 * (UsbNcm); Linux, macOS and OpenWrt (cdc_ncm) have one too.
+	 */
+	8, 11, 2, 2, 2, 0x0d, 0, 0,		/* IAD: ifaces 2-3, CDC NCM */
+	9, 4, 2, 0, 1, 2, 0x0d, 0, 0,		/* iface 2: comm, 1 ep */
 	5, 0x24, 0x00, 0x10, 0x01,		/* CDC header 1.10 */
 	5, 0x24, 0x06, 2, 3,			/* union: master 2, slave 3 */
 	13, 0x24, 0x0f, 4, 0, 0, 0, 0,		/* ethernet: MAC = string 4 */
 	    0xea, 0x05, 0, 0, 0,		/*   max segment 1514 */
+	6, 0x24, 0x1a, 0x00, 0x01, 0x01,	/* NCM 1.0: packet filter req */
 	7, 5, 0x83, 3, 16, 0, 9,		/* ep3 IN interrupt */
-	9, 4, 3, 0, 0, 0x0a, 0, 0, 0,		/* iface 3 alt 0: no traffic */
-	9, 4, 3, 1, 2, 0x0a, 0, 0, 0,		/* iface 3 alt 1: 2 eps */
+	9, 4, 3, 0, 0, 0x0a, 0, 1, 0,		/* iface 3 alt 0: no traffic */
+	9, 4, 3, 1, 2, 0x0a, 0, 1, 0,		/* iface 3 alt 1: 2 eps, NTB */
 	7, 5, 0x04, 2, 0x00, 0x02, 0,		/* ep4 OUT bulk 512 */
 	7, 5, 0x84, 2, 0x00, 0x02, 0,		/* ep4 IN bulk 512 */
 };
 _Static_assert(sizeof(cfg_desc) == CFG_LEN, "config descriptor length");
 
-/* string 4: the host side's MAC for the ECM link (ours is ...:02) */
+/* string 4: the host side's MAC for the NCM link (ours is ...:02) */
 static const char *const strings[] = { NULL, OSNAME, "UNO Q console",
     "0001", "020000554E01" };
+
+/* NCM transfer block limits: NTB16 only, NTB_MAX each way, datagrams
+ * 4-byte aligned, no limit on datagrams per block */
+static const uint8_t ntb_params[28] = {
+	28, 0, 0x01, 0x00,			/* length, formats: NTB16 */
+	NTB_MAX & 0xff, NTB_MAX >> 8, 0, 0,	/* dwNtbInMaxSize */
+	4, 0, 0, 0, 4, 0, 0, 0,			/* in divisor, rem, align */
+	NTB_OUT_MAX & 0xff, NTB_OUT_MAX >> 8, 0, 0, /* dwNtbOutMaxSize */
+	4, 0, 0, 0, 4, 0, 0, 0,			/* out divisor, rem, align, max */
+};
+
+/* Microsoft OS 1.0 descriptors */
+static const uint8_t ms_os_string[18] = {
+	18, 3, 'M', 0, 'S', 0, 'F', 0, 'T', 0, '1', 0, '0', 0, '0', 0,
+	MS_VENDOR_CODE, 0
+};
+static const uint8_t ms_compat_id[40] = {
+	40, 0, 0, 0, 0x00, 0x01, 0x04, 0x00,	/* length, version 1.0, index 4 */
+	1, 0, 0, 0, 0, 0, 0, 0,			/* one function */
+	NET_IFACE_COMM, 1,			/* first interface, reserved */
+	'W', 'I', 'N', 'N', 'C', 'M', 0, 0,	/* compatible ID */
+	0, 0, 0, 0, 0, 0, 0, 0,			/* sub-compatible ID */
+	0, 0, 0, 0, 0, 0
+};
 
 /* ---- state ---- */
 enum ep0state { EP0_SETUP, EP0_DATA, EP0_STATUS };
@@ -215,6 +255,8 @@ struct dwc3 {
 	paddr_t		 rx_pa, tx_pa;
 	uint32_t	 evt_pos;
 
+	uint8_t		 xfer_rsc[16];	/* transfer resource per physical ep */
+	uint8_t		 xfer_active[16]; /* a started transfer not completed */
 	enum ep0state	 ep0state;
 	int		 ep0_dir_in;	/* data stage direction */
 	int		 ep0_three;	/* has a data stage */
@@ -234,8 +276,12 @@ struct dwc3 {
 	char		 txq[16384];
 	unsigned	 txq_head, txq_tail;
 
-	/* CDC-ECM */
+	/* CDC-NCM */
 	int		 net_alt;	/* data interface alt setting */
+	uint32_t	 ntb_in_max;	/* host's NTB input size, <= NTB_MAX */
+	uint16_t	 ntb_seq;	/* NTH16 sequence of our NTBs */
+	int		 ntb_in_size_out; /* SET_NTB_INPUT_SIZE data pending */
+	int		 net_ntf_next;	/* notification after the current one */
 	struct trb	*net_out_trb, *net_in_trb, *net_ntf_trb;
 	uint8_t		*net_rx, *net_tx, *net_ntf;
 	int		 net_rx_busy, net_tx_busy, net_tx_zlp;
@@ -249,6 +295,17 @@ struct dwc3 {
 };
 
 static struct dwc3 *sc0;
+
+static inline uint16_t le16dec(const uint8_t *p) { return p[0] | p[1] << 8; }
+static inline uint32_t le32dec(const uint8_t *p)
+{
+	return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
+}
+static inline void le16enc(uint8_t *p, uint16_t v) { p[0] = v; p[1] = v >> 8; }
+static inline void le32enc(uint8_t *p, uint32_t v)
+{
+	p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24;
+}
 static int	usbdebug;	/* "usbdebug" on the command line */
 
 static inline uint32_t rd(struct dwc3 *sc, uint32_t r) { return mmio_read32(sc->base + r); }
@@ -314,8 +371,41 @@ trb_start(struct dwc3 *sc, int ep, struct trb *t, paddr_t buf, uint32_t len,
 	paddr_t tp = va2pa(t);
 	int r = depcmd(sc, ep, CMD_STARTTRANSFER, (uint32_t)(tp >> 32),
 	    (uint32_t)tp, 0);
-	if (r < 0)
+	if (r < 0) {
 		printf("dwc3: ep%d start transfer failed (%d)\n", ep, r);
+		return;
+	}
+	sc->xfer_rsc[ep] = CMD_RSC_IDX((uint32_t)r);
+	sc->xfer_active[ep] = 1;
+}
+
+/* end a transfer still in flight; the controller wants its resource */
+static void
+ep_end(struct dwc3 *sc, int ep)
+{
+	if (!sc->xfer_active[ep])
+		return;
+	depcmd(sc, ep, CMD_ENDTRANSFER | CMD_FORCERM |
+	    CMD_PARAM(sc->xfer_rsc[ep]), 0, 0, 0);
+	sc->xfer_active[ep] = 0;
+}
+
+/*
+ * A bus reset or disconnect in the middle of a control transfer (Windows
+ * resets right after its first 64-byte device-descriptor read, QEMU's
+ * passthrough resets several times) leaves ep0's data or status transfer
+ * pending and no setup buffer armed: the next SETUP is never answered.
+ * End what is in flight and wait for a new SETUP.
+ */
+static void ep0_setup_stage(struct dwc3 *);
+static void
+ep0_restart(struct dwc3 *sc)
+{
+	if (sc->ep0state == EP0_SETUP && sc->xfer_active[EP0OUT])
+		return;
+	ep_end(sc, EP0OUT);
+	ep_end(sc, EP0IN);
+	ep0_setup_stage(sc);
 }
 
 /* ---- control endpoint ---- */
@@ -379,6 +469,8 @@ ep0_status(struct dwc3 *sc)
 
 static void acm_start_rx(struct dwc3 *);
 static void net_set_alt(struct dwc3 *, int);
+static void net_start_rx(struct dwc3 *);
+static void net_kick_tx(struct dwc3 *);
 static void acm_kick_tx(struct dwc3 *);
 
 static void
@@ -400,6 +492,7 @@ set_config(struct dwc3 *sc, int cfg)
 	    (1U << EP_NET_OUT) | (1U << EP_NET_IN));
 	sc->net_alt = 0;
 	sc->net_rx_busy = sc->net_tx_busy = sc->net_tx_zlp = 0;
+	sc->ntb_in_max = NTB_MAX;
 	sc->configured = 1;
 	sc->rx_busy = sc->tx_busy = 0;
 	sc->rx_off = sc->rx_len = 0;
@@ -449,14 +542,43 @@ handle_setup(struct dwc3 *sc)
 	}
 	sc->line_coding_out = 0;
 
+	sc->ntb_in_size_out = 0;
+
 	if (type == 0x20 && (s->bmRequestType & 0x1f) == 1 &&
-	    (s->wIndex & 0xff) == NET_IFACE_COMM) {	/* class (CDC ECM) */
+	    (s->wIndex & 0xff) == NET_IFACE_COMM) {	/* class (CDC NCM) */
 		switch (s->bRequest) {
 		case 0x43:	/* SET_ETHERNET_PACKET_FILTER: we take all */
 			sc->ep0_pending_status = 1;
 			return;
+		case 0x80:	/* GET_NTB_PARAMETERS */
+			ep0_data_in(sc, ntb_params, sizeof(ntb_params));
+			return;
+		case 0x83:	/* GET_NTB_FORMAT: always NTB16 */
+			buf[0] = buf[1] = 0;
+			ep0_data_in(sc, buf, 2);
+			return;
+		case 0x84:	/* SET_NTB_FORMAT: only NTB16 */
+			if (s->wValue != 0)
+				break;
+			sc->ep0_pending_status = 1;
+			return;
+		case 0x85:	/* GET_NTB_INPUT_SIZE */
+			le32enc(buf, sc->ntb_in_max);
+			ep0_data_in(sc, buf, 4);
+			return;
+		case 0x86:	/* SET_NTB_INPUT_SIZE (4 or 8 bytes) */
+			sc->ntb_in_size_out = 1;
+			ep0_data_out(sc);
+			return;
 		}
 		ep0_stall(sc);
+		return;
+	}
+	/* Microsoft OS 1.0 extended compat ID: Windows loads UsbNcm for the
+	 * function with compatible ID WINNCM (see string 0xee) */
+	if (type == 0x40 && s->bRequest == MS_VENDOR_CODE && s->wIndex == 4 &&
+	    (s->bmRequestType & 0x80)) {
+		ep0_data_in(sc, ms_compat_id, sizeof(ms_compat_id));
 		return;
 	}
 	if (type == 0x20) {		/* class (CDC ACM) */
@@ -497,6 +619,11 @@ handle_setup(struct dwc3 *sc)
 			ep0_data_in(sc, cfg_desc, sizeof(cfg_desc));
 			return;
 		case 3:
+			if (idx == 0xee) {	/* Microsoft OS string */
+				ep0_data_in(sc, ms_os_string,
+				    sizeof(ms_os_string));
+				return;
+			}
 			if ((n = string_desc(idx, buf)) == 0)
 				break;
 			ep0_data_in(sc, buf, n);
@@ -543,6 +670,18 @@ handle_setup(struct dwc3 *sc)
 			int ep = ((addr & 0xf) << 1) | ((addr & 0x80) ? 1 : 0);
 			if (ep > 1)
 				depcmd(sc, ep, CMD_CLEARSTALL, 0, 0, 0);
+			/* a halt ends what was queued: start the network
+			 * endpoints again */
+			if (ep == EP_NET_OUT && sc->net_alt == 1) {
+				ep_end(sc, ep);
+				sc->net_rx_busy = 0;
+				net_start_rx(sc);
+			} else if (ep == EP_NET_IN && sc->net_alt == 1) {
+				ep_end(sc, ep);
+				sc->net_tx_busy = sc->net_tx_zlp = 0;
+				net_kick_tx(sc);
+			}
+			printf("dwc3: host cleared halt on ep%d\n", ep);
 		}
 		sc->ep0_pending_status = 1;
 		return;
@@ -554,6 +693,7 @@ static void
 ep0_event(struct dwc3 *sc, int ep, int evt, int status)
 {
 	if (evt == DEPEVT_XFERCOMPLETE) {
+		sc->xfer_active[ep] = 0;
 		switch (sc->ep0state) {
 		case EP0_SETUP:
 			handle_setup(sc);
@@ -562,6 +702,12 @@ ep0_event(struct dwc3 *sc, int ep, int evt, int status)
 			if (!sc->ep0_dir_in && sc->line_coding_out) {
 				dcache_inv_poc((vaddr_t)sc->ep0_buf, 64);
 				memcpy(sc->line_coding, sc->ep0_buf, 7);
+			}
+			if (!sc->ep0_dir_in && sc->ntb_in_size_out) {
+				dcache_inv_poc((vaddr_t)sc->ep0_buf, 64);
+				uint32_t n = le32dec(sc->ep0_buf);
+				sc->ntb_in_max = n < 2048 ? 2048 :
+				    n > NTB_MAX ? NTB_MAX : n;
 			}
 			sc->ep0_pending_status = 1;
 			break;
@@ -640,7 +786,16 @@ acm_kick_tx(struct dwc3 *sc)
 	trb_start(sc, EP_DATA_IN, sc->in_trb, sc->tx_pa, n, TRBCTL_NORMAL);
 }
 
-/* ---- CDC-ECM: Ethernet frames to and from the host ---- */
+/*
+ * ---- CDC-NCM: Ethernet frames to and from the host ----
+ * Frames travel in NCM transfer blocks (NTB16): a 12-byte header (NTH16),
+ * one datagram pointer table (NDP16) and the frames, each 4-byte aligned.
+ * We pack as many queued frames as fit into one block; the host may send
+ * any number per block, and several pointer tables.
+ */
+#define NTH16_SIG	0x484d434e	/* "NCMH" */
+#define NDP16_SIG	0x304d434e	/* "NCM0": no CRC */
+#define NTH16_LEN	12
 
 void	(*ecm_input)(const uint8_t *, size_t);	/* set by the network side;
 						   called with the controller
@@ -656,8 +811,11 @@ net_start_rx(struct dwc3 *sc)
 	if (sc->net_alt != 1 || sc->net_rx_busy)
 		return;
 	sc->net_rx_busy = 1;
-	sc->net_rx_req = 2048;		/* a multiple of the packet size */
-	dcache_wbinv_poc((vaddr_t)sc->net_rx, 2048);
+	/* exactly what we advertise: Linux pads blocks to that size and ends
+	 * them without a short packet, so a bigger request would sit and
+	 * wait for the next block */
+	sc->net_rx_req = NTB_OUT_MAX;
+	dcache_wbinv_poc((vaddr_t)sc->net_rx, NTB_OUT_MAX);
 	trb_start(sc, EP_NET_OUT, sc->net_out_trb, va2pa(sc->net_rx),
 	    sc->net_rx_req, TRBCTL_NORMAL);
 }
@@ -678,52 +836,174 @@ net_kick_tx(struct dwc3 *sc)
 	}
 	if (sc->net_txq_head == sc->net_txq_tail)
 		return;
-	len = sc->net_txq[sc->net_txq_head].len;
-	memcpy(sc->net_tx, sc->net_txq[sc->net_txq_head].data, len);
-	sc->net_txq_head = (sc->net_txq_head + 1) % NET_TXQ;
+
+	/* how many queued frames fit: header, table (n entries + the
+	 * terminator), frames at 4-byte boundaries */
+	unsigned n = 0, q = sc->net_txq_head;
+	uint32_t data = 0;
+	while (q != sc->net_txq_tail && n < 64) {
+		uint32_t fl = (sc->net_txq[q].len + 3) & ~3U;
+		uint32_t ndp = 8 + 4 * (n + 2);
+		if (NTH16_LEN + ndp + data + fl > sc->ntb_in_max)
+			break;
+		data += fl;
+		n++;
+		q = (q + 1) % NET_TXQ;
+	}
+	uint8_t *b = sc->net_tx;
+	uint32_t ndplen = 8 + 4 * (n + 1);
+	uint32_t off = NTH16_LEN + ndplen;	/* both multiples of 4 */
+	le32enc(b, NTH16_SIG);
+	le16enc(b + 4, NTH16_LEN);
+	le16enc(b + 6, sc->ntb_seq++);
+	le16enc(b + 10, NTH16_LEN);		/* the table follows */
+	uint8_t *ndp = b + NTH16_LEN;
+	le32enc(ndp, NDP16_SIG);
+	le16enc(ndp + 4, ndplen);
+	le16enc(ndp + 6, 0);			/* no next table */
+	for (unsigned i = 0; i < n; i++) {
+		uint16_t fl = sc->net_txq[sc->net_txq_head].len;
+		memcpy(b + off, sc->net_txq[sc->net_txq_head].data, fl);
+		le16enc(ndp + 8 + 4 * i, off);
+		le16enc(ndp + 10 + 4 * i, fl);
+		off += (fl + 3) & ~3U;
+		sc->net_txq_head = (sc->net_txq_head + 1) % NET_TXQ;
+	}
+	le32enc(ndp + 8 + 4 * n, 0);		/* terminator */
+	len = off;
+	le16enc(b + 8, len);			/* wBlockLength */
 	if (ecm_txspace)
 		ecm_txspace();
-	sc->net_tx_zlp = (len % HS_BULK_MPS) == 0;
+	/* a block of exactly ntb_in_max ends the host's read by itself;
+	 * a shorter multiple of the packet size needs a zero-length one */
+	sc->net_tx_zlp = (len % HS_BULK_MPS) == 0 && len < sc->ntb_in_max;
 	sc->net_tx_busy = 1;
 	dcache_wb_poc((vaddr_t)sc->net_tx, len);
 	trb_start(sc, EP_NET_IN, sc->net_in_trb, va2pa(sc->net_tx), len,
 	    TRBCTL_NORMAL);
 }
 
-/* NETWORK_CONNECTION notification: the host only brings the link up then */
+/*
+ * Link notifications: CONNECTION_SPEED_CHANGE, then NETWORK_CONNECTION
+ * once that one is sent (Linux's gadget does the same; Windows wants the
+ * speed before it shows the link up).
+ */
+#define NTF_SPEED	1
+#define NTF_CONNECT	2
 static void
-net_notify(struct dwc3 *sc, int up)
+net_notify(struct dwc3 *sc, int what)
 {
 	uint8_t *n = sc->net_ntf;
+	uint32_t len = 8;
 
+	memset(n, 0, 16);
 	n[0] = 0xa1;			/* class, interface, device-to-host */
-	n[1] = 0x00;			/* NETWORK_CONNECTION */
-	n[2] = up;
-	n[3] = 0;
 	n[4] = NET_IFACE_COMM;
-	n[5] = n[6] = n[7] = 0;
-	dcache_wb_poc((vaddr_t)n, 8);
-	trb_start(sc, EP_NET_NOTIFY, sc->net_ntf_trb, va2pa(n), 8,
+	if (what == NTF_SPEED) {
+		n[1] = 0x2a;		/* CONNECTION_SPEED_CHANGE */
+		n[6] = 8;		/* wLength */
+		le32enc(n + 8, 480000000);	/* down, up: high speed */
+		le32enc(n + 12, 480000000);
+		len = 16;
+		sc->net_ntf_next = NTF_CONNECT;
+	} else {
+		n[1] = 0x00;		/* NETWORK_CONNECTION */
+		n[2] = 1;		/* connected */
+		sc->net_ntf_next = 0;
+	}
+	dcache_wb_poc((vaddr_t)n, len);
+	trb_start(sc, EP_NET_NOTIFY, sc->net_ntf_trb, va2pa(n), len,
 	    TRBCTL_NORMAL);
+}
+
+/* the first few dropped transfer blocks are logged with why */
+static int ntb_bad_logged;
+static void
+ntb_bad(const uint8_t *b, uint32_t got, const char *why)
+{
+	if (ntb_bad_logged++ >= 8)
+		return;
+	printf("dwc3: NCM block dropped (%s), %u bytes:", why, got);
+	for (uint32_t i = 0; i < 16 && i < got; i++)
+		printf(" %02x", b[i]);
+	printf("\n");
+}
+
+/*
+ * Hand each datagram of the received NTB16s to the network side.  A
+ * transfer may hold more than one block (a block of exactly the size we
+ * asked for ends without a short packet, so the next one follows in the
+ * same transfer).  Anything malformed drops the rest of the transfer.
+ */
+static void
+net_rx_ntb(const uint8_t *b, uint32_t got)
+{
+	while (got >= NTH16_LEN) {
+		if (le32dec(b) != NTH16_SIG || le16dec(b + 4) != NTH16_LEN) {
+			ntb_bad(b, got, "no NTH16");
+			return;
+		}
+		uint32_t blen = le16dec(b + 8);
+		if (blen == 0 || blen > got)	/* 0: runs to the end */
+			blen = got;
+		if (blen < NTH16_LEN) {
+			ntb_bad(b, got, "short block");
+			return;
+		}
+		uint32_t ndp = le16dec(b + 10);
+		for (int tables = 0; ndp != 0 && tables < 8; tables++) {
+			if ((ndp & 3) || ndp + 16 > blen ||
+			    le32dec(b + ndp) != NDP16_SIG) {
+				ntb_bad(b, got, "bad NDP16");
+				return;
+			}
+			uint32_t nlen = le16dec(b + ndp + 4);
+			if (nlen < 16 || ndp + nlen > blen) {
+				ntb_bad(b, got, "NDP16 length");
+				return;
+			}
+			for (uint32_t e = 8; e + 4 <= nlen; e += 4) {
+				uint32_t at = le16dec(b + ndp + e);
+				uint32_t fl = le16dec(b + ndp + e + 2);
+				if (at == 0 || fl == 0)
+					break;
+				if (fl < 14 || at + fl > blen) {
+					ntb_bad(b, got, "datagram bounds");
+					return;
+				}
+				if (ecm_input)
+					ecm_input(b + at, fl);
+			}
+			ndp = le16dec(b + ndp + 6);
+		}
+		blen = (blen + 3) & ~3U;
+		if (blen >= got)
+			return;
+		b += blen;
+		got -= blen;
+	}
 }
 
 static void
 net_set_alt(struct dwc3 *sc, int alt)
 {
 	if (sc->net_alt == 1 && alt != 1) {
-		depcmd(sc, EP_NET_OUT, CMD_ENDTRANSFER | CMD_FORCERM, 0, 0, 0);
-		depcmd(sc, EP_NET_IN, CMD_ENDTRANSFER | CMD_FORCERM, 0, 0, 0);
+		ep_end(sc, EP_NET_OUT);
+		ep_end(sc, EP_NET_IN);
+		ep_end(sc, EP_NET_NOTIFY);
 		sc->net_rx_busy = sc->net_tx_busy = sc->net_tx_zlp = 0;
+		sc->net_ntf_next = 0;
 	}
 	sc->net_alt = alt;
 	ecm_up = alt == 1;
 	if (alt == 1) {
+		sc->ntb_seq = 0;
 		net_start_rx(sc);
-		net_notify(sc, 1);
+		net_notify(sc, NTF_SPEED);
 		net_kick_tx(sc);
 	}
 	if (usbdebug)
-		printf("dwc3: ECM link %s\n", alt == 1 ? "up" : "down");
+		printf("dwc3: NCM link %s\n", alt == 1 ? "up" : "down");
 }
 
 int
@@ -767,6 +1047,7 @@ data_event(struct dwc3 *sc, int ep, int evt)
 {
 	if (evt != DEPEVT_XFERCOMPLETE)
 		return;
+	sc->xfer_active[ep] = 0;
 	if (ep == EP_DATA_OUT) {
 		dcache_inv_poc((vaddr_t)sc->out_trb, sizeof(struct trb));
 		uint32_t left = sc->out_trb->size & 0xffffff;
@@ -782,13 +1063,15 @@ data_event(struct dwc3 *sc, int ep, int evt)
 		dcache_inv_poc((vaddr_t)sc->net_out_trb, sizeof(struct trb));
 		uint32_t got = sc->net_rx_req - (sc->net_out_trb->size & 0xffffff);
 		dcache_inv_poc((vaddr_t)sc->net_rx, got ? got : 1);
-		if (got >= 14 && ecm_input)
-			ecm_input(sc->net_rx, got);
+		net_rx_ntb(sc->net_rx, got);
 		sc->net_rx_busy = 0;
 		net_start_rx(sc);
 	} else if (ep == EP_NET_IN) {
 		sc->net_tx_busy = 0;
 		net_kick_tx(sc);
+	} else if (ep == EP_NET_NOTIFY) {
+		if (sc->net_ntf_next && sc->net_alt == 1)
+			net_notify(sc, sc->net_ntf_next);
 	}
 }
 
@@ -804,24 +1087,31 @@ dev_event(struct dwc3 *sc, uint32_t e)
 		wr(sc, DCFG, rd(sc, DCFG) & ~DCFG_DEVADDR_MASK);
 		if (sc->configured) {
 			/* end data transfers */
-			depcmd(sc, EP_DATA_OUT, CMD_ENDTRANSFER | CMD_FORCERM,
-			    0, 0, 0);
-			depcmd(sc, EP_DATA_IN, CMD_ENDTRANSFER | CMD_FORCERM,
-			    0, 0, 0);
+			ep_end(sc, EP_DATA_OUT);
+			ep_end(sc, EP_DATA_IN);
+			ep_end(sc, EP_NOTIFY_IN);
 			net_set_alt(sc, 0);
 		}
 		sc->configured = 0;
 		sc->dtr = 0;
+		ep0_restart(sc);
 		break;
 	case EVT_DEV_CONNECT_DONE:
 		ep_config(sc, EP0OUT, EPTYPE_CONTROL, 64, 1);
 		ep_config(sc, EP0IN, EPTYPE_CONTROL, 64, 1);
 		break;
 	case EVT_DEV_DISCONNECT:
+		if (sc->configured) {
+			ep_end(sc, EP_DATA_OUT);
+			ep_end(sc, EP_DATA_IN);
+			ep_end(sc, EP_NOTIFY_IN);
+			net_set_alt(sc, 0);
+		}
 		sc->net_alt = 0;
 		ecm_up = 0;
 		sc->configured = 0;
 		sc->dtr = 0;
+		ep0_restart(sc);
 		break;
 	}
 }
@@ -1091,8 +1381,8 @@ dwc3_attach(struct device *self, struct fdt_attach_args *fa)
 	sc->net_in_trb = sc->out_trb + 12;
 	sc->net_ntf_trb = sc->out_trb + 16;
 	sc->net_ntf = (uint8_t *)sc->out_trb + 1024;
-	sc->net_rx = (uint8_t *)PHYS_TO_DMAP(uvm_page_alloc_pa(UVM_ZERO));
-	sc->net_tx = (uint8_t *)PHYS_TO_DMAP(uvm_page_alloc_pa(UVM_ZERO));
+	sc->net_rx = (uint8_t *)PHYS_TO_DMAP(uvm_pages_alloc(NTB_ORDER, UVM_ZERO));
+	sc->net_tx = (uint8_t *)PHYS_TO_DMAP(uvm_pages_alloc(NTB_ORDER, UVM_ZERO));
 	dcache_wbinv_poc((vaddr_t)sc->evt, PAGE_SIZE);
 
 	if (core_init(sc) != 0)
