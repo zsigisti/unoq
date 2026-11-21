@@ -1,0 +1,64 @@
+#!/bin/ksh
+# relayctl: set up and inspect the relay's tunnel to the fracture edge.
+#
+#   relayctl init HOST:PORT EDGE_PUBKEY [ADDR [EDGE_SRC]]
+#	new private key (made here, never leaves the box), /etc/hostname.wg0
+#	and wg0 up; prints the public key to give the edge.
+#	ADDR: our tunnel address (default 10.50.0.2/24); EDGE_SRC: the
+#	address the edge's exit traffic comes from (default 10.50.0.1)
+#   relayctl show	key, peer, last handshake, traffic, NAT states
+#   relayctl pubkey	just the public key
+#   relayctl up|down	bring the tunnel up or take it down
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+f=/etc/hostname.wg0
+
+die() { echo "relayctl: $*" >&2; exit 1; }
+pubkey() { ifconfig wg0 2>/dev/null | sed -n 's/.*wgpubkey //p'; }
+
+init() {
+	[ $# -ge 2 ] || die "usage: relayctl init HOST:PORT EDGE_PUBKEY [ADDR [EDGE_SRC]]"
+	host=${1%:*} port=${1##*:} edge=$2 addr=${3:-10.50.0.2/24} src=${4:-10.50.0.1}
+	[ "$host" != "$1" ] && [ -n "$port" ] || die "endpoint must be HOST:PORT"
+	[ ${#edge} -eq 44 ] || die "edge key must be 44 base64 characters"
+	if [ -f $f ]; then
+		mv $f $f.old && echo "relayctl: old config kept in $f.old"
+	fi
+	key=$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | b64encode wg | sed -n 2p)
+	[ ${#key} -eq 44 ] || die "could not make a key"
+	umask 077
+	cat > $f <<-EOT
+	# relay tunnel to the fracture edge (relayctl init); holds the key
+	wgkey $key
+	wgpeer $edge wgendpoint $host $port wgaip $src/32 wgpka 25
+	inet $addr
+	EOT
+	chmod 600 $f
+	ifconfig wg0 destroy 2>/dev/null
+	up
+	echo "public key: $(pubkey)"
+}
+
+up() {
+	[ -f $f ] || die "no $f: run relayctl init first"
+	ifconfig wg0 create 2>/dev/null
+	while read -r line; do
+		case $line in ""|\#*) ;; *) eval "ifconfig wg0 $line" || die "ifconfig failed";; esac
+	done < $f
+	ifconfig wg0 up
+}
+
+show() {
+	ifconfig wg0 >/dev/null 2>&1 || die "wg0 is not up"
+	ifconfig wg0 | sed -n 's/^[[:space:]]*//; /wgpubkey/p; /wgpeer/,$p'
+	[ -c /dev/pf ] && echo "states: $(pfctl -ss 2>/dev/null | wc -l | tr -d ' ')"
+	echo "forwarding: $(sysctl -n net.inet.ip.forwarding 2>/dev/null)"
+}
+
+case $1 in
+init)	shift; init "$@" ;;
+show)	show ;;
+pubkey)	pubkey ;;
+up)	up ;;
+down)	ifconfig wg0 destroy ;;
+*)	sed -n '3,13p' $0 | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
