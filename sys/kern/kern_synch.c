@@ -20,6 +20,7 @@ int	agtimer_poll(void);
 void	led_rgb(int, int, int);
 
 struct spinlock		sched_lock;
+int			nowake;		/* tsleep ident nobody wakes: a pure sleep */
 static TAILQ_HEAD(, proc) runq = TAILQ_HEAD_INITIALIZER(runq);
 static TAILQ_HEAD(, proc) sleepq = TAILQ_HEAD_INITIALIZER(sleepq);
 

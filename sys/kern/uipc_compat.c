@@ -20,6 +20,8 @@
 #include <sys/syslog.h>
 #include <sys/stdarg.h>
 #include <sys/rwlock.h>
+#include "wg.h"
+#include "pf.h"
 #include <machine/cpu.h>
 
 /* ---- globals OpenBSD keeps in param.c, init_main.c, subr_prf.c ---- */
@@ -815,6 +817,8 @@ void	bpfilterattach(int);
 void
 net_init(void)
 {
+	extern void wgattach(int), pfattach(int);
+
 	KERNEL_LOCK();
 	mbinit();
 	soinit();
@@ -823,6 +827,12 @@ net_init(void)
 	rtable_init();
 	loopattach(1);
 	bpfilterattach(1);
+#if NWG > 0
+	wgattach(1);
+#endif
+#if NPF > 0
+	pfattach(1);
+#endif
 	pdevinit_done = 1;
 	domaininit();
 	KERNEL_UNLOCK();
