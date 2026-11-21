@@ -2,7 +2,7 @@
 # A profile that builds on base sources this file and edits the lists:
 #   . profiles/base/userland.sh
 #   SBIN="$SBIN pfctl"; UBIN=$(drop "$UBIN" tmux mg)
-# BIN/SBIN/USBIN/UBIN are OpenBSD programs from ../src, installed into
+# BIN/SBIN/USBIN/UBIN are OpenBSD programs from contrib/openbsd, installed into
 # /bin, /sbin, /usr/sbin and /usr/bin.  EXTRAS names the extra_* steps
 # in build-userland.sh (or in the profile's own userland.sh) to run.
 

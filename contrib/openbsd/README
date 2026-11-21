@@ -1,0 +1,20 @@
+OpenBSD sources the userland build uses, unmodified, in OpenBSD's own
+layout (bin/, lib/, sys/, ...).
+
+From https://github.com/openbsd/src, commit
+01f949d349c4cc057839c0fe64b67481b50684cd (2026-11-15).
+
+Only the files a full build of every profile actually reads are here
+(found by tracing a clean build): libc and the other libraries, the
+programs in profiles/*/userland.sh, their Makefiles, the headers the
+sysroot needs, compiler-rt, and a few data files (etc/protocols,
+services, pf.os, termtypes, the UTF-8 ctype source).  The tools that read
+this tree are tools/mkmirror.sh, mksysroot.sh, build-locale.sh and
+build-userland.sh.
+
+Adding a program: copy its directory (and whatever its Makefile reaches
+outside it) from the same upstream commit, add it to a profile's
+userland.sh, and build; a missing file fails the build by name.
+
+The kernel's OpenBSD code (network stack, wg, pf, ...) lives in sys/ at
+the top of the tree, ported and patched; it does not come from here.

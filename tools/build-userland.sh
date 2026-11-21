@@ -24,7 +24,7 @@ tools/build-tls.sh	# libcrypto/libssl/libtls: nc(1) links them
 $B lib lib/libcurses
 G=obj/build/libcurses/gen
 (cd $G && sh "$OLDPWD/obj/mirror/lib/libcurses/tinfo/MKfallback.sh" \
-    /usr/share/terminfo "$OLDPWD/../src/share/termtypes/termtypes.master" \
+    /usr/share/terminfo "$OLDPWD/contrib/openbsd/share/termtypes/termtypes.master" \
     tic infocmp vt100 vt220 xterm xterm-256color screen screen-256color \
     tmux linux > fallback.c 2>/dev/null)
 tools/xcc -O2 -D_XOPEN_SOURCE_EXTENDED -DNDEBUG -I obj/mirror/lib/libcurses \
@@ -63,11 +63,11 @@ extra_hassh64() {
 extra_emmcctl() {
 	tools/xcc -O2 -Wall -I sys/dev/sdmmc -o $R/usr/sbin/emmcctl userland/emmcctl/emmcctl.c
 }
-# GNU mtools (../ext/mtools-*, signature-checked tarball): the EFI
+# GNU mtools (contrib/mtools-*, from the signed GNU tarball): the EFI
 # partition; board.sh upgrades go through it
 extra_mtools() {
-	MT=$(ls -d ../ext/mtools-*/ 2>/dev/null | tail -1)
-	[ -n "$MT" ] || { echo "mtools: no source in ../ext" >&2; return 1; }
+	MT=$(ls -d contrib/mtools-*/ 2>/dev/null | tail -1)
+	[ -n "$MT" ] || { echo "mtools: no source in contrib" >&2; return 1; }
 	M=obj/build/mtools; mkdir -p $M
 	[ -f $M/Makefile ] || (cd $M && "$OLDPWD/$MT/configure" \
 	    --host=aarch64-unknown-openbsd CC="$OLDPWD/tools/xcc" CFLAGS=-O2 \
@@ -130,7 +130,7 @@ lnk tput usr/bin clear
 [ -e $R/sbin/dhcpleased ] && mkdir -p $R/var/db/dhcpleased
 
 # /etc: the base files, then the profile's overlay on top
-cp ../src/etc/protocols ../src/etc/services $R/etc/
+cp contrib/openbsd/etc/protocols contrib/openbsd/etc/services $R/etc/
 printf '127.0.0.1\tlocalhost\n::1\t\tlocalhost\n' > $R/etc/hosts
 cp etc/rc etc/rc.conf etc/profile etc/master.passwd etc/group etc/login.conf \
     etc/shells $R/etc/
