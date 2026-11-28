@@ -993,3 +993,15 @@ sysctl_file(int *name, u_int namelen, char *where, size_t *sizep,
 	return (error);
 #undef FILLIT
 }
+
+/*
+ * IP-in-IP (gif/ipip) is not ported: in6_proto.c still lists it for
+ * IPPROTO_IPV4/IPV6 payloads, so such packets are dropped here.
+ */
+int
+ipip_input(struct mbuf **mp, int *offp, int proto, int af,
+    struct netstack *ns)
+{
+	m_freemp(mp);
+	return IPPROTO_DONE;
+}

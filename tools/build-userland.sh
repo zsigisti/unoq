@@ -160,6 +160,7 @@ lnk compress usr/bin gzip gunzip gzcat zcat uncompress
 lnk uudecode usr/bin b64decode
 lnk uuencode usr/bin b64encode
 lnk tput usr/bin clear
+lnk ping sbin ping6
 [ -e $R/sbin/mknod ] && ln -sf ../../sbin/mknod $R/usr/bin/mkfifo
 [ -e $R/sbin/dhcpleased ] && mkdir -p $R/var/db/dhcpleased
 

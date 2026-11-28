@@ -74,7 +74,8 @@ fi
 umask 077
 # accounts added after a disk root was installed (an upgrade from
 # base.tgz keeps the local master.passwd and group)
-for u in '_tcpdump:76:tcpdump privsep' '_dhcp:77:DHCP programs'; do
+for u in '_tcpdump:76:tcpdump privsep' '_dhcp:77:DHCP programs' \
+    '_slaacd:115:SLAAC daemon'; do
 	n=${u%%:*}; id=${u#*:}; gecos=${id#*:}; id=${id%%:*}
 	grep -q "^$n:" /etc/master.passwd || echo \
 	    "$n:*:$id:$id::0:0:$gecos:/var/empty:/sbin/nologin" >> /etc/master.passwd
@@ -135,6 +136,8 @@ netif() {
 		""|\#*)	;;
 		dhcp|"inet autoconf")
 			dhcp_ifs="$dhcp_ifs $if" ;;
+		"inet6 autoconf")
+			v6_ifs="$v6_ifs $if" ;;
 		!*)	eval "${line#!}" ;;
 		*)	eval "ifconfig $if $line" ||
 			    echo "rc: hostname.$if: '${line%% wgkey*}' failed" ;;
@@ -146,7 +149,13 @@ netif() {
 # fallback name servers from the last boot (the root may be on disk)
 [ -f /etc/resolv.conf ] && grep -q '# rc: fallback' /etc/resolv.conf &&
     sed -i '/# rc: fallback/d' /etc/resolv.conf
+v6_ifs=$ipv6_autoconf
 for i in $net_ifs; do netif $i; done
+# IPv6: slaacd(8) configures addresses and routes from router adverts
+if [ -n "$v6_ifs" ] && [ -x /sbin/slaacd ]; then
+	for i in $v6_ifs; do ifconfig $i inet6 autoconf up; done
+	slaacd
+fi
 if [ -n "$dhcp_ifs" ]; then
 	mkdir -p /var/db/dhcpleased /var/empty
 	[ -x /sbin/resolvd ] && resolvd

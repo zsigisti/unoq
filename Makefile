@@ -25,6 +25,7 @@ KOPT_SRCS_wg	 = sys/net/if_wg.c sys/net/wg_noise.c sys/net/wg_cookie.c \
 		   sys/crypto/curve25519.c \
 		   sys/crypto/poly1305.c
 KOPT_SRCS_pf	 = $(wildcard sys/net/pf*.c) sys/net/hfsc.c sys/net/fq_codel.c \
+	   sys/netinet6/ip6_divert.c \
 		   sys/net/radix.c sys/net/toeplitz.c sys/netinet/ip_divert.c \
 		   sys/crypto/md5.c sys/kern/subr_tree.c sys/kern/kern_pfcompat.c
 KOPTIONS	 =
@@ -77,12 +78,13 @@ $(OBJ)/sys/net/pf_norm.c.o: KCFLAGS += -DDIAGNOSTIC
 
 # the OpenBSD network stack, built against its compat layer
 NETCFLAGS = -include sys/sys/net_compat.h -idirafter sys/netcompat -ferror-limit=0 \
+	   -DINET6 \
 	   -DQUEUE_MACRO_DEBUG \
 	   -Wno-unused-variable -Wno-unused-but-set-variable \
 	   -Wno-unused-function -Wno-missing-field-initializers \
 	   -Wno-pointer-sign -Wno-address-of-packed-member \
 	   -Wno-implicit-fallthrough -Wno-unused-label
-NETOBJS	 = $(filter $(OBJ)/sys/net/% $(OBJ)/sys/netinet/% $(OBJ)/sys/crypto/% \
+NETOBJS	 = $(filter $(OBJ)/sys/net/% $(OBJ)/sys/netinet/% $(OBJ)/sys/netinet6/% $(OBJ)/sys/crypto/% \
 	   $(OBJ)/sys/kern/uipc_% $(OBJ)/sys/kern/sys_socket.c.o \
 	   $(OBJ)/sys/kern/kern_pfcompat.c.o $(OBJ)/sys/kern/subr_tree.c.o \
 	   $(OBJ)/sys/kern/kern_event.c.o $(OBJ)/sys/kern/kern_ktrace.c.o \
