@@ -22,16 +22,17 @@ def hassh64(path):
 def opendev(timeout=0):
     end = time.time() + timeout
     while True:
-        devs = sorted(glob.glob('/dev/ttyACM*'))
+        # by USB id, never by ttyACM order: other ACM devices exist
+        devs = sorted(glob.glob('/dev/serial/by-id/usb-unoq_*-if00'))
         if devs:
             try:
-                fd = os.open(devs[-1], os.O_RDWR | os.O_NOCTTY)
+                fd = os.open(devs[0], os.O_RDWR | os.O_NOCTTY)
                 tty.setraw(fd)
                 return fd
             except OSError:
                 pass
         if time.time() >= end:
-            sys.exit('con: no /dev/ttyACM*')
+            sys.exit('con: no UNO Q console (/dev/serial/by-id/usb-unoq_*)')
         time.sleep(1)
 
 def writeall(fd, data):
