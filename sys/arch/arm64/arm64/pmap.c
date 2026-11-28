@@ -256,6 +256,22 @@ pmap_pte(pmap_t pm, vaddr_t va)
 	return pte;
 }
 
+/* The L3 slot for va whatever it holds (swap markers included), or NULL
+ * when no page table covers it. */
+uint64_t *
+pmap_pte_raw(pmap_t pm, vaddr_t va)
+{
+	return pte_walk(pm->pm_l1, va, 0);
+}
+
+/* Store a swap marker for va (fork hands the child a share of a slot). */
+void
+pmap_set_swap(pmap_t pm, vaddr_t va, uint64_t marker)
+{
+	*pte_walk(pm->pm_l1, va, 1) = marker;
+	dsb_ish();
+}
+
 int
 pmap_enter(pmap_t pm, vaddr_t va, paddr_t pa, int prot, int flags)
 {

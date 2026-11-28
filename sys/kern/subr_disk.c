@@ -445,6 +445,9 @@ disk_rawio(dev_t dev, struct uio *uio, int rw)
 
 	if (uio->uio_offset % DEV_BSIZE)
 		return EINVAL;
+	/* small transfers (swap pages) must not need 64 KiB contiguous */
+	if ((size_t)uio->uio_resid < chunk)
+		chunk = roundup((size_t)uio->uio_resid, DEV_BSIZE);
 	bp = geteblk(chunk);
 	while (uio->uio_resid > 0 && err == 0) {
 		size_t n = MIN(chunk, uio->uio_resid);
