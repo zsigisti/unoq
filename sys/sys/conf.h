@@ -4,6 +4,7 @@
 struct proc;
 struct uio;
 struct tty;
+struct knote;
 
 struct cdevsw {
 	const char *d_name;
@@ -14,6 +15,8 @@ struct cdevsw {
 	int	(*d_ioctl)(dev_t, u_long, void *, int fflag, struct proc *);
 	int	(*d_poll)(dev_t, int events, struct proc *);
 	struct tty *(*d_tty)(dev_t);
+	/* kqueue; NULL: spec_kqfilter() falls back to polling d_poll */
+	int	(*d_kqfilter)(dev_t, struct knote *);
 };
 
 /*

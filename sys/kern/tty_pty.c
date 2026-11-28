@@ -563,11 +563,11 @@ ptcioctl(dev_t dev, u_long cmd, void *data, int flag, struct proc *p)
 }
 
 static const struct cdevsw pts_sw = {
-	"pts", ptsopen, ptsclose, ptsread, ptswrite, ptsioctl, ptspoll, ptytty
+	"pts", ptsopen, ptsclose, ptsread, ptswrite, ptsioctl, ptspoll, ptytty, NULL
 };
 
 static const struct cdevsw ptc_sw = {
-	"ptc", ptcopen, ptcclose, ptcread, ptcwrite, ptcioctl, ptcpoll, ptytty
+	"ptc", ptcopen, ptcclose, ptcread, ptcwrite, ptcioctl, ptcpoll, ptytty, NULL
 };
 
 /* ---------------- /dev/ptm ---------------- */
@@ -655,7 +655,7 @@ bad:
 }
 
 static const struct cdevsw ptm_sw = {
-	"ptm", NULL, NULL, NULL, NULL, ptmioctl, NULL, NULL
+	"ptm", NULL, NULL, NULL, NULL, ptmioctl, NULL, NULL, NULL
 };
 
 /* After /dev is mounted. */

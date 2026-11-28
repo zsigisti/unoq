@@ -9,6 +9,9 @@
 #include <sys/fcntl.h>
 #include <sys/stat.h>
 #include <sys/malloc.h>
+#include <sys/file.h>
+#include <sys/event.h>
+#include <sys/timeout.h>
 #include <machine/cpu.h>
 
 const struct cdevsw *cdevsw[NCDEV];
@@ -102,6 +105,96 @@ spec_poll(struct vnode *vp, int events, struct proc *p)
 	if (sw && sw->d_poll)
 		return sw->d_poll(vp->v_rdev, events, p);
 	return events & (POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM);
+}
+
+/*
+ * kqueue on a character device.  A driver with d_kqfilter does it
+ * itself (bpf).  For the rest, the knote is re-evaluated from d_poll:
+ * its klist is checked every clock tick by a timeout while any such
+ * knote exists, so readiness shows up within 10 ms without each driver
+ * (ttys, ptys, the console, gpio, rtc …) needing its own filter.  A
+ * device without d_poll is always ready, like OpenBSD's seltrue.
+ */
+static struct klist	spec_pollklist;		/* zeroed: giant-locked */
+static struct timeout	spec_polltmo;
+static int		spec_polltmo_init;
+
+static void
+spec_polltick(void *arg)
+{
+	if (klist_empty(&spec_pollklist))
+		return;
+	knote(&spec_pollklist, 0);
+	timeout_add(&spec_polltmo, 1);
+}
+
+static void
+filt_specdetach(struct knote *kn)
+{
+	klist_remove(&spec_pollklist, kn);
+}
+
+static int
+filt_specevent(struct knote *kn, long hint)
+{
+	struct vnode *vp = kn->kn_fp->f_data;
+	int want = kn->kn_filter == EVFILT_READ ? POLLIN | POLLRDNORM :
+	    POLLOUT | POLLWRNORM;
+	int rev = spec_poll(vp, want, curproc);
+
+	if (rev & (POLLHUP | POLLERR | POLLNVAL))
+		kn->kn_flags |= EV_EOF;
+	kn->kn_data = (rev & want) ? 1 : 0;
+	return (rev & (want | POLLHUP | POLLERR | POLLNVAL)) != 0;
+}
+
+static const struct filterops spec_pollfiltops = {
+	.f_flags = FILTEROP_ISFD, .f_detach = filt_specdetach,
+	.f_event = filt_specevent,
+};
+
+static int
+filt_spectrue(struct knote *kn, long hint)
+{
+	kn->kn_data = 0;
+	return 1;
+}
+
+static void
+filt_nodetach(struct knote *kn)
+{
+}
+
+static const struct filterops spec_truefiltops = {
+	.f_flags = FILTEROP_ISFD, .f_detach = filt_nodetach,
+	.f_event = filt_spectrue,
+};
+
+int
+spec_kqfilter(struct vnode *vp, struct knote *kn)
+{
+	const struct cdevsw *sw = sw_of(vp);
+
+	if (kn->kn_filter != EVFILT_READ && kn->kn_filter != EVFILT_WRITE &&
+	    kn->kn_filter != EVFILT_EXCEPT)
+		return EINVAL;
+	if (sw && sw->d_kqfilter)
+		return sw->d_kqfilter(vp->v_rdev, kn);
+	if (kn->kn_filter == EVFILT_EXCEPT)
+		return EINVAL;
+	if (sw == NULL || sw->d_poll == NULL) {
+		kn->kn_fop = &spec_truefiltops;
+		return 0;
+	}
+	kn->kn_fop = &spec_pollfiltops;
+	klist_insert(&spec_pollklist, kn);
+	if (!spec_polltmo_init) {
+		timeout_set(&spec_polltmo, spec_polltick, NULL);
+		spec_polltmo_init = 1;
+	}
+	if (!timeout_pending(&spec_polltmo))
+		timeout_add(&spec_polltmo, 1);
+	return 0;
 }
 
 static int
@@ -283,7 +376,7 @@ cons_tty(dev_t dev)
 
 static const struct cdevsw cons_sw = {
 	"cons", cons_open, cons_close, cons_read, cons_write, cons_ioctl,
-	cons_poll, cons_tty
+	cons_poll, cons_tty, NULL
 };
 
 /* ---------------- /dev/tty: the controlling terminal ---------------- */
@@ -342,7 +435,7 @@ ctty_poll(dev_t dev, int events, struct proc *p)
 
 static const struct cdevsw ctty_sw = {
 	"ctty", ctty_open, NULL, ctty_read, ctty_write, ctty_ioctl, ctty_poll,
-	NULL
+	NULL, NULL
 };
 
 /* ---------------- /dev/null, /dev/zero ---------------- */
@@ -372,7 +465,7 @@ mem_write(dev_t dev, struct uio *uio, int ioflag)
 }
 
 static const struct cdevsw mem_sw = {
-	"mem", NULL, NULL, mem_read, mem_write, NULL, NULL, NULL
+	"mem", NULL, NULL, mem_read, mem_write, NULL, NULL, NULL, NULL
 };
 
 /* ---------------- /dev/random ---------------- */
@@ -412,7 +505,7 @@ rnd_write(dev_t dev, struct uio *uio, int ioflag)
 }
 
 static const struct cdevsw rnd_sw = {
-	"random", NULL, NULL, rnd_read, rnd_write, NULL, NULL, NULL
+	"random", NULL, NULL, rnd_read, rnd_write, NULL, NULL, NULL, NULL
 };
 
 void

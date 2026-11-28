@@ -706,8 +706,28 @@ static int dead_stat(struct file *fp, struct stat *sb, struct proc *p)
 }
 static int dead_close(struct file *fp, struct proc *p) { return 0; }
 
+static int
+filt_dead(struct knote *kn, long hint)
+{
+	kn->kn_data = 0;
+	kn->kn_flags |= (EV_EOF | EV_ONESHOT);
+	return 1;
+}
+static void filt_deaddetach(struct knote *kn) { }
+static const struct filterops dead_filtops_tty = {
+	.f_flags = FILTEROP_ISFD, .f_detach = filt_deaddetach,
+	.f_event = filt_dead,
+};
+static int
+dead_kqfilter(struct file *fp, struct knote *kn)
+{
+	kn->kn_fop = &dead_filtops_tty;
+	return 0;
+}
+
 static const struct fileops deadops = {
-	dead_read, dead_write, dead_ioctl, dead_poll, dead_stat, dead_close
+	dead_read, dead_write, dead_ioctl, dead_poll, dead_stat, dead_close,
+	dead_kqfilter
 };
 
 void
@@ -728,6 +748,9 @@ ttyrevoke(dev_t dev, struct proc *cp)
 			vp = fp->f_data;
 			if (vp->v_type != VCHR || vp->v_rdev != dev)
 				continue;
+			/* knotes on it would outlive its vnode: drop them */
+			if (pr->ps_mainproc != NULL)
+				knote_fdclose(pr->ps_mainproc, i);
 			fp->f_ops->fo_close(fp, cp);
 			fp->f_ops = &deadops;
 			fp->f_data = NULL;

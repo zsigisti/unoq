@@ -2,6 +2,8 @@
 #include <sys/systm.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
+#include <sys/uio.h>
+#include <sys/ktrace.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/vnode.h>
@@ -54,6 +56,12 @@ dofileio(struct proc *p, int fd, struct iovec *iov, int iovcnt, off_t *offp,
 	} else
 		uio.uio_offset = fp->f_offset;
 
+	/* ktrace: the transfer moves iov along, so keep a copy for genio */
+	struct iovec *ktriov = NULL;
+	if (KTRPOINT(p, KTR_GENIO) && iovcnt > 0) {
+		ktriov = mallocarray(iovcnt, sizeof(*iov), M_TEMP, M_WAITOK);
+		memcpy(ktriov, iov, iovcnt * sizeof(*iov));
+	}
 	fhold(fp);
 	err = rw == UIO_READ ? fp->f_ops->fo_read(fp, &uio, 0) :
 	    fp->f_ops->fo_write(fp, &uio, 0);
@@ -63,6 +71,11 @@ dofileio(struct proc *p, int fd, struct iovec *iov, int iovcnt, off_t *offp,
 	if (!offp && fp->f_type == DTYPE_VNODE)
 		fp->f_offset = uio.uio_offset;
 	retval[0] = total - uio.uio_resid;
+	if (ktriov != NULL) {
+		if (err == 0 && retval[0] > 0)
+			ktrgenio(p, fd, rw, ktriov, retval[0]);
+		free(ktriov, M_TEMP, iovcnt * sizeof(*iov));
+	}
 	frele(fp, p);
 	return err;
 }

@@ -17,6 +17,8 @@ struct filedesc {
 	struct file	**fd_ofiles;
 	char		*fd_ofileflags;
 	int		 fd_lastfile;
+	LIST_HEAD(, kqueue)	 fd_kqlist;	/* kqueues of this table */
+	u_int		 fd_nuserevents;	/* EVFILT_USER knotes */
 };
 
 struct filedesc	*fdinit(void);
@@ -40,6 +42,7 @@ int		 fd_falloc(struct proc *, struct file **, int *fdp);
 void		 fdinsert(struct filedesc *, int fd, int flags, struct file *);
 void		 fdremove(struct filedesc *, int fd);
 struct file	*fd_getfile_ref(struct filedesc *, int fd);	/* held */
+int		 fd_checkclosed(struct filedesc *, int fd, struct file *);
 #define fdplock(fdp)		do { } while (0)
 #define fdpunlock(fdp)		do { } while (0)
 #define fdpassertlocked(fdp)	do { } while (0)

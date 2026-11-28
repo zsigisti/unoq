@@ -82,6 +82,7 @@ static inline u_long ulmax(u_long a, u_long b) { return a > b ? a : b; }
 #define M_XDATA		76
 #define M_SYNCACHE	139
 #define M_FILE		200
+#define M_KEVENT	137
 #define M_MBUF		201
 
 /* ---- uvm: physical constraints; every unoq slab is contiguous ---- */

@@ -13,6 +13,17 @@
 #include <sys/resource.h>
 #include <machine/cpu.h>
 
+/* kqueue: the EVFILT_VNODE hint for a successful setattr */
+static long
+setattr_hint(const struct vattr *va)
+{
+	long hint = NOTE_ATTRIB;
+
+	if (va->va_size != (off_t)VNOVAL)
+		hint |= NOTE_TRUNCATE | NOTE_WRITE;
+	return hint;
+}
+
 #define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
 #define UPATH(i, buf) do { int _e = copyinstr((const void *)args[i], buf, \
 	MAXPATHLEN, NULL); if (_e) return _e; } while (0)
@@ -320,8 +331,10 @@ do_mknod(struct proc *p, int dirfd, const char *upath, mode_t mode, dev_t dev,
 	    (err = suser(p)) != 0)
 		goto done;
 	err = VOP(nd.ni_dvp, create)(nd.ni_dvp, &nd.ni_cnd, &va, &vp);
-	if (err == 0)
+	if (err == 0) {
+		VN_KNOTE(nd.ni_dvp, NOTE_WRITE | (isdir ? NOTE_LINK : 0));
 		vrele(vp);
+	}
 done:
 	nddone(&nd);
 out:
@@ -416,15 +429,19 @@ do_unlink(struct proc *p, int dirfd, const char *upath, int flag)
 		else if (nd.ni_cnd.cn_namelen == 1 &&
 		    nd.ni_cnd.cn_nameptr[0] == '.')
 			err = EINVAL;
-		else
-			err = VOP(nd.ni_dvp, rmdir)(nd.ni_dvp, &nd.ni_cnd,
-			    nd.ni_vp);
+		else if ((err = VOP(nd.ni_dvp, rmdir)(nd.ni_dvp, &nd.ni_cnd,
+		    nd.ni_vp)) == 0) {
+			VN_KNOTE(nd.ni_vp, NOTE_DELETE);
+			VN_KNOTE(nd.ni_dvp, NOTE_WRITE | NOTE_LINK);
+		}
 	} else {
 		if (nd.ni_vp->v_type == VDIR)
 			err = EPERM;
-		else
-			err = VOP(nd.ni_dvp, remove)(nd.ni_dvp, &nd.ni_cnd,
-			    nd.ni_vp);
+		else if ((err = VOP(nd.ni_dvp, remove)(nd.ni_dvp, &nd.ni_cnd,
+		    nd.ni_vp)) == 0) {
+			VN_KNOTE(nd.ni_vp, NOTE_DELETE);
+			VN_KNOTE(nd.ni_dvp, NOTE_WRITE);
+		}
 	}
 done:
 	nddone(&nd);
@@ -470,9 +487,12 @@ do_link(struct proc *p, int fd1, const char *u1, int fd2, const char *u2,
 	if ((err = namei(&tnd)) == 0) {
 		if (tnd.ni_vp)
 			err = EEXIST;
-		else if ((err = vn_access(tnd.ni_dvp, W_OK, p->p_ucred)) == 0)
-			err = VOP(tnd.ni_dvp, link)(tnd.ni_dvp, &tnd.ni_cnd,
-			    nd.ni_vp);
+		else if ((err = vn_access(tnd.ni_dvp, W_OK, p->p_ucred)) == 0 &&
+		    (err = VOP(tnd.ni_dvp, link)(tnd.ni_dvp, &tnd.ni_cnd,
+		    nd.ni_vp)) == 0) {
+			VN_KNOTE(nd.ni_vp, NOTE_LINK);
+			VN_KNOTE(tnd.ni_dvp, NOTE_WRITE);
+		}
 		nddone(&tnd);
 	}
 	nddone(&nd);
@@ -518,8 +538,10 @@ do_symlink(struct proc *p, const char *utarget, int dirfd, const char *upath)
 		va.va_mode = ACCESSPERMS & ~p->p_p->ps_umask;
 		err = VOP(nd.ni_dvp, symlink)(nd.ni_dvp, &nd.ni_cnd, &va,
 		    target, &vp);
-		if (err == 0)
+		if (err == 0) {
+			VN_KNOTE(nd.ni_dvp, NOTE_WRITE);
 			vrele(vp);
+		}
 	}
 	nddone(&nd);
 out:
@@ -618,10 +640,16 @@ do_rename(struct proc *p, int fd1, const char *u1, int fd2, const char *u2)
 			if (!sticky_ok(p, fnd.ni_dvp, fvp) ||
 			    (tvp && !sticky_ok(p, tnd.ni_dvp, tvp)))
 				err = EPERM;
-			else
-				err = VOP(fnd.ni_dvp, rename)(fnd.ni_dvp,
-				    &fnd.ni_cnd, fvp, tnd.ni_dvp, &tnd.ni_cnd,
-				    tvp);
+			else if ((err = VOP(fnd.ni_dvp, rename)(fnd.ni_dvp,
+			    &fnd.ni_cnd, fvp, tnd.ni_dvp, &tnd.ni_cnd,
+			    tvp)) == 0) {
+				VN_KNOTE(fvp, NOTE_RENAME);
+				VN_KNOTE(fnd.ni_dvp, NOTE_WRITE);
+				if (tnd.ni_dvp != fnd.ni_dvp)
+					VN_KNOTE(tnd.ni_dvp, NOTE_WRITE);
+				if (tvp)
+					VN_KNOTE(tvp, NOTE_DELETE);
+			}
 		}
 		nddone(&tnd);
 	}
@@ -670,8 +698,8 @@ setattr_path(struct proc *p, int dirfd, const char *upath, int follow,
 	if (err == 0) {
 		if (!VOP(nd.ni_vp, setattr))
 			err = EOPNOTSUPP;
-		else
-			err = VOP(nd.ni_vp, setattr)(nd.ni_vp, va);
+		else if ((err = VOP(nd.ni_vp, setattr)(nd.ni_vp, va)) == 0)
+			VN_KNOTE(nd.ni_vp, setattr_hint(va));
 	}
 	nddone(&nd);
 out:
@@ -696,7 +724,11 @@ setattr_fd(struct proc *p, int fd, struct vattr *va, int needowner)
 		if (cur.va_uid != p->p_ucred->cr_uid)
 			return EPERM;
 	}
-	return VOP(vp, setattr) ? VOP(vp, setattr)(vp, va) : EOPNOTSUPP;
+	if (!VOP(vp, setattr))
+		return EOPNOTSUPP;
+	if ((err = VOP(vp, setattr)(vp, va)) == 0)
+		VN_KNOTE(vp, setattr_hint(va));
+	return err;
 }
 
 static void
@@ -923,7 +955,9 @@ sys_truncate(SYSARGS)
 			    p->p_ucred)) == 0) {
 				va_null(&va);
 				va.va_size = (off_t)args[1];
-				err = VOP(nd.ni_vp, setattr)(nd.ni_vp, &va);
+				if ((err = VOP(nd.ni_vp, setattr)(nd.ni_vp,
+				    &va)) == 0)
+					VN_KNOTE(nd.ni_vp, setattr_hint(&va));
 			}
 			nddone(&nd);
 		}
@@ -945,7 +979,10 @@ sys_ftruncate(SYSARGS)
 		return EINVAL;
 	va_null(&va);
 	va.va_size = (off_t)args[1];
-	return VOP((struct vnode *)fp->f_data, setattr)(fp->f_data, &va);
+	if ((err = VOP((struct vnode *)fp->f_data, setattr)(fp->f_data,
+	    &va)) == 0)
+		VN_KNOTE((struct vnode *)fp->f_data, setattr_hint(&va));
+	return err;
 }
 
 int

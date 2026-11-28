@@ -477,6 +477,7 @@ static const struct cdevsw bpf_cdevsw = {
 	.d_write = bpfwrite,
 	.d_ioctl = bpf_cdev_ioctl,
 	.d_poll = bpfpoll,
+	.d_kqfilter = bpfkqfilter,
 };
 
 int

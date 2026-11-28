@@ -371,7 +371,7 @@ gpioioctl(dev_t dev, u_long cmd, void *data, int flag, struct proc *p)
 }
 
 static const struct cdevsw gpio_cdevsw = {
-	"gpio", gpioopen, gpioclose, NULL, NULL, gpioioctl, NULL, NULL
+	"gpio", gpioopen, gpioclose, NULL, NULL, gpioioctl, NULL, NULL, NULL
 };
 
 /* /dev/gpio0, once /dev exists */

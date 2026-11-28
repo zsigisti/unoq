@@ -5,6 +5,8 @@
 #include <sys/systm.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
+#include <sys/uio.h>
+#include <sys/ktrace.h>
 #include <sys/signal.h>
 #include <sys/wait.h>
 #include <sys/lock.h>
@@ -164,6 +166,8 @@ ptsignal_info(struct process *pr, struct proc *p, int sig, siginfo_t *si,
 	if (type == STHREAD && (p == NULL || p->p_p != pr ||
 	    (p->p_flag & P_WEXIT)))
 		return;
+	/* EVFILT_SIGNAL sees every signal, ignored ones too (as OpenBSD) */
+	knote(&pr->ps_klist, NOTE_SIGNAL | sig);
 	prop = sigprop[sig];
 	mask = sigmask(sig);
 
@@ -425,6 +429,8 @@ postsig(struct proc *p, int sig)
 		p->p_flag &= ~P_SIGSUSPEND;
 	} else
 		returnmask = p->p_sigmask;
+	if (KTRPOINT(p, KTR_PSIG))
+		ktrpsig(p, sig, sa->sa_handler, returnmask, si.si_code, &si);
 	sendsig(p, sig, returnmask, (ps->ps_siginfo & sigmask(sig)) ? &si :
 	    NULL);
 	p->p_sigmask |= sa->sa_mask & ~CANTMASK;

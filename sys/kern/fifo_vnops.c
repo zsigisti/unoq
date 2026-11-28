@@ -74,6 +74,7 @@ fifo_open(struct vnode *vp, int fmode, struct proc *p)
 		fi->fi_readers++;
 		fi->fi_rgen++;
 		wakeup(&fi->fi_writers);	/* writers waiting in open */
+		VN_KNOTE(vp, 0);
 	}
 	if (fmode & FWRITE) {
 		if ((fmode & FNONBLOCK) && fi->fi_readers == 0) {
@@ -83,6 +84,7 @@ fifo_open(struct vnode *vp, int fmode, struct proc *p)
 		fi->fi_writers++;
 		fi->fi_wgen++;
 		wakeup(&fi->fi_readers);
+		VN_KNOTE(vp, 0);
 	}
 	if ((fmode & (FREAD | FWRITE)) == FREAD && !(fmode & FNONBLOCK)) {
 		gen = fi->fi_wgen;
@@ -91,6 +93,7 @@ fifo_open(struct vnode *vp, int fmode, struct proc *p)
 			if (err) {
 				fi->fi_readers--;
 				wakeup(fi);
+				VN_KNOTE(vp, 0);
 				fifo_put(vp);
 				return err;
 			}
@@ -103,6 +106,7 @@ fifo_open(struct vnode *vp, int fmode, struct proc *p)
 			if (err) {
 				fi->fi_writers--;
 				wakeup(fi);
+				VN_KNOTE(vp, 0);
 				fifo_put(vp);
 				return err;
 			}
@@ -123,6 +127,7 @@ fifo_close(struct vnode *vp, int fflag, struct proc *p)
 	if (fflag & FWRITE)
 		fi->fi_writers--;
 	wakeup(fi);
+	VN_KNOTE(vp, 0);
 	fifo_put(vp);
 	return 0;
 }
@@ -158,6 +163,7 @@ fifo_read(struct vnode *vp, struct uio *uio, int ioflag)
 		fi->fi_head = 0;
 	if (got)
 		wakeup(fi);
+		VN_KNOTE(vp, 0);
 	return 0;
 }
 
@@ -182,6 +188,7 @@ fifo_write(struct vnode *vp, struct uio *uio, int ioflag)
 			if (ioflag & IO_NDELAY)
 				return uio->uio_resid == orig ? EAGAIN : 0;
 			wakeup(fi);
+			VN_KNOTE(vp, 0);
 			if ((err = tsleep(fi, PCATCH, "fifowr", 0)) != 0)
 				return uio->uio_resid == orig ? err : 0;
 			if ((fi = vp->v_fifoinfo) == NULL)
@@ -195,6 +202,7 @@ fifo_write(struct vnode *vp, struct uio *uio, int ioflag)
 			return err;
 		fi->fi_len += n;
 		wakeup(fi);
+		VN_KNOTE(vp, 0);
 	}
 	return 0;
 }
@@ -234,4 +242,80 @@ fifo_ioctl(struct vnode *vp, u_long cmd, void *data)
 		return 0;
 	}
 	return ENOTTY;
+}
+
+/*
+ * kqueue on a FIFO: the knotes hang on the vnode's klist (the fifoinfo
+ * comes and goes with opens), every wakeup above also calls VN_KNOTE.
+ */
+static void
+filt_fifodetach(struct knote *kn)
+{
+	struct vnode *vp = kn->kn_fp->f_data;
+
+	klist_remove(&vp->v_klist, kn);
+}
+
+static int
+filt_fiforead(struct knote *kn, long hint)
+{
+	struct vnode *vp = kn->kn_fp->f_data;
+	struct fifoinfo *fi = vp->v_fifoinfo;
+
+	if (fi == NULL) {
+		kn->kn_flags |= EV_EOF;
+		return 1;
+	}
+	kn->kn_data = fi->fi_len;
+	if (fi->fi_writers == 0) {
+		kn->kn_flags |= EV_EOF;
+		return 1;
+	}
+	kn->kn_flags &= ~EV_EOF;
+	return kn->kn_data > 0;
+}
+
+static int
+filt_fifowrite(struct knote *kn, long hint)
+{
+	struct vnode *vp = kn->kn_fp->f_data;
+	struct fifoinfo *fi = vp->v_fifoinfo;
+
+	if (fi == NULL || fi->fi_readers == 0) {
+		kn->kn_data = 0;
+		kn->kn_flags |= EV_EOF;
+		return 1;
+	}
+	kn->kn_data = FIFO_SIZE - fi->fi_len;
+	return kn->kn_data >= PIPE_BUF;
+}
+
+static const struct filterops fifo_rfiltops = {
+	.f_flags = FILTEROP_ISFD, .f_detach = filt_fifodetach,
+	.f_event = filt_fiforead,
+};
+static const struct filterops fifo_wfiltops = {
+	.f_flags = FILTEROP_ISFD, .f_detach = filt_fifodetach,
+	.f_event = filt_fifowrite,
+};
+
+int
+fifo_kqfilter(struct vnode *vp, int fflag, struct knote *kn)
+{
+	switch (kn->kn_filter) {
+	case EVFILT_READ:
+		if (!(fflag & FREAD))
+			return EINVAL;
+		kn->kn_fop = &fifo_rfiltops;
+		break;
+	case EVFILT_WRITE:
+		if (!(fflag & FWRITE))
+			return EINVAL;
+		kn->kn_fop = &fifo_wfiltops;
+		break;
+	default:
+		return EINVAL;
+	}
+	klist_insert(&vp->v_klist, kn);
+	return 0;
 }

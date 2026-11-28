@@ -62,7 +62,7 @@ sys_sched_yield(SYSARGS)
 int sys_pledge(SYSARGS) { return 0; }
 int sys_unveil(SYSARGS) { return 0; }
 int sys_pinsyscalls(SYSARGS) { return 0; }
-int sys_utrace(SYSARGS) { return 0; }
+/* utrace(2): kern_ktrace.c */
 
 /*
  * revoke(2): reboot(8) and login use it on terminals before handing them

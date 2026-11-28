@@ -10,6 +10,8 @@
 #include <sys/systm.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
+#include <sys/uio.h>
+#include <sys/ktrace.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/vnode.h>
@@ -89,6 +91,7 @@ process_teardown(struct proc *p)
 	}
 
 	semexit(p);		/* wave1-ipc: SysV SEM_UNDO */
+	ktrcleartrace(pr);	/* drop the trace file */
 	if (pr->ps_fd) {
 		fdfree(pr->ps_fd, p);
 		pr->ps_fd = p->p_fd = NULL;
@@ -139,6 +142,10 @@ process_teardown(struct proc *p)
 		if (LIST_EMPTY(&ppr->ps_children))
 			wakeup(ppr);
 	}
+	/* EVFILT_PROC NOTE_EXIT watchers get the wait status */
+	pr->ps_xexit = WEXITSTATUS(pr->ps_xstat);
+	pr->ps_xsig = WTERMSIG(pr->ps_xstat);
+	knote_processexit(pr);
 	prsignal(pr->ps_pptr, SIGCHLD);
 	wakeup(pr->ps_pptr);
 }

@@ -12,6 +12,8 @@
 #include <sys/signal.h>
 #include <sys/resource.h>
 #include <sys/time.h>
+#include <sys/mutex.h>
+#include <sys/event.h>
 #include <machine/frame.h>
 #include <machine/pcb.h>
 
@@ -112,6 +114,17 @@ struct process {
 
 	/* wave1-net: per-process network state */
 	u_int			ps_rtableid;	/* setrtable(2) */
+
+	/* kqueue (kern_event.c): EVFILT_PROC knotes and exit status */
+	struct mutex		ps_mtx;
+	struct klist		ps_klist;
+	int			ps_xexit;	/* exit code */
+	int			ps_xsig;	/* fatal signal */
+
+	/* ktrace (kern_ktrace.c) */
+	int			ps_traceflag;	/* KTRFAC_* */
+	struct vnode		*ps_tracevp;	/* trace file */
+	struct ucred		*ps_tracecred;	/* its writer's credentials */
 };
 
 struct proc {
@@ -151,11 +164,16 @@ struct proc {
 	uint64_t		p_uticks, p_sticks;
 	uint64_t		p_tcb;		/* tpidr_el0 */
 	char			p_name[MAXCOMLEN + 1];	/* setthrname */
+
+	/* kqueue: kern_event.c's poll/select emulation (unused by unoq) */
+	struct kqueue		*p_kq;
+	unsigned long		p_kq_serial;
 };
 
 #define THREAD_PID_OFFSET	100000
 
 /* p_flag: per thread */
+#define P_INKTR		0x00000001	/* in a ktrace op: don't recurse */
 #define P_SIGSUSPEND	0x00000008	/* restore p_oldmask after handler */
 #define P_SINTR		0x00000080	/* sleep is interruptible */
 #define P_SYSTEM	0x00000200	/* kernel thread */

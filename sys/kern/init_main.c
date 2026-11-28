@@ -164,6 +164,8 @@ proc0_init(void)
 
 	LIST_INIT(&pr->ps_children);
 	TAILQ_INIT(&pr->ps_threads);
+	mtx_init(&pr->ps_mtx, IPL_HIGH);
+	klist_init_mutex(&pr->ps_klist, &pr->ps_mtx);
 	pr->ps_pid = 0;
 	pr->ps_flags = PS_SYSTEM;
 	strlcpy(pr->ps_comm, "swapper", sizeof(pr->ps_comm));
@@ -304,6 +306,11 @@ main(void)
 	 * and task queues, so these start before the deferred drivers */
 	timeout_startup();
 	taskq_init();
+	{
+		extern void kqueue_init(void), kqueue_init_percpu(void);
+		kqueue_init();		/* kqueue/knote pools */
+		kqueue_init_percpu();
+	}
 	{
 		extern void net_init(void);
 		net_init();
