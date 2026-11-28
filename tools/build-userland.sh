@@ -181,10 +181,11 @@ rm -f $R/etc/unoq.manifest
 done) > $O/unoq.manifest
 mv $O/unoq.manifest $R/etc/unoq.manifest
 (cd $R && find . | bsdcpio -o --format newc -R 0:0 > ../ramdisk.cpio 2>/dev/null)
-# the same tree as an OpenBSD-style set, to install or update a disk root;
+# the same tree as an OpenBSD-style set, to install or update a disk root
+# (no GNU sparse entries: OpenBSD tar unpacks those as GNUSparseFile.0/);
 # local state and settings (accounts, *.local, hostname.*, keys) stay as
 # they are on an upgrade
-bsdtar -C $R --uid 0 --gid 0 --uname root --gname wheel \
+bsdtar -C $R --uid 0 --gid 0 --uname root --gname wheel --no-read-sparse \
     --exclude ./var --exclude ./root --exclude ./etc/master.passwd \
     --exclude ./etc/group --exclude './etc/*.local' -czf $O/base.tgz .
 echo "$P: ramdisk $(du -h $O/ramdisk.cpio | cut -f1), base.tgz $(du -h $O/base.tgz | cut -f1)"
