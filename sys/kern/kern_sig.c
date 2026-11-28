@@ -128,6 +128,16 @@ sig_target(struct process *pr, struct proc *hint, int sig)
 }
 
 /* SIGCONT (or SIGKILL): let the threads of a stopped process run. */
+static void process_continue(struct process *);
+static void sigtake(struct proc *, int, siginfo_t *);
+
+/* ptrace: the tracer resumes its stopped tracee (no SIGCONT semantics) */
+void
+process_resume(struct process *pr)
+{
+	process_continue(pr);
+}
+
 static void
 process_continue(struct process *pr)
 {
@@ -339,6 +349,36 @@ cursig(struct proc *p)
 		sig = __builtin_ffs(pend);
 		prop = sigprop[sig];
 
+		/*
+		 * Traced: every signal but SIGKILL stops the process for the
+		 * tracer first, ignored ones included.  It resumes with the
+		 * signal the tracer chose (ps_ptsig, 0 = none), which is then
+		 * handled normally (p_ptpass keeps it from trapping again).
+		 */
+		if ((pr->ps_flags & PS_TRACED) && sig != SIGKILL &&
+		    !(pr->ps_flags & PS_PPWAIT)) {
+			if (p->p_ptpass == sig)
+				p->p_ptpass = 0;
+			else {
+				siginfo_t si;
+				sigtake(p, sig, &si);
+				pr->ps_ptsig = sig;
+				proc_stop(p, sig);
+				if (!(pr->ps_flags & PS_TRACED) &&
+				    pr->ps_ptsig == 0)
+					continue;	/* detached, dropped */
+				sig = pr->ps_ptsig;
+				pr->ps_ptsig = 0;
+				if (sig == 0)
+					continue;
+				p->p_siglist |= sigmask(sig);
+				p->p_si[sig] = si;
+				p->p_si[sig].si_signo = sig;
+				p->p_ptpass = sig;
+				continue;
+			}
+		}
+
 		if (ps->ps_sigignore & sigmask(sig)) {
 			p->p_siglist &= ~sigmask(sig);
 			pr->ps_siglist &= ~sigmask(sig);
@@ -492,7 +532,6 @@ userret(struct trapframe *tf)
 	struct process *pr = p->p_p;
 	int sig;
 
-	(void)tf;
 	if (curcpu()->ci_want_resched)
 		yield();
 	if (pr->ps_single != NULL || (pr->ps_flags & PS_STOPPED) ||
@@ -504,6 +543,20 @@ userret(struct trapframe *tf)
 				postsig(p, sig);
 		} while (pr->ps_single != NULL && pr->ps_single != p);
 		KERNEL_UNLOCK();
+	}
+	/*
+	 * ptrace PT_STEP: MDSCR_EL1.SS arms the step for the eret, but must
+	 * be clear otherwise (an eret with SS armed and SPSR.SS clear traps
+	 * at once).  The kernel doesn't preempt, so nothing runs between
+	 * here and the eret that could change it.  It goes last because a
+	 * traced thread stops in the signal code above, and the tracer sets
+	 * PT_STEP while it is stopped there.
+	 */
+	{
+		uint64_t m = READ_SPECIALREG(mdscr_el1);
+		uint64_t want = (tf->tf_spsr >> 21) & 1;
+		if ((m & 1) != want)
+			WRITE_SPECIALREG(mdscr_el1, (m & ~1ULL) | want);
 	}
 }
 

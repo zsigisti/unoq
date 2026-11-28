@@ -16,6 +16,7 @@
 #define EC_SP_ALIGN	0x26
 #define EC_FP		0x07
 #define EC_BRK		0x3c
+#define EC_SOFTSTP_EL0	0x32	/* software step from EL0 (ptrace PT_STEP) */
 
 void	syscall(struct trapframe *);
 int	uvm_fault_trap(struct trapframe *, int user);
@@ -114,6 +115,10 @@ trap_el0_sync(struct trapframe *tf)
 		break;
 	case EC_BRK:
 		trapsignal_fault(tf, 5 /* SIGTRAP */, 0);
+		break;
+	case EC_SOFTSTP_EL0:
+		tf->tf_spsr &= ~(1ULL << 21);	/* SS: one step at a time */
+		trapsignal_fault(tf, 5 /* SIGTRAP */, 2 /* TRAP_TRACE */);
 		break;
 	default:
 		trapsignal_fault(tf, 4 /* SIGILL */, 0);

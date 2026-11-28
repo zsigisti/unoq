@@ -436,6 +436,8 @@ again:
 	vp = NULL;
 	p->p_p->ps_flags |= PS_EXEC;
 	knote(&p->p_p->ps_klist, NOTE_EXEC);	/* EVFILT_PROC */
+	if (p->p_p->ps_flags & PS_TRACED)	/* the tracer sees the new image */
+		psignal(p, SIGTRAP);
 	if (p->p_p->ps_flags & PS_PPWAIT) {
 		p->p_p->ps_flags &= ~PS_PPWAIT;	/* vfork parent resumes */
 		wakeup(p->p_p->ps_pptr);
