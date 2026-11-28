@@ -75,6 +75,12 @@ release_range(struct vmspace *vm, struct vm_map_entry *ent, vaddr_t s,
 {
 	for (vaddr_t va = s; va < e; va += PAGE_SIZE) {
 		paddr_t pa;
+		uint64_t *raw = pmap_pte_raw(vm->vm_pmap, va);
+		if (raw && IS_SWP(*raw)) {
+			uvm_swap_free(SWP_SLOT(*raw));
+			*raw = 0;
+			continue;
+		}
 		if (!pmap_extract(vm->vm_pmap, va, &pa))
 			continue;
 		pmap_remove(vm->vm_pmap, va, va + PAGE_SIZE);
@@ -271,9 +277,17 @@ uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
 	    (!write && !exec && !(e->e_prot & (PROT_READ | PROT_EXEC))))
 		return EACCES;
 
-	pte = pmap_pte(vm->vm_pmap, va);
+	pte = pmap_pte_raw(vm->vm_pmap, va);
+	if (pte && IS_SWP(*pte))
+		return uvm_swap_in(vm, va, e, *pte);
 	if (pte && (*pte & 1)) {
-		/* present: must be a write to a COW page */
+		/* the pagedaemon clears the Access Flag to see use */
+		if (!(*pte & ATTR_AF)) {
+			*pte |= ATTR_AF;
+			dsb_ish();
+			pmap_tlb_flush_va(vm->vm_pmap, va);
+		}
+		/* otherwise it must be a write to a COW page */
 		if (!write || !(*pte & ATTR_SW_COW))
 			return 0;	/* spurious (another CPU fixed it) */
 		pa = *pte & ATTR_ADDR_MASK;
@@ -282,7 +296,15 @@ uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
 			pmap_enter(vm->vm_pmap, va, pa, e->e_prot, 0);
 			return 0;
 		}
-		npa = uvm_page_alloc_pa(0);
+		if ((npa = uvm_page_alloc_wait(0)) == 0)
+			return ENOMEM;
+		/* the wait may have slept: the page may have moved on */
+		pte = pmap_pte(vm->vm_pmap, va);
+		if (pte == NULL || (*pte & ATTR_ADDR_MASK) != pa ||
+		    !(*pte & ATTR_SW_COW)) {
+			uvm_page_free_pa(npa);
+			return 0;
+		}
 		memcpy((void *)PHYS_TO_DMAP(npa), (void *)PHYS_TO_DMAP(pa),
 		    PAGE_SIZE);
 		pmap_enter(vm->vm_pmap, va, npa, e->e_prot, 0);
@@ -290,7 +312,13 @@ uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
 		return 0;
 	}
 
-	npa = uvm_page_alloc_pa(UVM_ZERO);
+	if ((npa = uvm_page_alloc_wait(UVM_ZERO)) == 0)
+		return ENOMEM;
+	pte = pmap_pte_raw(vm->vm_pmap, va);
+	if (pte && ((*pte & 1) || IS_SWP(*pte))) {	/* raced while we waited */
+		uvm_page_free_pa(npa);
+		return 0;
+	}
 	if (e->e_vp) {
 		off_t rel = va - e->e_start;
 		if (rel < e->e_filesz) {
@@ -314,8 +342,9 @@ uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
 			 * process may have faulted the page in or changed the
 			 * map meanwhile: let the access retry.
 			 */
-			pte = pmap_pte(vm->vm_pmap, va);
-			if (vm->vm_gen != gen || (pte && (*pte & 1))) {
+			pte = pmap_pte_raw(vm->vm_pmap, va);
+			if (vm->vm_gen != gen ||
+			    (pte && ((*pte & 1) || IS_SWP(*pte)))) {
 				uvm_page_free_pa(npa);
 				return 0;
 			}
@@ -363,7 +392,13 @@ uvmspace_fork(struct vmspace *old)
 			continue;
 		}
 		for (vaddr_t va = e->e_start; va < e->e_end; va += PAGE_SIZE) {
-			uint64_t *pte = pmap_pte(old->vm_pmap, va);
+			uint64_t *pte = pmap_pte_raw(old->vm_pmap, va);
+			if (pte && IS_SWP(*pte)) {
+				/* the child shares the swap slot */
+				uvm_swap_ref(SWP_SLOT(*pte));
+				pmap_set_swap(vm->vm_pmap, va, *pte);
+				continue;
+			}
 			if (pte == NULL || !(*pte & 1))
 				continue;
 			paddr_t pa = *pte & ATTR_ADDR_MASK;

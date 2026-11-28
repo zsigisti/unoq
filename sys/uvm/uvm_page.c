@@ -8,7 +8,9 @@
 #include <machine/cpufunc.h>
 #include <machine/pmap.h>
 #include <uvm/uvm_page.h>
+#include <uvm/uvm_swap.h>
 #include <sys/lock.h>
+#include <sys/proc.h>
 
 #define MAXORDER	10		/* 4 MiB */
 #define NIL		0xffffffffU
@@ -253,4 +255,36 @@ uvm_page_stats(size_t *total, size_t *free)
 {
 	*total = ntotal;
 	*free = nfree;
+}
+
+size_t
+uvm_page_nfree(void)
+{
+	return nfree;
+}
+
+/*
+ * Allocate a page, waiting for the pagedaemon to make room when swap
+ * is on.  Without swap this is the plain allocator (0 = out of memory).
+ */
+paddr_t
+uvm_page_alloc_wait(int flags)
+{
+	extern int pagedaemon_chan, uvm_freewait;
+	extern size_t swap_lowat;
+	paddr_t pa;
+
+	for (int tries = 0; tries < 100; tries++) {
+		if (uvm_swap_enabled() && nfree < swap_lowat)
+			wakeup(&pagedaemon_chan);
+		/* keep a reserve for the kernel's own mallocs (swap I/O) */
+		if (!uvm_swap_enabled() || nfree > swap_lowat / 4) {
+			if ((pa = uvm_pages_alloc(0, flags)) != 0)
+				return pa;
+			if (!uvm_swap_enabled())
+				return 0;
+		}
+		tsleep(&uvm_freewait, 0, "pgwait", hz / 10);
+	}
+	return 0;
 }

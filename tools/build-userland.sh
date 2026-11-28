@@ -119,6 +119,10 @@ extra_pttest() {
 extra_kqtest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/kqtest tests/kq/kqtest.c -lutil
 }
+# swap: needs a low-memory boot, see tests/swap/swaptest.c
+extra_swaptest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/swaptest tests/swap/swaptest.c
+}
 extra_nettests() {
 	mkdir -p $R/usr/tests/net
 	for t in tests/net/*.c; do

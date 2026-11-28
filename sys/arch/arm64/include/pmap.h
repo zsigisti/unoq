@@ -35,6 +35,8 @@ int	pmap_enter(pmap_t, vaddr_t, paddr_t, int prot, int flags);
 void	pmap_remove(pmap_t, vaddr_t, vaddr_t);
 int	pmap_extract(pmap_t, vaddr_t, paddr_t *);
 uint64_t *pmap_pte(pmap_t, vaddr_t);
+uint64_t *pmap_pte_raw(pmap_t, vaddr_t);
+void	pmap_set_swap(pmap_t, vaddr_t, uint64_t);
 void	pmap_activate(pmap_t);
 void	pmap_deactivate(void);
 void	pmap_tlb_flush_va(pmap_t, vaddr_t);

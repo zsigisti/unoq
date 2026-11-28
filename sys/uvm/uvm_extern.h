@@ -4,6 +4,7 @@
 #include <sys/queue.h>
 #include <machine/pmap.h>
 #include <uvm/uvm_page.h>
+#include <uvm/uvm_swap.h>
 
 struct vnode;
 struct proc;
