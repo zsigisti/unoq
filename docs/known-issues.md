@@ -63,7 +63,15 @@ first within each section.
   matching hashes: host->board 23.9 MiB/s (ECM ~20), board->host
   11.7 MiB/s (ECM 14-19). Blocks are 16 KiB to the host, 4 KiB from it
   (a 16 KiB limit halved board->host: Linux holds the ACKs back); host
-  cdc_ncm tx_timer_usecs made no difference. Not found yet.
+  cdc_ncm tx_timer_usecs made no difference. Since 2026-11-28 the NCM
+  endpoints run 16-TRB rings in an uncached page (4400be6): 100 MiB with
+  matching hashes, host->board 28.9 MiB/s, board->host 42 MiB/s. The
+  rings must stay uncached; four TRBs share a cache line (see dwc3.c).
+- SuperSpeed: QMP USB3 PHY, GENI I2C and dwc3 SS are in, but the link
+  stays in RX_DET and falls back to high speed after 15 s (`usbhs` skips
+  the attempt). The ANX7625's on-chip firmware is not loaded, so nothing
+  switches its Type-C crossbar onto the SoC's SS lane; its registers are
+  undocumented. Treated as blocked.
 - Windows 11 (Tiny11 in QEMU, board passed through, 2026-11-21): UsbNcm
   and the COM port bind with no driver install (Microsoft OS descriptor,
   compatible ID WINNCM); ping, 20 MiB TCP each way with matching hashes.
