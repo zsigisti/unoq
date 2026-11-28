@@ -41,6 +41,7 @@ int	fdt_intr_decode(int node, int idx, int *type);	/* -> GIC INTID */
 #define IPL_MPSAFE	0x100
 #define splsoftnet()	0
 #define splnet()	0
+#define splhigh()	0	/* knote() only runs in thread context, giant-locked */
 #define splx(s)		((void)(s))
 #define splassert(l)	do { } while (0)
 #define soft_splassert(l) do { } while (0)

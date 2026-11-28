@@ -12,6 +12,7 @@
 #include <sys/vnode.h>
 #include <sys/syslimits.h>
 #include <sys/fcntl.h>
+#include <sys/event.h>
 #include <machine/cpu.h>
 
 #define PIPE_SIZE	16384
@@ -22,6 +23,7 @@ struct pipe {
 	int		 readers, writers;
 	ino_t		 ino;
 	struct timespec	 ctime;
+	struct klist	 klist;		/* kqueue: both ends */
 };
 
 static ino_t pipe_ino = 1;
@@ -49,8 +51,10 @@ pipe_read(struct file *fp, struct uio *uio, int flags)
 		pp->len -= n;
 		got = 1;
 	}
-	if (got)
+	if (got) {
 		wakeup(pp);
+		knote(&pp->klist, 0);
+	}
 	return 0;
 }
 
@@ -84,6 +88,7 @@ pipe_write(struct file *fp, struct uio *uio, int flags)
 			return err;
 		pp->len += n;
 		wakeup(pp);
+		knote(&pp->klist, 0);
 	}
 	return 0;
 }
@@ -149,15 +154,86 @@ pipe_close(struct file *fp, struct proc *p)
 	if (fp->f_flag & FWRITE)
 		pp->writers--;
 	wakeup(pp);
+	knote(&pp->klist, 0);		/* the other end sees EOF */
 	if (pp->readers == 0 && pp->writers == 0) {
+		klist_free(&pp->klist);
 		free(pp->buf, M_DEVBUF, PIPE_SIZE);
 		free(pp, M_DEVBUF, sizeof(*pp));
 	}
 	return 0;
 }
 
+/* kqueue: one klist per pipe; each filter checks its own direction */
+static void
+filt_pipedetach(struct knote *kn)
+{
+	struct pipe *pp = kn->kn_fp->f_data;
+
+	klist_remove(&pp->klist, kn);
+}
+
+static int
+filt_piperead(struct knote *kn, long hint)
+{
+	struct pipe *pp = kn->kn_fp->f_data;
+
+	kn->kn_data = pp->len;
+	if (pp->writers == 0) {
+		kn->kn_flags |= EV_EOF;
+		return 1;
+	}
+	return kn->kn_data > 0;
+}
+
+static int
+filt_pipewrite(struct knote *kn, long hint)
+{
+	struct pipe *pp = kn->kn_fp->f_data;
+
+	if (pp->readers == 0) {
+		kn->kn_data = 0;
+		kn->kn_flags |= EV_EOF;
+		return 1;
+	}
+	kn->kn_data = PIPE_SIZE - pp->len;
+	return kn->kn_data >= PIPE_BUF;
+}
+
+static const struct filterops pipe_rfiltops = {
+	.f_flags = FILTEROP_ISFD, .f_detach = filt_pipedetach,
+	.f_event = filt_piperead,
+};
+static const struct filterops pipe_wfiltops = {
+	.f_flags = FILTEROP_ISFD, .f_detach = filt_pipedetach,
+	.f_event = filt_pipewrite,
+};
+
+static int
+pipe_kqfilter(struct file *fp, struct knote *kn)
+{
+	struct pipe *pp = fp->f_data;
+
+	switch (kn->kn_filter) {
+	case EVFILT_READ:
+		if (!(fp->f_flag & FREAD))
+			return EINVAL;
+		kn->kn_fop = &pipe_rfiltops;
+		break;
+	case EVFILT_WRITE:
+		if (!(fp->f_flag & FWRITE))
+			return EINVAL;
+		kn->kn_fop = &pipe_wfiltops;
+		break;
+	default:
+		return EINVAL;
+	}
+	klist_insert(&pp->klist, kn);
+	return 0;
+}
+
 static const struct fileops pipeops = {
-	pipe_read, pipe_write, pipe_ioctl, pipe_poll, pipe_stat, pipe_close
+	pipe_read, pipe_write, pipe_ioctl, pipe_poll, pipe_stat, pipe_close,
+	pipe_kqfilter
 };
 
 int
@@ -174,6 +250,7 @@ sys_pipe2(struct proc *p, uint64_t *args, register_t *retval)
 	pp->buf = malloc(PIPE_SIZE, M_DEVBUF, M_WAITOK);
 	pp->readers = pp->writers = 1;
 	pp->ino = pipe_ino++;
+	klist_init(&pp->klist, NULL, NULL);	/* giant-locked */
 	vfs_timestamp(&pp->ctime);
 	rf = falloc();
 	wf = falloc();

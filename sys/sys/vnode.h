@@ -8,6 +8,7 @@
 #include <sys/queue.h>
 #include <sys/time.h>
 #include <sys/stat.h>
+#include <sys/event.h>
 
 struct uio;
 struct proc;
@@ -86,7 +87,10 @@ struct vnode {
 	TAILQ_ENTRY(vnode) v_list;
 	void		*v_fifoinfo;	/* wave1-ipc: VFIFO buffer while open */
 	struct socket	*v_socket;	/* wave1-net: bound AF_UNIX socket */
+	struct klist	 v_klist;	/* kqueue: EVFILT_VNODE, FIFO filters */
 };
+/* kqueue: report a change to EVFILT_VNODE watchers (NOTE_* hint) */
+#define VN_KNOTE(vp, hint)	knote(&(vp)->v_klist, (hint))
 #define VROOT		0x01		/* root of its file system */
 
 struct mount {
@@ -160,6 +164,8 @@ int	fifo_read(struct vnode *, struct uio *, int ioflag);
 int	fifo_write(struct vnode *, struct uio *, int ioflag);
 int	fifo_poll(struct vnode *, int fflag, int events, struct proc *);
 int	fifo_ioctl(struct vnode *, u_long, void *);
+int	fifo_kqfilter(struct vnode *, int fflag, struct knote *);
+int	spec_kqfilter(struct vnode *, struct knote *);
 
 #define VOP(vp, op)	((vp)->v_op->vop_##op)
 #endif

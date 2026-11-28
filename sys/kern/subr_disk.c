@@ -498,7 +498,7 @@ static const struct bdevsw disk_bdevsw = {
 
 static const struct cdevsw rdisk_cdevsw = {
 	"rdisk", disk_open, disk_close, rdisk_read, rdisk_write, disk_ioctl,
-	NULL, NULL
+	NULL, NULL, NULL
 };
 
 void

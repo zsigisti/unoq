@@ -39,7 +39,20 @@ vn_write(struct file *fp, struct uio *uio, int flags)
 		ioflag |= IO_SYNC;
 	if (vp->v_type == VFIFO)	/* wave1-ipc */
 		return fifo_write(vp, uio, ioflag);
-	return VOP(vp, write)(vp, uio, ioflag);
+	if (klist_empty(&vp->v_klist))
+		return VOP(vp, write)(vp, uio, ioflag);
+	/* kqueue watchers: NOTE_WRITE, and NOTE_EXTEND if the file grew */
+	struct vattr va;
+	off_t before = VOP(vp, getattr)(vp, &va) == 0 ? va.va_size : -1;
+	ssize_t resid = uio->uio_resid;
+	int err = VOP(vp, write)(vp, uio, ioflag);
+	if (uio->uio_resid != resid) {
+		long hint = NOTE_WRITE;
+		if (VOP(vp, getattr)(vp, &va) == 0 && va.va_size > before)
+			hint |= NOTE_EXTEND;
+		VN_KNOTE(vp, hint);
+	}
+	return err;
 }
 
 static int
@@ -104,8 +117,106 @@ vn_closefile(struct file *fp, struct proc *p)
 	return err;
 }
 
+/*
+ * kqueue on vnodes.  Regular files and directories: EVFILT_READ reports
+ * the bytes left from the file offset, EVFILT_WRITE is always ready,
+ * EVFILT_VNODE collects the NOTE_* hints the VFS layer posts with
+ * VN_KNOTE (vfs_syscalls.c, vn_write).  FIFOs and devices have their own.
+ */
+static void
+filt_vndetach(struct knote *kn)
+{
+	struct vnode *vp = kn->kn_fp->f_data;
+
+	klist_remove(&vp->v_klist, kn);
+}
+
+static int
+filt_vnread(struct knote *kn, long hint)
+{
+	struct vnode *vp = kn->kn_fp->f_data;
+	struct vattr va;
+
+	if (hint == NOTE_REVOKE) {
+		kn->kn_flags |= (EV_EOF | EV_ONESHOT);
+		return 1;
+	}
+	if (VOP(vp, getattr)(vp, &va) != 0)
+		return 0;
+	kn->kn_data = va.va_size - kn->kn_fp->f_offset;
+	if (kn->kn_data == 0 && (kn->kn_sfflags & NOTE_EOF)) {
+		kn->kn_fflags |= NOTE_EOF;
+		return 1;
+	}
+	return kn->kn_data != 0;
+}
+
+static int
+filt_vnwrite(struct knote *kn, long hint)
+{
+	if (hint == NOTE_REVOKE) {
+		kn->kn_flags |= (EV_EOF | EV_ONESHOT);
+		return 1;
+	}
+	kn->kn_data = 0;
+	return 1;
+}
+
+static int
+filt_vnode(struct knote *kn, long hint)
+{
+	if (kn->kn_sfflags & hint)
+		kn->kn_fflags |= hint;
+	if (hint == NOTE_REVOKE) {
+		kn->kn_flags |= EV_EOF;
+		return 1;
+	}
+	return kn->kn_fflags != 0;
+}
+
+static const struct filterops vn_rfiltops = {
+	.f_flags = FILTEROP_ISFD, .f_detach = filt_vndetach,
+	.f_event = filt_vnread,
+};
+static const struct filterops vn_wfiltops = {
+	.f_flags = FILTEROP_ISFD, .f_detach = filt_vndetach,
+	.f_event = filt_vnwrite,
+};
+static const struct filterops vn_vfiltops = {
+	.f_flags = FILTEROP_ISFD, .f_detach = filt_vndetach,
+	.f_event = filt_vnode,
+};
+
+static int
+vn_kqfilter(struct file *fp, struct knote *kn)
+{
+	struct vnode *vp = fp->f_data;
+
+	if (vp->v_type == VFIFO && kn->kn_filter != EVFILT_VNODE)
+		return fifo_kqfilter(vp, fp->f_flag, kn);
+	if ((vp->v_type == VCHR || vp->v_type == VBLK) &&
+	    kn->kn_filter != EVFILT_VNODE)
+		return spec_kqfilter(vp, kn);
+	switch (kn->kn_filter) {
+	case EVFILT_READ:
+		kn->kn_fop = &vn_rfiltops;
+		break;
+	case EVFILT_WRITE:
+		kn->kn_fop = &vn_wfiltops;
+		break;
+	case EVFILT_VNODE:
+		kn->kn_fop = &vn_vfiltops;
+		break;
+	default:
+		return EINVAL;
+	}
+	klist_insert(&vp->v_klist, kn);
+	return 0;
+}
+
 const struct fileops vnops = {
-	vn_read, vn_write, vn_ioctl, vn_poll, vn_fstat, vn_closefile
+	vn_read, vn_write, vn_ioctl, vn_poll, vn_fstat, vn_closefile,
+	vn_kqfilter
 };
 
 /*
@@ -144,6 +255,7 @@ vn_open(struct proc *p, int dirfd, const char *path, int fmode, mode_t cmode,
 				nddone(&nd);
 				return err;
 			}
+			VN_KNOTE(nd.ni_dvp, NOTE_WRITE);
 			fmode &= ~O_TRUNC;
 		} else if (fmode & O_EXCL) {
 			nddone(&nd);
@@ -189,6 +301,7 @@ vn_open(struct proc *p, int dirfd, const char *path, int fmode, mode_t cmode,
 		va.va_atime.tv_nsec = va.va_mtime.tv_nsec = VNOVAL;
 		if ((err = VOP(vp, setattr)(vp, &va)) != 0)
 			goto bad;
+		VN_KNOTE(vp, NOTE_ATTRIB | NOTE_TRUNCATE | NOTE_WRITE);
 	}
 	if (vp->v_type == VFIFO) {	/* wave1-ipc */
 		if ((err = fifo_open(vp, fmode, p)) != 0)

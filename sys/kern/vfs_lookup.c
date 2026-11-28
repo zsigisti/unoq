@@ -1,6 +1,8 @@
 /* Pathname lookup. */
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include <sys/uio.h>
+#include <sys/ktrace.h>
 #include <sys/vnode.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
@@ -65,6 +67,8 @@ namei(struct nameidata *ndp)
 	if (len >= sizeof(ndp->ni_buf))
 		return ENAMETOOLONG;
 	memcpy(ndp->ni_buf, ndp->ni_dirp, len + 1);
+	if (p && KTRPOINT(p, KTR_NAMEI))
+		ktrnamei(p, ndp->ni_buf);
 
 	root = p->p_p->ps_root ? p->p_p->ps_root : rootvnode;
 	if (ndp->ni_buf[0] == '/') {

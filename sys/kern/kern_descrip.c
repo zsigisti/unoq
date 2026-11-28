@@ -80,6 +80,7 @@ fdinit(void)
 	    M_WAITOK | M_ZERO);
 	fdp->fd_ofileflags = malloc(NDFILE, M_DEVBUF, M_WAITOK | M_ZERO);
 	fdp->fd_lastfile = -1;
+	LIST_INIT(&fdp->fd_kqlist);
 	return fdp;
 }
 
@@ -108,8 +109,12 @@ fdfree(struct filedesc *fdp, struct proc *p)
 	if (--fdp->fd_refs > 0)
 		return;
 	for (int i = 0; i <= fdp->fd_lastfile; i++)
-		if (fdp->fd_ofiles[i])
+		if (fdp->fd_ofiles[i]) {
+			/* knotes on this fd in our kqueues go first */
+			if (p != NULL && p->p_p->ps_fd == fdp)
+				knote_fdclose(p, i);
 			frele(fdp->fd_ofiles[i], p);
+		}
 	free(fdp->fd_ofiles, M_DEVBUF, 0);
 	free(fdp->fd_ofileflags, M_DEVBUF, 0);
 	free(fdp, M_DEVBUF, sizeof(*fdp));
@@ -235,6 +240,7 @@ fdclose(struct proc *p, int fd)
 		return EBADF;
 	fdp->fd_ofiles[fd] = NULL;
 	fdp->fd_ofileflags[fd] = 0;
+	knote_fdclose(p, fd);	/* kqueue: drop knotes watching this fd */
 	while (fdp->fd_lastfile >= 0 && fdp->fd_ofiles[fdp->fd_lastfile] == NULL)
 		fdp->fd_lastfile--;
 	return frele(fp, p);
@@ -285,4 +291,11 @@ fd_dup(struct proc *p, int old, int new, int flags, int dup2, int *result)
 	fdp->fd_ofileflags[fd] = (flags & O_CLOEXEC) ? UF_EXCLOSE : 0;
 	*result = fd;
 	return 0;
+}
+
+/* kqueue (kern_event.c): has fd been closed or reused since fp was found? */
+int
+fd_checkclosed(struct filedesc *fdp, int fd, struct file *fp)
+{
+	return fd_getfile(fdp, fd) != fp;
 }

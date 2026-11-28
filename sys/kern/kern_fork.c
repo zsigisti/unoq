@@ -2,6 +2,8 @@
 #include <sys/systm.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
+#include <sys/uio.h>
+#include <sys/ktrace.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/vnode.h>
@@ -103,6 +105,10 @@ fork1(struct proc *p1, int flags, pid_t *pidp)
 
 	if (pidp)
 		*pidp = pr2->ps_pid;
+	knote_processfork(pr1, pr2->ps_pid);	/* EVFILT_PROC NOTE_FORK */
+	if (pr1->ps_traceflag & KTRFAC_INHERIT)		/* ktrace -i */
+		ktrsettrace(pr2, pr1->ps_traceflag, pr1->ps_tracevp,
+		    pr1->ps_tracecred);
 	thread_start(p2);
 
 	/* vfork: parent waits until the child execs or exits */

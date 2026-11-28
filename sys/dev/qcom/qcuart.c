@@ -354,7 +354,7 @@ qcuart_tty(dev_t dev)
 
 static const struct cdevsw qcuart_cdevsw = {
 	"qcuart", qcuart_open, qcuart_close, qcuart_read, qcuart_write,
-	qcuart_ioctl, qcuart_poll, qcuart_tty
+	qcuart_ioctl, qcuart_poll, qcuart_tty, NULL
 };
 
 /* Engine setup for FIFO mode, 8N1, one byte per FIFO word. */

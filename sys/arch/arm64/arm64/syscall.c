@@ -6,6 +6,8 @@
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
+#include <sys/ktrace.h>
 #include <machine/cpu.h>
 #include <machine/frame.h>
 
@@ -13,6 +15,7 @@ typedef int sy_call_t(struct proc *, uint64_t *, register_t *);
 extern sy_call_t *const sysent[];
 extern const int nsysent;
 extern const char *const syscallnames[];
+extern const unsigned char sysent_nargs[];
 static int strace_on;
 
 int
@@ -42,6 +45,9 @@ syscall(struct trapframe *tf)
 	KERNEL_LOCK();
 	if (p->p_ucred != p->p_p->ps_ucred)
 		refreshcreds(p);	/* another thread changed them */
+	if (code < (uint64_t)nsysent && KTRPOINT(p, KTR_SYSCALL))
+		ktrsyscall(p, code, sysent_nargs[code] * sizeof(register_t),
+		    (register_t *)args);
 	if (code < (uint64_t)nsysent) {
 		err = sysent[code](p, args, rval);
 		if (err == ENOSYS && strace_on)
@@ -49,6 +55,8 @@ syscall(struct trapframe *tf)
 			    p->p_p->ps_pid, p->p_p->ps_comm, syscallnames[code]);
 	} else
 		err = ENOSYS;
+	if (KTRPOINT(p, KTR_SYSRET))
+		ktrsysret(p, code, err, rval);
 	KERNEL_UNLOCK();
 
 	switch (err) {

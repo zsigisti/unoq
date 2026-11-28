@@ -435,6 +435,7 @@ again:
 	p->p_p->ps_textvp = vp;
 	vp = NULL;
 	p->p_p->ps_flags |= PS_EXEC;
+	knote(&p->p_p->ps_klist, NOTE_EXEC);	/* EVFILT_PROC */
 	if (p->p_p->ps_flags & PS_PPWAIT) {
 		p->p_p->ps_flags &= ~PS_PPWAIT;	/* vfork parent resumes */
 		wakeup(p->p_p->ps_pptr);

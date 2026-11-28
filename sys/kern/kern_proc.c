@@ -91,6 +91,8 @@ process_alloc(void)
 
 	LIST_INIT(&pr->ps_children);
 	TAILQ_INIT(&pr->ps_threads);
+	mtx_init(&pr->ps_mtx, IPL_HIGH);
+	klist_init_mutex(&pr->ps_klist, &pr->ps_mtx);	/* EVFILT_PROC */
 	return pr;
 }
 

@@ -30,9 +30,6 @@ G=obj/build/libcurses/gen
 tools/xcc -O2 -D_XOPEN_SOURCE_EXTENDED -DNDEBUG -I obj/mirror/lib/libcurses \
     -I $G -c $G/fallback.c -o obj/build/libcurses/fallback.o
 llvm-ar rcs obj/sysroot/usr/lib/libcurses.a obj/build/libcurses/fallback.o
-# resolvd calls kevent(2) itself: kqueue emulated over poll (userland/kqshim)
-tools/xcc -O2 -Wall -c userland/kqshim/kqshim.c -o obj/build/kqshim.o
-llvm-ar rcs obj/sysroot/usr/lib/libkqshim.a obj/build/kqshim.o
 mkdir -p obj/host
 cc -O2 -o obj/host/hassh64 userland/hassh64/hassh64.c
 
@@ -84,6 +81,23 @@ extra_thrtest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/thrtest tests/thr/thrtest.c -lpthread
 }
 extra_ipctests() { tests/ipc/build.sh $R; }
+# ktrace(1)/kdump(1): kdump's ioctl and flag tables are generated from
+# the sysroot headers (tools/gen-kdump.sh), its syscall names come from
+# OpenBSD's sys/kern/syscalls.c
+extra_ktrace() {
+	K=contrib/openbsd/usr.bin; G=obj/build/kdump
+	mkdir -p $G
+	sh tools/gen-kdump.sh $K/kdump obj/sysroot/usr/include $G 2>/dev/null || return 1
+	tools/xcc -O2 -o $R/usr/bin/ktrace -I$K/ktrace $K/ktrace/ktrace.c \
+	    $K/ktrace/subr.c || return 1
+	tools/xcc -O2 -o $R/usr/bin/kdump -I$K/ktrace -I$K/kdump \
+	    -idirafter contrib/openbsd/sys $K/kdump/kdump.c \
+	    $G/ioctl.c $G/kdump_subr.c $K/ktrace/subr.c $K/kdump/ktrstruct.c
+}
+# kqueue(2) on every filter and file type (tests/kq)
+extra_kqtest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/kqtest tests/kq/kqtest.c -lutil
+}
 extra_nettests() {
 	mkdir -p $R/usr/tests/net
 	for t in tests/net/*.c; do
@@ -93,7 +107,6 @@ extra_nettests() {
 
 . profiles/$P/userland.sh
 # link flags for programs that need more than libc
-libs_resolvd="-l kqshim"
 
 rm -rf "${R:?}"; mkdir -p $R/bin $R/sbin $R/usr/bin $R/usr/sbin $R/etc $R/root $R/tmp \
     $R/var/run $R/var/log $R/var/db $R/var/empty $R/mnt $R/dev

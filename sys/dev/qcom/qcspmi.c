@@ -233,7 +233,7 @@ static int rtc_open(dev_t d, int f, struct proc *p) { return 0; }
 static int rtc_close(dev_t d, int f, struct proc *p) { return 0; }
 
 static const struct cdevsw rtc_cdevsw = {
-	"rtc", rtc_open, rtc_close, rtc_read, rtc_write, NULL, NULL, NULL
+	"rtc", rtc_open, rtc_close, rtc_read, rtc_write, NULL, NULL, NULL, NULL
 };
 
 static void
