@@ -67,9 +67,9 @@ first within each section.
   endpoints run 16-TRB rings in an uncached page (4400be6): 100 MiB with
   matching hashes, host->board 28.9 MiB/s, board->host 42 MiB/s. The
   rings must stay uncached; four TRBs share a cache line (see dwc3.c).
-- SuperSpeed: QMP USB3 PHY, GENI I2C and dwc3 SS are in, but the link
-  stays in RX_DET and falls back to high speed after 15 s (`usbhs` skips
-  the attempt). The ANX7625's on-chip firmware is not loaded, so nothing
+- SuperSpeed: QMP USB3 PHY, GENI I2C and dwc3 SS are in, opt-in with
+  the `usbss` boot option. The link stays in RX_DET and falls back to
+  high speed after 15 s. The ANX7625's on-chip firmware is not loaded, so nothing
   switches its Type-C crossbar onto the SoC's SS lane; its registers are
   undocumented. Treated as blocked.
 - Windows 11 (Tiny11 in QEMU, board passed through, 2026-11-21): UsbNcm
