@@ -2,6 +2,12 @@
 #define _DEV_QCOM_H_
 int	qcgcc_usb_enable(void);
 void	qcgcc_qusb2_reset(int assert);
+void	qcgcc_usb3phy_reset(int assert);
+int	qcgcc_usb3phy_clocks(void);
+void	qcgcc_usb3phy_pipe(int on);
+int	qmpphy_init(int node);
+int	qci2c_readreg(int addr, uint8_t reg);
+int	qci2c_writereg(int addr, uint8_t reg, uint8_t val);
 uint32_t qcgcc_qup_enable(int se, uint32_t want);
 int	qctlmm_apply_pinctrl(int node, const char *state);
 void	qctlmm_gpio_out(int pin, int on);
