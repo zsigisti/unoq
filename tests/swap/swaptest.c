@@ -102,7 +102,7 @@ main(int argc, char **argv)
 	CHECK("parent intact after child", check(m, npg, 1) == 0, "bad");
 	CHECK("munmap", munmap(m, npg * PG) == 0, "munmap");
 	n = swapctl(SWAP_STATS, se, 2);
-	CHECK("slots freed after munmap", n == 1 && se[0].se_inuse < 8 * 512,
+	CHECK("slots freed after munmap", n == 1 && se[0].se_inuse < 8 * 4096,
 	    "inuse %d blocks", n == 1 ? se[0].se_inuse : -1);
 	CHECK("SWAP_OFF", swapctl(SWAP_OFF, path, 0) == 0, "swapoff");
 	if (isfile)

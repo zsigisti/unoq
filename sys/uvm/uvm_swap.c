@@ -239,11 +239,26 @@ scan_vmspace(struct vmspace *vm)
 	struct vm_map_entry *e;
 	size_t freed = 0;
 	u_int gen = vm->vm_gen;
+	int cleared = 0;
 
 	TAILQ_FOREACH(e, &vm->vm_entries, e_list) {
 		if (e->e_flags & (ME_SHARED | ME_SIGCODE | ME_GUARD))
 			continue;
 		for (vaddr_t va = e->e_start; va < e->e_end; va += PAGE_SIZE) {
+			/*
+			 * The scan holds the giant lock: flush the cleared
+			 * flags in one go and let others run every 256 pages.
+			 */
+			if (((va >> PAGE_SHIFT) & 255) == 0) {
+				if (cleared) {
+					dsb_ish();
+					pmap_tlb_flush_asid(vm->vm_pmap);
+					cleared = 0;
+				}
+				yield();
+				if (vm->vm_gen != gen)
+					goto out;
+			}
 			uint64_t *pte = pmap_pte_raw(vm->vm_pmap, va);
 			if (pte == NULL) {
 				/* no table: skip to the next 2 MiB */
@@ -258,17 +273,22 @@ scan_vmspace(struct vmspace *vm)
 				continue;
 			if (*pte & ATTR_AF) {
 				*pte &= ~ATTR_AF;	/* second chance */
-				dsb_ish();
-				pmap_tlb_flush_va(vm->vm_pmap, va);
+				cleared = 1;
 				continue;
 			}
 			freed += evict(vm, va, pte);
 			if (uvm_page_nfree() >= swap_hiwat ||
 			    swap_used >= swap_nslots)
-				return freed;
+				goto out;
 			if (vm->vm_gen != gen)	/* map changed while we slept */
-				return freed;
+				goto out;
 		}
+	}
+	goto out;
+out:
+	if (cleared) {
+		dsb_ish();
+		pmap_tlb_flush_asid(vm->vm_pmap);
 	}
 	return freed;
 }
@@ -403,6 +423,12 @@ swap_drain(void)
 		TAILQ_FOREACH(e, &vm->vm_entries, e_list) {
 			for (vaddr_t va = e->e_start; va < e->e_end;
 			    va += PAGE_SIZE) {
+				u_int g0 = vm->vm_gen;
+				if (((va >> PAGE_SHIFT) & 255) == 0) {
+					yield();
+					if (vm->vm_gen != g0)
+						goto again;
+				}
 				uint64_t *pte = pmap_pte_raw(vm->vm_pmap, va);
 				if (pte == NULL) {
 					va |= L2_OFFSET;
