@@ -6,8 +6,9 @@ OpenBSD's Makefiles are evaluated by bmake with a shim mk directory
 ...).  This script then compiles with clang for aarch64-unknown-openbsd
 against obj/sysroot and archives (lib) or statically links (prog).
 
-  bsdbuild.py lib  <openbsd-dir> [--name X]
-  bsdbuild.py prog <openbsd-dir> [--out PATH]
+  bsdbuild.py lib   <openbsd-dir> [--name X]
+  bsdbuild.py shlib <openbsd-dir> [--name X]   PIC objects, libX.so.M.N
+  bsdbuild.py prog  <openbsd-dir> [--out PATH]
 """
 import argparse, concurrent.futures as cf, os, re, shlex, subprocess, sys
 from pathlib import Path
@@ -71,8 +72,19 @@ def cflags_of(v):
     return [f for f in fl if f not in drop]
 
 
+PIC = False	# shlib: position-independent objects
+
+
+def base_flags():
+    if not PIC:
+        return BASE
+    return [f for f in BASE if f not in ('-fno-pic', '-fno-pie')] + \
+        ['-fPIC', '-DPIC']
+
+
 def compile_one(src, out, fl):
     out.parent.mkdir(parents=True, exist_ok=True)
+    BASE = base_flags()
     if src.suffix in ('.S', '.s'):
         afl = [f for f in fl if f.startswith(('-I', '-D'))]
         cmd = BASE + afl + ['-c', str(src), '-o', str(out)]
@@ -140,7 +152,8 @@ def build(kind, d, name=None, out=None, extra=(), libs=()):
     fl = cflags_of(v) + ['-I' + str(d)]
     lib = name or (v['LIB'][0] if v.get('LIB') else None)
     prog = v['PROG'][0] if v.get('PROG') else d.name
-    outdir = OBJ / 'build' / (f'lib{lib}' if kind == 'lib' else prog)
+    outdir = OBJ / 'build' / (f'lib{lib}' if kind == 'lib' else
+                              f'lib{lib}_pic' if kind == 'shlib' else prog)
     outdir.mkdir(parents=True, exist_ok=True)
 
     jobs = []
@@ -250,7 +263,7 @@ def build(kind, d, name=None, out=None, extra=(), libs=()):
     ainc = v.get('AINC', [])
     jobs = [(a, b, fl + (ainc if a.suffix in ('.S', '.s') else []))
             for a, b, _ in jobs]
-    if kind == 'lib' and v.get('ASM') is not None:
+    if kind in ('lib', 'shlib') and v.get('ASM') is not None:
         jobs += gen_syscalls(v, outdir, fl, v.get('AINC', []))
 
     errors = 0
@@ -265,6 +278,8 @@ def build(kind, d, name=None, out=None, extra=(), libs=()):
     if errors:
         sys.exit(f'{errors} compile errors in {d}')
 
+    if kind == 'shlib':
+        return link_shlib(v, d, lib, objs, out)
     if kind == 'lib':
         a = out or (LIBDIR / f'lib{lib}.a')
         Path(a).unlink(missing_ok=True)
@@ -292,9 +307,52 @@ def build(kind, d, name=None, out=None, extra=(), libs=()):
     return out
 
 
+def link_shlib(v, d, lib, objs, out):
+    """libX.so.MAJOR.MINOR, OpenBSD style: version script from the
+    library's Symbols.list (libc) or Symbols.map, crtbeginS/crtendS."""
+    ver = dict(l.strip().split('=') for l in (d / 'shlib_version').read_text(
+    ).splitlines() if '=' in l and not l.startswith('#'))
+    so = f'lib{lib}.so.{ver["major"]}.{ver["minor"]}'
+    vs = None
+    lists = [d / 'Symbols.list', d / 'arch' / 'aarch64' / 'Symbols.list']
+    if lists[0].exists():
+        vs = OBJ / 'build' / f'lib{lib}_pic' / 'Symbols.map'
+        body = ['{', '\tglobal:']
+        for f in lists:
+            if f.exists():
+                for l in f.read_text().splitlines():
+                    body.append('\t\t' + (l + ';' if re.match(r'[._a-zA-Z]', l)
+                                           else l))
+        body += ['', '\tlocal:', '\t\t*;', '};']
+        vs.write_text('\n'.join(body) + '\n')
+    elif (d / 'Symbols.map').exists():
+        vs = d / 'Symbols.map'
+    out = Path(out or (LIBDIR / so))
+    cmd = ['ld.lld', '-shared', '-soname', so, '-z', 'max-page-size=4096',
+           '-z', 'now', '--undefined-version', '-L', str(LIBDIR),
+           '-o', str(out)]
+    # libc defines atexit and __guard_local itself: no crt*S around it
+    crtb = [] if lib == 'c' else [str(LIBDIR / 'crtbeginS.o')]
+    crte = [] if lib == 'c' else [str(LIBDIR / 'crtendS.o')]
+    cmd += crtb + objs
+    if lib == 'c':
+        cmd += ['-z', 'initfirst']
+    else:
+        cmd += ['-lc']
+    if vs:
+        cmd += ['--version-script', str(vs)]
+    cmd += ['-lcompiler_rt'] + crte
+    e = run(cmd)
+    if e:
+        sys.exit(e)
+    print(f'{out}: {len(objs)} objects')
+    return out
+
+
 def main():
+    global PIC
     ap = argparse.ArgumentParser()
-    ap.add_argument('kind', choices=['lib', 'prog'])
+    ap.add_argument('kind', choices=['lib', 'shlib', 'prog'])
     ap.add_argument('dir')
     ap.add_argument('--name')
     ap.add_argument('--out')
@@ -302,6 +360,7 @@ def main():
                     help='bmake variable overrides')
     ap.add_argument('-l', action='append', default=[], dest='libs')
     a = ap.parse_args()
+    PIC = a.kind == 'shlib'
     d = Path(a.dir)
     if not d.is_absolute():
         d = SRC / d

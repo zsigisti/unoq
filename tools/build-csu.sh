@@ -1,5 +1,6 @@
 #!/bin/sh
-# crt0.o / crtbegin.o / crtend.o from OpenBSD lib/csu (static, non-PIC).
+# crt0.o / crtbegin.o / crtend.o from OpenBSD lib/csu (non-PIC; crt0.o
+# also starts dynamically linked programs), crtbeginS.o / crtendS.o (PIC).
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 CSU=$ROOT/obj/mirror/lib/csu
@@ -11,4 +12,7 @@ BOOTH=boot.h
 $CC -DBOOT_H=\"$BOOTH\" -c "$CSU/crt0.c" -o "$OUT/crt0.o"
 $CC -c "$CSU/crtbegin.c" -o "$OUT/crtbegin.o"
 $CC -c "$CSU/crtend.c" -o "$OUT/crtend.o"
-echo "csu: $OUT/crt0.o crtbegin.o crtend.o"
+# for shared libraries (ld.so, libc.so ...)
+$CC -fPIC -DPIC -c "$CSU/crtbeginS.c" -o "$OUT/crtbeginS.o"
+$CC -fPIC -DPIC -c "$CSU/crtendS.c" -o "$OUT/crtendS.o"
+echo "csu: $OUT/crt0.o crtbegin.o crtend.o crtbeginS.o crtendS.o"

@@ -20,15 +20,23 @@ sys_mmap(SYSARGS)
 	struct vnode *vp = NULL;
 	off_t filesz = 0;
 	int me = 0, err;
+	vaddr_t pageoff;
 
 	if (len == 0)
 		return EINVAL;
+	/*
+	 * An offset inside a page is allowed (OpenBSD, and ld.so relies on
+	 * it): map from the page start and return the address of the byte.
+	 * A fixed address must sit at the same offset in its page.
+	 */
+	pageoff = pos & PAGE_MASK;
+	if ((flags & MAP_FIXED) && (addr & PAGE_MASK) != pageoff)
+		return EINVAL;
+	pos -= pageoff;
+	len += pageoff;
+	addr -= (flags & MAP_FIXED) ? pageoff : (addr & PAGE_MASK);
 	if ((prot & PROT_WRITE) && (prot & PROT_EXEC))
 		return ENOTSUP;		/* W^X, as on OpenBSD */
-	if (flags & MAP_FIXED) {
-		if (addr & PAGE_MASK)
-			return EINVAL;
-	}
 	if (len > VM_MAXUSER_ADDRESS)
 		return ENOMEM;
 	if (flags & MAP_ANON) {
@@ -46,8 +54,6 @@ sys_mmap(SYSARGS)
 		vp = fp->f_data;
 		if (vp->v_type != VREG)
 			return ENODEV;
-		if (pos & PAGE_MASK)
-			return EINVAL;
 		if (!(fp->f_flag & FREAD))
 			return EACCES;
 		if ((flags & MAP_SHARED) && (prot & PROT_WRITE) &&
@@ -69,7 +75,7 @@ sys_mmap(SYSARGS)
 	    (flags & MAP_FIXED) != 0);
 	if (err)
 		return err;
-	retval[0] = addr;
+	retval[0] = addr + pageoff;
 	return 0;
 }
 
