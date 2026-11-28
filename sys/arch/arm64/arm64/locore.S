@@ -77,6 +77,8 @@ _start:
 	msr	ttbr0_el1, x2
 	mov	x2, #(3 << 20)
 	msr	cpacr_el1, x2		/* FP/SIMD on in EL1 and EL0 */
+	msr	oslar_el1, xzr		/* debug OS lock off: ptrace single-step */
+	msr	mdscr_el1, xzr
 	isb
 
 	ldr	x2, =(SCTLR_RES1 | SCTLR_M | SCTLR_C | SCTLR_SA | SCTLR_I)
@@ -161,6 +163,8 @@ mpentry:
 	msr	ttbr0_el1, x2
 	mov	x2, #(3 << 20)
 	msr	cpacr_el1, x2
+	msr	oslar_el1, xzr
+	msr	mdscr_el1, xzr
 	isb
 	ldr	x2, =(SCTLR_RES1 | SCTLR_M | SCTLR_C | SCTLR_SA | SCTLR_I)
 	msr	sctlr_el1, x2

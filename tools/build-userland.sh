@@ -94,6 +94,10 @@ extra_ktrace() {
 	    -idirafter contrib/openbsd/sys $K/kdump/kdump.c \
 	    $G/ioctl.c $G/kdump_subr.c $K/ktrace/subr.c $K/kdump/ktrstruct.c
 }
+# ptrace(2): exec/step/memory/signals/attach/breakpoints (tests/ptrace)
+extra_pttest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/pttest tests/ptrace/pttest.c
+}
 # kqueue(2) on every filter and file type (tests/kq)
 extra_kqtest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/kqtest tests/kq/kqtest.c -lutil

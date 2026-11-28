@@ -19,6 +19,7 @@
 #include <sys/resource.h>
 #include <sys/lock.h>
 #include <sys/tty.h>
+#include <sys/ptrace.h>
 #include <sys/sem.h>		/* wave1-ipc */
 #include <machine/cpu.h>
 #include <machine/cpufunc.h>
@@ -113,6 +114,22 @@ process_teardown(struct proc *p)
 
 	if (pr->ps_pgrp)
 		fixjobc(pr, pr->ps_pgrp, 0);
+
+	/* our tracees: detach and kill them, as OpenBSD does (a tracee
+	 * left stopped with nobody to resume it is worse) */
+	for (qr = LIST_FIRST(&pr->ps_children); qr; qr = nqr) {
+		nqr = LIST_NEXT(qr, ps_sibling);
+		if ((qr->ps_flags & PS_TRACED) && qr->ps_opptr != pr &&
+		    !(qr->ps_flags & PS_ZOMBIE)) {
+			process_untrace(qr);
+			prsignal(qr, SIGKILL);
+		}
+	}
+	/* traced by someone else: our real parent reaps us */
+	if ((pr->ps_flags & PS_TRACED) && pr->ps_opptr != NULL &&
+	    pr->ps_opptr != pr->ps_pptr)
+		process_untrace(pr);
+	pr->ps_flags &= ~PS_TRACED;
 
 	/* give children to init */
 	for (qr = LIST_FIRST(&pr->ps_children); qr; qr = nqr) {
@@ -360,9 +377,11 @@ sys_wait4(struct proc *q, uint64_t *args, register_t *retval)
 				process_zap(pr);
 				return 0;
 			}
+			/* a tracer sees its tracee's stops without asking */
 			if ((pr->ps_flags & PS_STOPPED) &&
 			    !(pr->ps_flags & PS_WAITED) &&
-			    (options & WUNTRACED)) {
+			    ((options & WUNTRACED) ||
+			    (pr->ps_flags & PS_TRACED))) {
 				int st = W_STOPCODE(pr->ps_xstat);
 				pr->ps_flags |= PS_WAITED;
 				retval[0] = pr->ps_pid;

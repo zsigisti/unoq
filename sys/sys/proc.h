@@ -125,6 +125,10 @@ struct process {
 	int			ps_traceflag;	/* KTRFAC_* */
 	struct vnode		*ps_tracevp;	/* trace file */
 	struct ucred		*ps_tracecred;	/* its writer's credentials */
+
+	/* ptrace (sys_process.c) */
+	struct process		*ps_opptr;	/* parent before PT_ATTACH */
+	int			ps_ptsig;	/* signal the tracer passes on */
 };
 
 struct proc {
@@ -166,6 +170,7 @@ struct proc {
 	char			p_name[MAXCOMLEN + 1];	/* setthrname */
 
 	/* kqueue: kern_event.c's poll/select emulation (unused by unoq) */
+	int			p_ptpass;	/* ptrace: deliver this one untrapped */
 	struct kqueue		*p_kq;
 	unsigned long		p_kq_serial;
 };
