@@ -151,6 +151,11 @@ netif() {
     sed -i '/# rc: fallback/d' /etc/resolv.conf
 v6_ifs=$ipv6_autoconf
 for i in $net_ifs; do netif $i; done
+if yes "$ipv6"; then
+	for i in $net_ifs; do
+		ifconfig $i >/dev/null 2>&1 && ifconfig $i inet6 eui64 2>/dev/null
+	done
+fi
 # IPv6: slaacd(8) configures addresses and routes from router adverts
 if [ -n "$v6_ifs" ] && [ -x /sbin/slaacd ]; then
 	for i in $v6_ifs; do ifconfig $i inet6 autoconf up; done
