@@ -67,7 +67,8 @@ def run(fd, cmd, timeout=60):
     tag = 'Q%x' % (int(time.time() * 1000) & 0xffffff)
     # markers are split by quotes in the command, so its echo never matches
     # a subshell: "set -e", "exit" or cd in cmd never touch the login shell
-    os.write(fd, ('\x15echo "%s"_S; (%s\n); echo "%s"_$?_END\r' % (tag, cmd, tag)).encode())
+    # "( " with a space: "((" would start a ksh arithmetic expression
+    os.write(fd, ('\x15echo "%s"_S; ( %s\n); echo "%s"_$?_END\r' % (tag, cmd, tag)).encode())
     pat = re.compile(rb'\n' + tag.encode() + rb'_(\d+)_END')
     out = rd(fd, timeout, pat)
     m = pat.search(out)

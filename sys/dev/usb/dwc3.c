@@ -1,6 +1,7 @@
 /*
- * Synopsys DesignWare USB3 (DWC3) in device mode, high speed only,
- * presenting one CDC-ACM serial function.  The host sees /dev/ttyACM*
+ * Synopsys DesignWare USB3 (DWC3) in device mode, SuperSpeed when the
+ * QMP USB3 PHY comes up (high speed otherwise), presenting a CDC-ACM
+ * serial function and a CDC-NCM network link.  The host sees /dev/ttyACM*
  * (Linux), cu.usbmodem* (macOS) or a COM port (Windows); the board's
  * console terminal is mirrored onto it.
  *
@@ -29,13 +30,19 @@
 #define  GCTL_CORESOFTRESET	(1U << 11)
 #define  GCTL_SCALEDOWN_MASK	(3U << 4)
 #define  GCTL_DSBLCLKGTNG	(1U << 0)
+#define GUCTL1		0xc11c
+#define  GUCTL1_PARKMODE_DISABLE_SS (1U << 17)
 #define GSNPSID		0xc120
+#define GHWPARAMS0	0xc140
+#define GHWPARAMS7	0xc15c
 #define GUSB2PHYCFG	0xc200
 #define  U2_PHYSOFTRST		(1U << 31)
 #define  U2_ENBLSLPM		(1U << 8)
 #define  U2_SUSPHY		(1U << 6)
 #define GUSB3PIPECTL	0xc2c0
 #define  U3_PHYSOFTRST		(1U << 31)
+#define  U3_UX_EXIT_PX		(1U << 27)
+#define  U3_SUSPHY		(1U << 17)
 #define GEVNTADRLO	0xc400
 #define GEVNTADRHI	0xc404
 #define GEVNTSIZ	0xc408
@@ -46,6 +53,9 @@
 #define  DCFG_DEVADDR(a)	((uint32_t)(a) << 3)
 #define  DCFG_SPEED_MASK	7U
 #define  DCFG_HIGHSPEED		0U
+#define  DCFG_SUPERSPEED	4U
+#define  DCFG_NUMP_MASK		(0x1fU << 17)
+#define  DCFG_NUMP(n)		((uint32_t)(n) << 17)
 #define  DCFG_LPM_CAP		(1U << 22)
 #define DCTL		0xc704
 #define  DCTL_RUN_STOP		(1U << 31)
@@ -53,6 +63,8 @@
 #define DEVTEN		0xc708
 #define DSTS		0xc70c
 #define  DSTS_DEVCTRLHLT	(1U << 22)
+#define  DSTS_CONNECTSPD	7U
+#define  DSTS_SUPERSPEED	4U
 #define DALEPENA	0xc720
 #define DEPCMDPAR2(n)	(0xc800 + (n) * 0x10)
 #define DEPCMDPAR1(n)	(0xc804 + (n) * 0x10)
@@ -63,6 +75,7 @@
 #define  CMD_SETSTALL		4
 #define  CMD_CLEARSTALL		5
 #define  CMD_STARTTRANSFER	6
+#define  CMD_UPDATETRANSFER	7
 #define  CMD_ENDTRANSFER	8
 #define  CMD_DEPSTARTCFG	9
 #define  CMD_CMDACT		(1U << 10)
@@ -75,8 +88,10 @@
 #define DEPCFG_EP_TYPE(n)	((uint32_t)(n) << 1)
 #define DEPCFG_MPS(n)		((uint32_t)(n) << 3)
 #define DEPCFG_FIFO(n)		((uint32_t)(n) << 17)
+#define DEPCFG_BURST(n)		((uint32_t)(n) << 22)	/* bursts - 1 */
 #define DEPCFG_ACTION_MODIFY	(2U << 30)
 #define DEPCFG_XFER_COMPLETE_EN	(1U << 8)
+#define DEPCFG_XFER_IN_PROGRESS_EN (1U << 9)
 #define DEPCFG_XFER_NOT_READY_EN (1U << 10)
 #define DEPCFG_EP_NUMBER(n)	((uint32_t)(n) << 25)
 #define EPTYPE_CONTROL	0
@@ -100,6 +115,7 @@ struct trb {
 };
 #define TRB_HWO		(1U << 0)
 #define TRB_LST		(1U << 1)
+#define TRB_CSP		(1U << 3)	/* OUT: go on after a short packet */
 #define TRB_ISP_IMI	(1U << 10)
 #define TRB_IOC		(1U << 11)
 #define TRBCTL(n)	((uint32_t)(n) << 4)
@@ -108,12 +124,14 @@ struct trb {
 #define TRBCTL_STATUS2	TRBCTL(3)
 #define TRBCTL_STATUS3	TRBCTL(4)
 #define TRBCTL_DATA	TRBCTL(5)
+#define TRBCTL_LINK	TRBCTL(8)
 
 /* events */
 #define EVT_DEV_DISCONNECT	0
 #define EVT_DEV_RESET		1
 #define EVT_DEV_CONNECT_DONE	2
 #define DEPEVT_XFERCOMPLETE	1
+#define DEPEVT_XFERINPROGRESS	2
 #define DEPEVT_XFERNOTREADY	3
 #define DEPEVT_CMDCMPLT		7
 #define EVTBUF_SIZE		4096
@@ -130,6 +148,8 @@ struct trb {
 #define NET_IFACE_COMM	2
 #define NET_IFACE_DATA	3
 #define HS_BULK_MPS	512
+#define SS_BULK_MPS	1024
+#define SS_BURST	16	/* packets per burst (bMaxBurst + 1) */
 /*
  * NCM transfer block sizes.  To the host: big blocks, several full frames
  * per transfer.  From the host: small, because Linux's cdc_ncm holds
@@ -139,7 +159,18 @@ struct trb {
  */
 #define NTB_MAX		16384	/* to the host (dwNtbInMaxSize) */
 #define NTB_OUT_MAX	4096	/* from the host (dwNtbOutMaxSize) */
-#define NTB_ORDER	2	/* NTB_MAX as contiguous pages: 2^2 */
+/*
+ * The network endpoints run TRB rings (as Linux's dwc3 gadget does): the
+ * controller always has buffers queued and moves straight on to the next
+ * one while we refill the finished ones, instead of idling between one
+ * transfer and the next.  OUT: RXRING blocks of NTB_OUT_MAX; IN: NTXBUF
+ * blocks of NTB_MAX, each one TRB plus maybe a zero-length one.
+ */
+#define RXRING		16
+#define TXRING		16	/* TRB slots */
+#define NTXBUF		4
+#define RXBUF_ORDER	4	/* RXRING * NTB_OUT_MAX = 2^4 pages */
+#define TXBUF_ORDER	4	/* NTXBUF * NTB_MAX = 2^4 pages */
 #define MS_VENDOR_CODE	0x5a	/* bRequest for the Microsoft OS descriptor */
 
 /* ---- USB protocol ---- */
@@ -209,6 +240,64 @@ static const uint8_t cfg_desc[CFG_LEN] = {
 };
 _Static_assert(sizeof(cfg_desc) == CFG_LEN, "config descriptor length");
 
+/*
+ * The SuperSpeed configuration is the same one with 1024-byte bulk
+ * endpoints, each endpoint followed by its companion descriptor (bursts
+ * of SS_BURST packets on bulk); built once by ss_cfg_build().
+ */
+#define CFG_NEPS	6
+static uint8_t	ss_cfg_desc[CFG_LEN + 6 * CFG_NEPS];
+static size_t	ss_cfg_len;
+
+static void
+ss_cfg_build(void)
+{
+	size_t i = 0, o = 0;
+	int neps = 0;
+
+	while (i < CFG_LEN) {
+		uint8_t len = cfg_desc[i], type = cfg_desc[i + 1];
+		memcpy(ss_cfg_desc + o, cfg_desc + i, len);
+		if (type == 5) {
+			uint8_t *ep = ss_cfg_desc + o, *c = ep + len;
+			int bulk = (ep[3] & 3) == 2;
+			if (bulk) {
+				ep[4] = SS_BULK_MPS & 0xff;
+				ep[5] = SS_BULK_MPS >> 8;
+			}
+			c[0] = 6;
+			c[1] = 0x30;		/* SS endpoint companion */
+			c[2] = bulk ? SS_BURST - 1 : 0;
+			c[3] = 0;
+			c[4] = bulk ? 0 : ep[4];	/* bytes per interval */
+			c[5] = bulk ? 0 : ep[5];
+			o += 6;
+			neps++;
+		}
+		o += len;
+		i += len;
+	}
+	if (neps != CFG_NEPS)	/* buffer sized for CFG_NEPS companions */
+		printf("dwc3: SS config has %d endpoints, expected %d\n",
+		    neps, CFG_NEPS);
+	ss_cfg_desc[2] = o & 0xff;
+	ss_cfg_desc[3] = o >> 8;
+	ss_cfg_desc[8] = 500 / 8;		/* bMaxPower: 8 mA units at SS */
+	ss_cfg_len = o;
+}
+
+/* BOS: USB 2.0 extension (no LPM) and SuperSpeed capability (U1/U2
+ * exit latencies as Linux's dwc3 gadget reports them; we never enable
+ * either low-power state) */
+static const uint8_t bos_desc[22] = {
+	5, 15, 22, 0, 2,			/* BOS, total 22, 2 caps */
+	7, 16, 2, 0, 0, 0, 0,			/* USB 2.0 extension */
+	10, 16, 3, 0,				/* SuperSpeed USB */
+	0x0e, 0x00,				/*   speeds: FS, HS, SS */
+	1,					/*   full functionality from FS */
+	0x0a, 0xff, 0x07,			/*   U1 10 us, U2 2047 us */
+};
+
 /* string 4: the host side's MAC for the NCM link (ours is ...:02) */
 static const char *const strings[] = { NULL, OSNAME, "UNO Q console",
     "0001", "020000554E01" };
@@ -244,6 +333,12 @@ struct dwc3 {
 	vaddr_t		 base, qs;
 	int		 irq;
 	struct spinlock	 lock;
+	int		 ss_phy;	/* QMP PHY up: SuperSpeed allowed */
+	int		 ss;		/* connected at SuperSpeed */
+	uint32_t	 bulk_mps;	/* 512 or 1024 */
+	uint32_t	 ep0_mps;	/* 64 or 512 */
+	uint64_t	 ss_since;	/* tick of an SS connect not yet configured */
+	int		 ss_fallback;	/* SS never configured: HS from now on */
 
 	/* DMA memory (physical pages, cacheable + explicit maintenance) */
 	paddr_t		 evt_pa, ep0_pa, bulk_pa;
@@ -282,10 +377,14 @@ struct dwc3 {
 	uint16_t	 ntb_seq;	/* NTH16 sequence of our NTBs */
 	int		 ntb_in_size_out; /* SET_NTB_INPUT_SIZE data pending */
 	int		 net_ntf_next;	/* notification after the current one */
-	struct trb	*net_out_trb, *net_in_trb, *net_ntf_trb;
+	struct trb	*net_ntf_trb;
 	uint8_t		*net_rx, *net_tx, *net_ntf;
-	int		 net_rx_busy, net_tx_busy, net_tx_zlp;
-	uint32_t	 net_rx_req;
+	struct trb	*rx_ring, *tx_ring;	/* RXRING/TXRING + a link TRB */
+	unsigned	 rx_next;		/* next RX TRB to complete */
+	int		 rx_started, tx_started;
+	unsigned	 tx_head, tx_tail, tx_inflight;	/* TRB slots */
+	int8_t		 tx_slot_buf[TXRING];	/* buffer freed with the slot */
+	unsigned	 tx_buf_busy;		/* bitmask of NTXBUF */
 #define NET_TXQ		128
 	struct {
 		uint16_t len;
@@ -314,6 +413,11 @@ static inline void wr(struct dwc3 *sc, uint32_t r, uint32_t v) { mmio_write32(sc
 static paddr_t
 va2pa(void *p)
 {
+	paddr_t pa;
+
+	if ((vaddr_t)p >= DEVMAP_BASE && (vaddr_t)p < DEVMAP_BASE + DEVMAP_SIZE &&
+	    pmap_kextract((vaddr_t)p, &pa))
+		return pa;	/* the uncached ring page */
 	return DMAP_TO_PHYS((vaddr_t)p);
 }
 
@@ -343,6 +447,9 @@ static void
 ep_config(struct dwc3 *sc, int ep, int type, int mps, int modify)
 {
 	uint32_t p0 = DEPCFG_EP_TYPE(type) | DEPCFG_MPS(mps);
+
+	if (sc->ss && type == EPTYPE_BULK)
+		p0 |= DEPCFG_BURST(SS_BURST - 1);
 	uint32_t p1 = DEPCFG_XFER_COMPLETE_EN | DEPCFG_EP_NUMBER(ep);
 
 	if (ep & 1)
@@ -353,6 +460,8 @@ ep_config(struct dwc3 *sc, int ep, int type, int mps, int modify)
 		p1 |= DEPCFG_XFER_NOT_READY_EN;
 	if (type == EPTYPE_INTR)
 		p1 |= 3U << 16;		/* bInterval - 1 (approximate) */
+	if (ep == EP_NET_OUT || ep == EP_NET_IN)
+		p1 |= DEPCFG_XFER_IN_PROGRESS_EN;	/* ring TRBs */
 	depcmd(sc, ep, CMD_SETEPCONFIG, p0, p1, 0);
 	if (!modify)
 		depcmd(sc, ep, CMD_SETTRANSFRESOURCE, 1, 0, 0);
@@ -451,8 +560,9 @@ ep0_data_out(struct dwc3 *sc)
 {
 	sc->ep0state = EP0_DATA;
 	sc->ep0_dir_in = 0;
-	dcache_wbinv_poc((vaddr_t)sc->ep0_buf, 64);
-	trb_start(sc, EP0OUT, sc->ep0_trb, va2pa(sc->ep0_buf), 64,
+	/* an OUT request must be a whole number of packets */
+	dcache_wbinv_poc((vaddr_t)sc->ep0_buf, sc->ep0_mps);
+	trb_start(sc, EP0OUT, sc->ep0_trb, va2pa(sc->ep0_buf), sc->ep0_mps,
 	    TRBCTL_DATA);
 }
 
@@ -468,6 +578,8 @@ ep0_status(struct dwc3 *sc)
 }
 
 static void acm_start_rx(struct dwc3 *);
+static void net_ring_reset(struct dwc3 *);
+static void net_rx_ntb(const uint8_t *, uint32_t);
 static void net_set_alt(struct dwc3 *, int);
 static void net_start_rx(struct dwc3 *);
 static void net_kick_tx(struct dwc3 *);
@@ -481,19 +593,21 @@ set_config(struct dwc3 *sc, int cfg)
 		return;
 	}
 	depcmd(sc, EP0OUT, CMD_DEPSTARTCFG | CMD_PARAM(2), 0, 0, 0);
-	ep_config(sc, EP_DATA_OUT, EPTYPE_BULK, HS_BULK_MPS, 0);
-	ep_config(sc, EP_DATA_IN, EPTYPE_BULK, HS_BULK_MPS, 0);
+	ep_config(sc, EP_DATA_OUT, EPTYPE_BULK, sc->bulk_mps, 0);
+	ep_config(sc, EP_DATA_IN, EPTYPE_BULK, sc->bulk_mps, 0);
 	ep_config(sc, EP_NOTIFY_IN, EPTYPE_INTR, 16, 0);
 	ep_config(sc, EP_NET_NOTIFY, EPTYPE_INTR, 16, 0);
-	ep_config(sc, EP_NET_OUT, EPTYPE_BULK, HS_BULK_MPS, 0);
-	ep_config(sc, EP_NET_IN, EPTYPE_BULK, HS_BULK_MPS, 0);
+	ep_config(sc, EP_NET_OUT, EPTYPE_BULK, sc->bulk_mps, 0);
+	ep_config(sc, EP_NET_IN, EPTYPE_BULK, sc->bulk_mps, 0);
 	wr(sc, DALEPENA, rd(sc, DALEPENA) | (1U << EP_DATA_OUT) |
 	    (1U << EP_DATA_IN) | (1U << EP_NOTIFY_IN) | (1U << EP_NET_NOTIFY) |
 	    (1U << EP_NET_OUT) | (1U << EP_NET_IN));
 	sc->net_alt = 0;
-	sc->net_rx_busy = sc->net_tx_busy = sc->net_tx_zlp = 0;
+	net_ring_reset(sc);
 	sc->ntb_in_max = NTB_MAX;
 	sc->configured = 1;
+	sc->ss_since = 0;
+	printf("dwc3: configured at %s speed\n", sc->ss ? "super" : "high");
 	sc->rx_busy = sc->tx_busy = 0;
 	sc->rx_off = sc->rx_len = 0;
 	acm_start_rx(sc);
@@ -613,10 +727,24 @@ handle_setup(struct dwc3 *sc)
 		size_t n;
 		switch (dt) {
 		case 1:
-			ep0_data_in(sc, dev_desc, sizeof(dev_desc));
+			memcpy(buf, dev_desc, sizeof(dev_desc));
+			if (sc->ss) {
+				buf[2] = 0x20;	/* USB 3.2 */
+				buf[3] = 0x03;
+				buf[7] = 9;	/* ep0: 2^9 bytes */
+			}
+			ep0_data_in(sc, buf, sizeof(dev_desc));
 			return;
 		case 2:
-			ep0_data_in(sc, cfg_desc, sizeof(cfg_desc));
+			if (sc->ss)
+				ep0_data_in(sc, ss_cfg_desc, ss_cfg_len);
+			else
+				ep0_data_in(sc, cfg_desc, sizeof(cfg_desc));
+			return;
+		case 15:
+			if (!sc->ss)
+				break;
+			ep0_data_in(sc, bos_desc, sizeof(bos_desc));
 			return;
 		case 3:
 			if (idx == 0xee) {	/* Microsoft OS string */
@@ -629,6 +757,8 @@ handle_setup(struct dwc3 *sc)
 			ep0_data_in(sc, buf, n);
 			return;
 		case 6:
+			if (sc->ss)	/* only for high-speed capable at HS */
+				break;
 			ep0_data_in(sc, qual_desc, sizeof(qual_desc));
 			return;
 		}
@@ -662,6 +792,14 @@ handle_setup(struct dwc3 *sc)
 		sc->ep0_pending_status = 1;
 		return;
 	case UR_SET_FEATURE:
+		/* U1/U2 enable, function suspend: accepted, never acted on
+		 * (DCTL keeps both low-power states refused) */
+		sc->ep0_pending_status = 1;
+		return;
+	case 0x30:	/* SET_SEL: exit latencies for U1/U2, unused */
+		ep0_data_out(sc);
+		return;
+	case 0x31:	/* SET_ISOCH_DELAY */
 		sc->ep0_pending_status = 1;
 		return;
 	case UR_CLEAR_FEATURE:
@@ -672,13 +810,12 @@ handle_setup(struct dwc3 *sc)
 				depcmd(sc, ep, CMD_CLEARSTALL, 0, 0, 0);
 			/* a halt ends what was queued: start the network
 			 * endpoints again */
-			if (ep == EP_NET_OUT && sc->net_alt == 1) {
-				ep_end(sc, ep);
-				sc->net_rx_busy = 0;
+			if ((ep == EP_NET_OUT || ep == EP_NET_IN) &&
+			    sc->net_alt == 1) {
+				ep_end(sc, EP_NET_OUT);
+				ep_end(sc, EP_NET_IN);
+				net_ring_reset(sc);
 				net_start_rx(sc);
-			} else if (ep == EP_NET_IN && sc->net_alt == 1) {
-				ep_end(sc, ep);
-				sc->net_tx_busy = sc->net_tx_zlp = 0;
 				net_kick_tx(sc);
 			}
 			printf("dwc3: host cleared halt on ep%d\n", ep);
@@ -805,82 +942,221 @@ void	(*ecm_txspace)(void);			/* a transmit slot freed;
 int	ecm_up;					/* host has the link open */
 const uint8_t ecm_mac[6] = { 0x02, 0x00, 0x00, 0x55, 0x4e, 0x02 };
 
+/* ---- TRB rings for the network endpoints ---- */
+
+static void
+ring_link(struct trb *ring, unsigned n)
+{
+	paddr_t pa = va2pa(ring);
+
+	ring[n].bpl = (uint32_t)pa;
+	ring[n].bph = (uint32_t)(pa >> 32);
+	ring[n].size = 0;
+	dmb_sy();
+	ring[n].ctrl = TRBCTL_LINK | TRB_HWO;
+}
+
+/* both rings empty and stopped (after an end transfer, or not started) */
+static void
+net_ring_reset(struct dwc3 *sc)
+{
+	memset(sc->rx_ring, 0, (RXRING + 1) * sizeof(struct trb));
+	memset(sc->tx_ring, 0, (TXRING + 1) * sizeof(struct trb));
+	ring_link(sc->rx_ring, RXRING);
+	ring_link(sc->tx_ring, TXRING);
+	dsb_sy();
+	sc->rx_next = 0;
+	sc->rx_started = sc->tx_started = 0;
+	sc->tx_head = sc->tx_tail = sc->tx_inflight = 0;
+	sc->tx_buf_busy = 0;
+}
+
+/* start a ring transfer at TRB t, or tell a running one about new TRBs */
+static void
+ring_kick(struct dwc3 *sc, int ep, struct trb *t, int *started)
+{
+	int r;
+
+	dsb_sy();	/* uncached TRB stores land before the command */
+	if (*started) {
+		r = depcmd(sc, ep, CMD_UPDATETRANSFER |
+		    CMD_PARAM(sc->xfer_rsc[ep]), 0, 0, 0);
+		if (r < 0)
+			printf("dwc3: ep%d update transfer failed (%d)\n", ep, r);
+		return;
+	}
+	paddr_t tp = va2pa(t);
+	r = depcmd(sc, ep, CMD_STARTTRANSFER, (uint32_t)(tp >> 32),
+	    (uint32_t)tp, 0);
+	if (r < 0) {
+		printf("dwc3: ep%d start ring failed (%d)\n", ep, r);
+		return;
+	}
+	sc->xfer_rsc[ep] = CMD_RSC_IDX((uint32_t)r);
+	sc->xfer_active[ep] = 1;
+	*started = 1;
+}
+
+/* hand RX TRB i (back) to the controller */
+static void
+rx_arm(struct dwc3 *sc, unsigned i)
+{
+	struct trb *t = &sc->rx_ring[i];
+	uint8_t *buf = sc->net_rx + i * NTB_OUT_MAX;
+	paddr_t pa = va2pa(buf);
+
+	/* no dirty line may be written back over what the DMA brings */
+	dcache_wbinv_poc((vaddr_t)buf, NTB_OUT_MAX);
+	t->bpl = (uint32_t)pa;
+	t->bph = (uint32_t)(pa >> 32);
+	/* exactly what we advertise: Linux pads full blocks to that size
+	 * and ends them without a short packet, so a bigger buffer would
+	 * take the start of the next block too */
+	t->size = NTB_OUT_MAX;
+	dmb_sy();	/* HWO last: the controller may be prefetching */
+	*(volatile uint32_t *)&t->ctrl =
+	    TRBCTL_NORMAL | TRB_HWO | TRB_IOC | TRB_CSP | TRB_ISP_IMI;
+}
+
 static void
 net_start_rx(struct dwc3 *sc)
 {
-	if (sc->net_alt != 1 || sc->net_rx_busy)
+	if (sc->net_alt != 1 || sc->rx_started)
 		return;
-	sc->net_rx_busy = 1;
-	/* exactly what we advertise: Linux pads blocks to that size and ends
-	 * them without a short packet, so a bigger request would sit and
-	 * wait for the next block */
-	sc->net_rx_req = NTB_OUT_MAX;
-	dcache_wbinv_poc((vaddr_t)sc->net_rx, NTB_OUT_MAX);
-	trb_start(sc, EP_NET_OUT, sc->net_out_trb, va2pa(sc->net_rx),
-	    sc->net_rx_req, TRBCTL_NORMAL);
+	for (unsigned i = 0; i < RXRING; i++)
+		rx_arm(sc, i);
+	sc->rx_next = 0;
+	ring_kick(sc, EP_NET_OUT, &sc->rx_ring[0], &sc->rx_started);
+}
+
+/* every finished RX TRB, in order: parse its block, hand it back */
+static void
+net_rx_done(struct dwc3 *sc)
+{
+	unsigned n = 0;
+
+	while (n < RXRING) {
+		struct trb *t = &sc->rx_ring[sc->rx_next];
+		if (*(volatile uint32_t *)&t->ctrl & TRB_HWO)
+			break;
+		dmb_sy();
+		uint8_t *buf = sc->net_rx + sc->rx_next * NTB_OUT_MAX;
+		uint32_t got = NTB_OUT_MAX -
+		    (*(volatile uint32_t *)&t->size & 0xffffff);
+		if (got) {
+			dcache_inv_poc((vaddr_t)buf, got);
+			net_rx_ntb(buf, got);
+		}
+		rx_arm(sc, sc->rx_next);
+		sc->rx_next = (sc->rx_next + 1) % RXRING;
+		n++;
+	}
+	if (n)
+		ring_kick(sc, EP_NET_OUT, NULL, &sc->rx_started);
+}
+
+/* queue TX TRB slot for len bytes at buf; freed buffer index or -1 */
+static void
+tx_slot(struct dwc3 *sc, uint8_t *buf, uint32_t len, int freebuf)
+{
+	unsigned i = sc->tx_head;
+	struct trb *t = &sc->tx_ring[i];
+	paddr_t pa = va2pa(buf);
+
+	t->bpl = (uint32_t)pa;
+	t->bph = (uint32_t)(pa >> 32);
+	t->size = len;
+	dmb_sy();
+	*(volatile uint32_t *)&t->ctrl = TRBCTL_NORMAL | TRB_HWO | TRB_IOC;
+	sc->tx_slot_buf[i] = (int8_t)freebuf;
+	sc->tx_head = (i + 1) % TXRING;
+	sc->tx_inflight++;
 }
 
 static void
 net_kick_tx(struct dwc3 *sc)
 {
-	uint32_t len;
+	struct trb *first = NULL;
 
-	if (sc->net_alt != 1 || sc->net_tx_busy)
+	if (sc->net_alt != 1)
 		return;
-	if (sc->net_tx_zlp) {		/* frame was a multiple of 512 */
-		sc->net_tx_zlp = 0;
-		sc->net_tx_busy = 1;
-		trb_start(sc, EP_NET_IN, sc->net_in_trb, va2pa(sc->net_tx), 0,
-		    TRBCTL_NORMAL);
-		return;
-	}
-	if (sc->net_txq_head == sc->net_txq_tail)
-		return;
+	while (sc->net_txq_head != sc->net_txq_tail &&
+	    sc->tx_inflight + 2 <= TXRING &&
+	    sc->tx_buf_busy != (1U << NTXBUF) - 1) {
+		int bi = 0;
+		while (sc->tx_buf_busy & (1U << bi))
+			bi++;
+		uint8_t *b = sc->net_tx + bi * NTB_MAX;
+		uint32_t len;
 
-	/* how many queued frames fit: header, table (n entries + the
-	 * terminator), frames at 4-byte boundaries */
-	unsigned n = 0, q = sc->net_txq_head;
-	uint32_t data = 0;
-	while (q != sc->net_txq_tail && n < 64) {
-		uint32_t fl = (sc->net_txq[q].len + 3) & ~3U;
-		uint32_t ndp = 8 + 4 * (n + 2);
-		if (NTH16_LEN + ndp + data + fl > sc->ntb_in_max)
-			break;
-		data += fl;
-		n++;
-		q = (q + 1) % NET_TXQ;
+		/* how many queued frames fit: header, table (n entries +
+		 * the terminator), frames at 4-byte boundaries */
+		unsigned n = 0, q = sc->net_txq_head;
+		uint32_t data = 0;
+		while (q != sc->net_txq_tail && n < 64) {
+			uint32_t fl = (sc->net_txq[q].len + 3) & ~3U;
+			uint32_t ndp = 8 + 4 * (n + 2);
+			if (NTH16_LEN + ndp + data + fl > sc->ntb_in_max)
+				break;
+			data += fl;
+			n++;
+			q = (q + 1) % NET_TXQ;
+		}
+		uint32_t ndplen = 8 + 4 * (n + 1);
+		uint32_t off = NTH16_LEN + ndplen;	/* both multiples of 4 */
+		le32enc(b, NTH16_SIG);
+		le16enc(b + 4, NTH16_LEN);
+		le16enc(b + 6, sc->ntb_seq++);
+		le16enc(b + 10, NTH16_LEN);		/* the table follows */
+		uint8_t *ndp = b + NTH16_LEN;
+		le32enc(ndp, NDP16_SIG);
+		le16enc(ndp + 4, ndplen);
+		le16enc(ndp + 6, 0);			/* no next table */
+		for (unsigned i = 0; i < n; i++) {
+			uint16_t fl = sc->net_txq[sc->net_txq_head].len;
+			memcpy(b + off, sc->net_txq[sc->net_txq_head].data, fl);
+			le16enc(ndp + 8 + 4 * i, off);
+			le16enc(ndp + 10 + 4 * i, fl);
+			off += (fl + 3) & ~3U;
+			sc->net_txq_head = (sc->net_txq_head + 1) % NET_TXQ;
+		}
+		le32enc(ndp + 8 + 4 * n, 0);		/* terminator */
+		len = off;
+		le16enc(b + 8, len);			/* wBlockLength */
+		dcache_wb_poc((vaddr_t)b, len);
+		sc->tx_buf_busy |= 1U << bi;
+		if (first == NULL)
+			first = &sc->tx_ring[sc->tx_head];
+		/* a block of exactly ntb_in_max ends the host's read by
+		 * itself; a shorter multiple of the packet size needs a
+		 * zero-length packet after it */
+		if ((len % sc->bulk_mps) == 0 && len < sc->ntb_in_max) {
+			tx_slot(sc, b, len, -1);
+			tx_slot(sc, b, 0, bi);
+		} else
+			tx_slot(sc, b, len, bi);
 	}
-	uint8_t *b = sc->net_tx;
-	uint32_t ndplen = 8 + 4 * (n + 1);
-	uint32_t off = NTH16_LEN + ndplen;	/* both multiples of 4 */
-	le32enc(b, NTH16_SIG);
-	le16enc(b + 4, NTH16_LEN);
-	le16enc(b + 6, sc->ntb_seq++);
-	le16enc(b + 10, NTH16_LEN);		/* the table follows */
-	uint8_t *ndp = b + NTH16_LEN;
-	le32enc(ndp, NDP16_SIG);
-	le16enc(ndp + 4, ndplen);
-	le16enc(ndp + 6, 0);			/* no next table */
-	for (unsigned i = 0; i < n; i++) {
-		uint16_t fl = sc->net_txq[sc->net_txq_head].len;
-		memcpy(b + off, sc->net_txq[sc->net_txq_head].data, fl);
-		le16enc(ndp + 8 + 4 * i, off);
-		le16enc(ndp + 10 + 4 * i, fl);
-		off += (fl + 3) & ~3U;
-		sc->net_txq_head = (sc->net_txq_head + 1) % NET_TXQ;
-	}
-	le32enc(ndp + 8 + 4 * n, 0);		/* terminator */
-	len = off;
-	le16enc(b + 8, len);			/* wBlockLength */
+	if (first == NULL)
+		return;
 	if (ecm_txspace)
 		ecm_txspace();
-	/* a block of exactly ntb_in_max ends the host's read by itself;
-	 * a shorter multiple of the packet size needs a zero-length one */
-	sc->net_tx_zlp = (len % HS_BULK_MPS) == 0 && len < sc->ntb_in_max;
-	sc->net_tx_busy = 1;
-	dcache_wb_poc((vaddr_t)sc->net_tx, len);
-	trb_start(sc, EP_NET_IN, sc->net_in_trb, va2pa(sc->net_tx), len,
-	    TRBCTL_NORMAL);
+	ring_kick(sc, EP_NET_IN, first, &sc->tx_started);
+}
+
+/* every finished TX TRB: free its block, then queue more */
+static void
+net_tx_done(struct dwc3 *sc)
+{
+	while (sc->tx_inflight) {
+		struct trb *t = &sc->tx_ring[sc->tx_tail];
+		if (*(volatile uint32_t *)&t->ctrl & TRB_HWO)
+			break;
+		if (sc->tx_slot_buf[sc->tx_tail] >= 0)
+			sc->tx_buf_busy &= ~(1U << sc->tx_slot_buf[sc->tx_tail]);
+		sc->tx_tail = (sc->tx_tail + 1) % TXRING;
+		sc->tx_inflight--;
+	}
+	net_kick_tx(sc);
 }
 
 /*
@@ -902,8 +1178,10 @@ net_notify(struct dwc3 *sc, int what)
 	if (what == NTF_SPEED) {
 		n[1] = 0x2a;		/* CONNECTION_SPEED_CHANGE */
 		n[6] = 8;		/* wLength */
-		le32enc(n + 8, 480000000);	/* down, up: high speed */
-		le32enc(n + 12, 480000000);
+		/* down, up: what Linux's f_ncm reports per speed */
+		uint32_t bps = sc->ss ? 13U * 1024 * 8 * 1000 * 8 : 480000000;
+		le32enc(n + 8, bps);
+		le32enc(n + 12, bps);
 		len = 16;
 		sc->net_ntf_next = NTF_CONNECT;
 	} else {
@@ -991,7 +1269,7 @@ net_set_alt(struct dwc3 *sc, int alt)
 		ep_end(sc, EP_NET_OUT);
 		ep_end(sc, EP_NET_IN);
 		ep_end(sc, EP_NET_NOTIFY);
-		sc->net_rx_busy = sc->net_tx_busy = sc->net_tx_zlp = 0;
+		net_ring_reset(sc);
 		sc->net_ntf_next = 0;
 	}
 	sc->net_alt = alt;
@@ -1042,9 +1320,30 @@ ecm_output(const void *frame, size_t len)
 	return err;
 }
 
+static unsigned	nev_rx, nev_tx;
+
 static void
 data_event(struct dwc3 *sc, int ep, int evt)
 {
+	if (ep == EP_NET_OUT)
+		nev_rx++;
+	else if (ep == EP_NET_IN)
+		nev_tx++;
+	if ((ep == EP_NET_OUT || ep == EP_NET_IN) &&
+	    (evt == DEPEVT_XFERINPROGRESS || evt == DEPEVT_XFERCOMPLETE)) {
+		if (evt == DEPEVT_XFERCOMPLETE) {	/* not expected: no LST */
+			sc->xfer_active[ep] = 0;
+			if (ep == EP_NET_OUT)
+				sc->rx_started = 0;
+			else
+				sc->tx_started = 0;
+		}
+		if (ep == EP_NET_OUT)
+			net_rx_done(sc);
+		else
+			net_tx_done(sc);
+		return;
+	}
 	if (evt != DEPEVT_XFERCOMPLETE)
 		return;
 	sc->xfer_active[ep] = 0;
@@ -1059,16 +1358,6 @@ data_event(struct dwc3 *sc, int ep, int evt)
 	} else if (ep == EP_DATA_IN) {
 		sc->tx_busy = 0;
 		acm_kick_tx(sc);
-	} else if (ep == EP_NET_OUT) {
-		dcache_inv_poc((vaddr_t)sc->net_out_trb, sizeof(struct trb));
-		uint32_t got = sc->net_rx_req - (sc->net_out_trb->size & 0xffffff);
-		dcache_inv_poc((vaddr_t)sc->net_rx, got ? got : 1);
-		net_rx_ntb(sc->net_rx, got);
-		sc->net_rx_busy = 0;
-		net_start_rx(sc);
-	} else if (ep == EP_NET_IN) {
-		sc->net_tx_busy = 0;
-		net_kick_tx(sc);
 	} else if (ep == EP_NET_NOTIFY) {
 		if (sc->net_ntf_next && sc->net_alt == 1)
 			net_notify(sc, sc->net_ntf_next);
@@ -1096,10 +1385,20 @@ dev_event(struct dwc3 *sc, uint32_t e)
 		sc->dtr = 0;
 		ep0_restart(sc);
 		break;
-	case EVT_DEV_CONNECT_DONE:
-		ep_config(sc, EP0OUT, EPTYPE_CONTROL, 64, 1);
-		ep_config(sc, EP0IN, EPTYPE_CONTROL, 64, 1);
+	case EVT_DEV_CONNECT_DONE: {
+		int ss = (rd(sc, DSTS) & DSTS_CONNECTSPD) == DSTS_SUPERSPEED;
+		if (ss != sc->ss || usbdebug)
+			printf("dwc3: link at %s speed (dsts %#x ltssm %#x)\n",
+			    ss ? "super" : "high", rd(sc, DSTS), rd(sc, 0xc164));
+		sc->ss = ss;
+		sc->bulk_mps = ss ? SS_BULK_MPS : HS_BULK_MPS;
+		sc->ep0_mps = ss ? 512 : 64;
+		if (ss && !sc->configured && sc->ss_since == 0)
+			sc->ss_since = ticks ? ticks : 1;
+		ep_config(sc, EP0OUT, EPTYPE_CONTROL, sc->ep0_mps, 1);
+		ep_config(sc, EP0IN, EPTYPE_CONTROL, sc->ep0_mps, 1);
 		break;
+	}
 	case EVT_DEV_DISCONNECT:
 		if (sc->configured) {
 			ep_end(sc, EP_DATA_OUT);
@@ -1110,6 +1409,7 @@ dev_event(struct dwc3 *sc, uint32_t e)
 		sc->net_alt = 0;
 		ecm_up = 0;
 		sc->configured = 0;
+		sc->ss_since = 0;
 		sc->dtr = 0;
 		ep0_restart(sc);
 		break;
@@ -1197,10 +1497,80 @@ acm_cngetc(void *arg)
 static struct consdev acm_cons = { "ttyACM", acm_cnputc, acm_cngetc, NULL };
 
 /* periodic flush of partial lines (called from the clock tick) */
+/*
+ * A SuperSpeed link that connects but never gets configured (a bad
+ * cable, a hub or host that can't cope) would cost us the console: after
+ * SS_GIVEUP seconds, drop off the bus and come back at high speed.
+ */
+#define SS_GIVEUP	15
+static void
+ss_fallback(struct dwc3 *sc)
+{
+	uint32_t v;
+
+	printf("dwc3: SuperSpeed link not configured after %d s, "
+	    "reconnecting at high speed\n", SS_GIVEUP);
+	sc->ss_fallback = 1;
+	sc->ss_since = 0;
+	wr(sc, DCTL, rd(sc, DCTL) & ~DCTL_RUN_STOP);
+	for (int i = 0; i < 1000 && !(rd(sc, DSTS) & DSTS_DEVCTRLHLT); i++)
+		delay(10);
+	v = rd(sc, DCFG) & ~DCFG_SPEED_MASK;
+	wr(sc, DCFG, v | DCFG_HIGHSPEED);
+	wr(sc, DCTL, rd(sc, DCTL) | DCTL_RUN_STOP);
+}
+
+/* "ringdebug": ring state once a second while traffic is flowing */
+static void
+ring_dump(struct dwc3 *sc)
+{
+	static unsigned last_rx, last_tx, quiet;
+	unsigned rxh = 0;
+
+	if (nev_rx == last_rx && nev_tx == last_tx && quiet++ > 3)
+		return;
+	if (nev_rx != last_rx || nev_tx != last_tx)
+		quiet = 0;
+	last_rx = nev_rx;
+	last_tx = nev_tx;
+	for (int i = 0; i < RXRING; i++) {
+		if (sc->rx_ring[i].ctrl & TRB_HWO)
+			rxh |= 1U << i;
+	}
+	char line[200];
+	void msgbuf_putc(int);
+	snprintf(line, sizeof(line),
+	    "ring: rx ev %u next %u hwo %04x act %d | tx ev %u h %u t %u "
+	    "in %u busy %x act %d txq %u/%u | dsts %#x\n", nev_rx,
+	    sc->rx_next, rxh, sc->xfer_active[EP_NET_OUT], nev_tx,
+	    sc->tx_head, sc->tx_tail, sc->tx_inflight, sc->tx_buf_busy,
+	    sc->xfer_active[EP_NET_IN], sc->net_txq_head, sc->net_txq_tail,
+	    rd(sc, DSTS));
+	for (char *c = line; *c; c++)	/* log only: keep the console quiet */
+		msgbuf_putc(*c);
+}
+
 void
 dwc3_tick(void)
 {
 	struct dwc3 *sc = sc0;
+	static int ringdebug = -1;
+
+	if (ringdebug < 0)
+		ringdebug = cmdline_get("ringdebug") != NULL;
+	if (sc && ringdebug && ticks % hz == 0 && spin_trylock(&sc->lock)) {
+		ring_dump(sc);
+		spin_unlock(&sc->lock);
+	}
+
+	if (sc && sc->ss_since && !sc->ss_fallback &&
+	    ticks - sc->ss_since > (uint64_t)SS_GIVEUP * hz &&
+	    spin_trylock(&sc->lock)) {
+		if (sc->ss_since && !sc->configured)
+			ss_fallback(sc);
+		sc->ss_since = 0;
+		spin_unlock(&sc->lock);
+	}
 
 	if (sc && sc->configured && !sc->tx_busy &&
 	    sc->txq_head != sc->txq_tail && spin_trylock(&sc->lock)) {
@@ -1236,6 +1606,12 @@ core_init(struct dwc3 *sc)
 
 	/* quirks from the board DT: no U2 PHY suspend, no ENBLSLPM */
 	wr(sc, GUSB2PHYCFG, rd(sc, GUSB2PHYCFG) & ~(U2_SUSPHY | U2_ENBLSLPM));
+	if (sc->ss_phy) {
+		/* as Linux's dwc3_ss_phy_setup; parkmode-disable-ss-quirk */
+		wr(sc, GUSB3PIPECTL, rd(sc, GUSB3PIPECTL) &
+		    ~(U3_UX_EXIT_PX | U3_SUSPHY));
+		wr(sc, GUCTL1, rd(sc, GUCTL1) | GUCTL1_PARKMODE_DISABLE_SS);
+	}
 
 	printf("dwc3: device mode set\n");
 	/* device soft reset */
@@ -1255,8 +1631,19 @@ core_init(struct dwc3 *sc)
 	wr(sc, GEVNTCOUNT, rd(sc, GEVNTCOUNT) & 0xfffc);
 
 	v = rd(sc, DCFG);
-	v &= ~(DCFG_SPEED_MASK | DCFG_DEVADDR_MASK | DCFG_LPM_CAP);
-	v |= DCFG_HIGHSPEED;
+	v &= ~(DCFG_SPEED_MASK | DCFG_DEVADDR_MASK | DCFG_LPM_CAP |
+	    DCFG_NUMP_MASK);
+	v |= sc->ss_phy ? DCFG_SUPERSPEED : DCFG_HIGHSPEED;
+	{
+		/* receive buffers the host may burst into (Linux's
+		 * dwc3_gadget_setup_nump) */
+		uint32_t ram2 = rd(sc, GHWPARAMS7) >> 16;
+		uint32_t mdw = (rd(sc, GHWPARAMS0) >> 8) & 0xff;
+		uint32_t nump = (ram2 * mdw / 8 - 24 - 16) / 1024;
+		v |= DCFG_NUMP(nump > 16 ? 16 : nump);
+		printf("dwc3: %s, nump %u\n", sc->ss_phy ? "super speed" :
+		    "high speed only", nump > 16 ? 16 : nump);
+	}
 	wr(sc, DCFG, v);
 	wr(sc, DEVTEN, (1U << 0) | (1U << 1) | (1U << 2));
 
@@ -1308,7 +1695,7 @@ static int
 dwc3_attach(struct device *self, struct fdt_attach_args *fa)
 {
 	struct dwc3 *sc;
-	int node = fa->fa_node, glue = OF_parent(node), type;
+	int node = fa->fa_node, glue = OF_parent(node), type, n;
 	struct fdt_reg reg;
 	uint32_t phys[2], iommu[3];
 
@@ -1334,25 +1721,52 @@ dwc3_attach(struct device *self, struct fdt_attach_args *fa)
 	}
 	if (OF_getpropintarray(node, "iommus", iommu, sizeof(iommu)) >= 8)
 		qcsmmu_bypass(iommu[0], iommu[1]);
-	if (OF_getpropintarray(node, "phys", phys, sizeof(phys)) >= 4) {
+	sc->bulk_mps = HS_BULK_MPS;
+	sc->ep0_mps = 64;
+	ss_cfg_build();
+	n = OF_getpropintarray(node, "phys", phys, sizeof(phys));
+	if (n >= 4) {
 		int pn = OF_getnodebyphandle(phys[0]);
 		if (pn == 0 || qusb2phy_init(pn) != 0)
 			printf("dwc3: HS PHY init failed, continuing\n");
+	}
+	/*
+	 * SuperSpeed is opt-in ("usbss"): on the UNO Q the SS lanes pass
+	 * through the ANX7625's crossbar, which only its own firmware (OCM)
+	 * switches, and that firmware does not load here (see qci2c.c), so
+	 * the link always ends up at high speed anyway.
+	 */
+	if (n >= 8 && cmdline_get("usbss")) {
+		int pn = OF_getnodebyphandle(phys[1]);
+		if (pn != 0 && OF_is_compatible(pn, "qcom,qcm2290-qmp-usb3-phy") &&
+		    qmpphy_init(pn) == 0)
+			sc->ss_phy = 1;
+		else
+			printf("dwc3: no USB3 PHY, high speed only\n");
 	}
 
 	if (fdt_get_reg(fdt_node(glue), 0, &reg))
 		return -1;
 	sc->qs = pmap_mapdev(reg.addr, reg.size);
-	/* HS only: clock the pipe interface from UTMI, force VBUS valid */
-	mmio_write32(sc->qs + QS_GENERAL_CFG,
-	    mmio_read32(sc->qs + QS_GENERAL_CFG) | PIPE_UTMI_CLK_DIS);
-	delay(100);
-	mmio_write32(sc->qs + QS_GENERAL_CFG,
-	    mmio_read32(sc->qs + QS_GENERAL_CFG) | PIPE_UTMI_CLK_SEL |
-	    PIPE3_PHYSTATUS_SW);
-	delay(100);
-	mmio_write32(sc->qs + QS_GENERAL_CFG,
-	    mmio_read32(sc->qs + QS_GENERAL_CFG) & ~PIPE_UTMI_CLK_DIS);
+	if (!sc->ss_phy) {
+		/* HS only: clock the pipe interface from UTMI */
+		mmio_write32(sc->qs + QS_GENERAL_CFG,
+		    mmio_read32(sc->qs + QS_GENERAL_CFG) | PIPE_UTMI_CLK_DIS);
+		delay(100);
+		mmio_write32(sc->qs + QS_GENERAL_CFG,
+		    mmio_read32(sc->qs + QS_GENERAL_CFG) | PIPE_UTMI_CLK_SEL |
+		    PIPE3_PHYSTATUS_SW);
+		delay(100);
+		mmio_write32(sc->qs + QS_GENERAL_CFG,
+		    mmio_read32(sc->qs + QS_GENERAL_CFG) & ~PIPE_UTMI_CLK_DIS);
+	} else {
+		/* the pipe clock comes from the QMP PHY (the firmware may
+		 * have left the UTMI selection on) */
+		mmio_write32(sc->qs + QS_GENERAL_CFG,
+		    mmio_read32(sc->qs + QS_GENERAL_CFG) &
+		    ~(PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW));
+	}
+	/* force VBUS valid */
 	mmio_write32(sc->qs + QS_SS_PHY_CTRL,
 	    mmio_read32(sc->qs + QS_SS_PHY_CTRL) | LANE0_PWR_PRESENT);
 	mmio_write32(sc->qs + QS_HS_PHY_CTRL,
@@ -1377,12 +1791,23 @@ dwc3_attach(struct device *self, struct fdt_attach_args *fa)
 	sc->in_trb = sc->out_trb + 4;
 	sc->rx_buf = (uint8_t *)PHYS_TO_DMAP(sc->rx_pa);
 	sc->tx_buf = (uint8_t *)PHYS_TO_DMAP(sc->tx_pa);
-	sc->net_out_trb = sc->out_trb + 8;	/* TRBs share the bulk page */
-	sc->net_in_trb = sc->out_trb + 12;
 	sc->net_ntf_trb = sc->out_trb + 16;
 	sc->net_ntf = (uint8_t *)sc->out_trb + 1024;
-	sc->net_rx = (uint8_t *)PHYS_TO_DMAP(uvm_pages_alloc(NTB_ORDER, UVM_ZERO));
-	sc->net_tx = (uint8_t *)PHYS_TO_DMAP(uvm_pages_alloc(NTB_ORDER, UVM_ZERO));
+	sc->net_rx = (uint8_t *)PHYS_TO_DMAP(uvm_pages_alloc(RXBUF_ORDER, UVM_ZERO));
+	sc->net_tx = (uint8_t *)PHYS_TO_DMAP(uvm_pages_alloc(TXBUF_ORDER, UVM_ZERO));
+	/*
+	 * Both rings in one page, (16 + 1) * 16 bytes each, mapped
+	 * uncached: four TRBs share a cache line, so writing one back would
+	 * also write our stale copy of a neighbour over the controller's
+	 * completion of it (HWO cleared, residue), and that TRB then looks
+	 * unfinished forever.  The DMAP alias is never touched again.
+	 */
+	paddr_t ring_pa = uvm_page_alloc_pa(UVM_ZERO);
+	dcache_wbinv_poc(PHYS_TO_DMAP(ring_pa), PAGE_SIZE);
+	sc->rx_ring = (struct trb *)pmap_mapdev_attr(ring_pa, PAGE_SIZE,
+	    PMAP_CACHE_NC);
+	sc->tx_ring = sc->rx_ring + 64;
+	net_ring_reset(sc);
 	dcache_wbinv_poc((vaddr_t)sc->evt, PAGE_SIZE);
 
 	if (core_init(sc) != 0)

@@ -18,6 +18,10 @@
 #define GCC_USB30_PRIM_MASTER_RCGR	0x1a01c
 #define GCC_USB30_PRIM_MOCK_UTMI_RCGR	0x1a034
 #define GCC_USB3_PRIM_PHY_COM_AUX_CBCR	0x1a054
+#define GCC_USB3_PRIM_PHY_PIPE_CBCR	0x1a058
+#define GCC_USB3_PRIM_PHY_AUX_RCGR	0x1a060
+#define GCC_USB3_PHY_PRIM_SP0_BCR	0x1b000
+#define GCC_USB3PHY_PHY_PRIM_SP0_BCR	0x1b008
 #define GCC_SYS_NOC_USB3_PRIM_AXI_CBCR	0x1a080
 #define GCC_CFG_NOC_USB3_PRIM_AXI_CBCR	0x1a084
 #define GCC_QUSB2PHY_PRIM_BCR		0x1c000
@@ -111,6 +115,45 @@ qcgcc_usb_enable(void)
 	/* controller reset */
 	bcr_pulse(GCC_USB30_PRIM_BCR);
 	return 0;
+}
+
+/* QMP USB3 PHY: both of its block resets ("phy", "phy_phy") */
+void
+qcgcc_usb3phy_reset(int assert)
+{
+	if (gcc == 0)
+		return;
+	mmio_write32(gcc + GCC_USB3PHY_PHY_PRIM_SP0_BCR, assert ? 1 : 0);
+	mmio_write32(gcc + GCC_USB3_PHY_PRIM_SP0_BCR, assert ? 1 : 0);
+}
+
+/* cfg_ahb, ref and com_aux (aux source = TCXO 19.2 MHz) */
+int
+qcgcc_usb3phy_clocks(void)
+{
+	if (gcc == 0)
+		return -1;
+	rcg_set(GCC_USB3_PRIM_PHY_AUX_RCGR, 0, 1);
+	branch_on(GCC_AHB2PHY_USB_CBCR, "ahb2phy_usb_cbcr");
+	branch_on(GCC_USB3_PRIM_CLKREF_CBCR, "usb3_prim_clkref_cbcr");
+	branch_on(GCC_USB3_PRIM_PHY_COM_AUX_CBCR, "usb3_prim_phy_com_aux_cbcr");
+	return 0;
+}
+
+/*
+ * The pipe clock comes from the PHY itself, so its branch has no halt
+ * status worth waiting for (Linux: BRANCH_HALT_SKIP).
+ */
+void
+qcgcc_usb3phy_pipe(int on)
+{
+	uint32_t v;
+
+	if (gcc == 0)
+		return;
+	v = mmio_read32(gcc + GCC_USB3_PRIM_PHY_PIPE_CBCR);
+	v = on ? v | CBCR_ENABLE : v & ~CBCR_ENABLE;
+	mmio_write32(gcc + GCC_USB3_PRIM_PHY_PIPE_CBCR, v);
 }
 
 void
