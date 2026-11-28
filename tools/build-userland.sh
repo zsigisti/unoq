@@ -94,6 +94,23 @@ extra_ktrace() {
 	    -idirafter contrib/openbsd/sys $K/kdump/kdump.c \
 	    $G/ioctl.c $G/kdump_subr.c $K/ktrace/subr.c $K/kdump/ktrstruct.c
 }
+# dynamic linking: OpenBSD's ld.so and a shared libc, plus a dynamically
+# linked test program (everything else stays static)
+extra_dynlink() {
+	tools/build-ldso.sh $R/usr/libexec/ld.so >/dev/null || return 1
+	$B shlib lib/libc -D YP=no >/dev/null || return 1
+	L=obj/sysroot/usr/lib
+	ln -sf libc.so.104.0 $L/libc.so
+	mkdir -p $R/usr/lib
+	cp $L/libc.so.104.0 $R/usr/lib/
+	RES=$(clang -print-resource-dir)
+	clang --target=aarch64-unknown-openbsd -nostdinc \
+	    -isystem obj/sysroot/usr/include -idirafter $RES/include -O2 -fPIC \
+	    -mno-outline-atomics -c tests/dyn/dyntest.c -o obj/build/dyntest.o &&
+	ld.lld -dynamic-linker /usr/libexec/ld.so -z max-page-size=4096 -pie \
+	    -L $L -o $R/usr/bin/dyntest $L/crt0.o $L/crtbegin.o \
+	    obj/build/dyntest.o -lc -lcompiler_rt $L/crtend.o
+}
 # ptrace(2): exec/step/memory/signals/attach/breakpoints (tests/ptrace)
 extra_pttest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/pttest tests/ptrace/pttest.c

@@ -489,9 +489,14 @@ sigexit(struct proc *p, int sig)
 {
 	int core = (sigprop[sig] & SA_CORE) ? WCOREFLAG : 0;
 
-	if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL)
-		printf("pid %d (%s): signal %d\n", p->p_p->ps_pid,
-		    p->p_p->ps_comm, sig);
+	if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL) {
+		/* where: the PC and, for aborts, the faulting address */
+		struct trapframe *tf = p->p_tf;
+		printf("pid %d (%s): signal %d at pc %#llx far %#llx\n",
+		    p->p_p->ps_pid, p->p_p->ps_comm, sig,
+		    tf ? (unsigned long long)tf->tf_elr : 0ULL,
+		    tf ? (unsigned long long)tf->tf_far : 0ULL);
+	}
 	(void)core;	/* no core dumps (yet) */
 	exit1(p, W_EXITCODE(0, sig), EXIT_NORMAL);
 }

@@ -129,6 +129,10 @@ struct process {
 	/* ptrace (sys_process.c) */
 	struct process		*ps_opptr;	/* parent before PT_ATTACH */
 	int			ps_ptsig;	/* signal the tracer passes on */
+
+	/* kbind(2): ld.so's lazy binding (sys_process.c) */
+	u_long			ps_kbind_addr;	/* the one PC allowed to call it */
+	uint64_t		ps_kbind_cookie;
 };
 
 struct proc {

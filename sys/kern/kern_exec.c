@@ -19,6 +19,8 @@
 #include <uvm/uvm_extern.h>
 
 #define ET_DYN_BASE	0x0000000001000000UL
+/* the ELF interpreter (ld.so), well clear of any program image */
+#define LDSO_BASE	0x0000003000000000UL
 #define ARGBUF_SIZE	(256 * 1024)
 
 struct execargs {
@@ -135,15 +137,17 @@ elf_check(Elf64_Ehdr *eh)
 struct loadinfo {
 	vaddr_t	entry, phdr, base, dataend;
 	int	phnum;
+	char	interp[MAXPATHLEN];	/* PT_INTERP, "" if static */
+	vaddr_t	ldbase, ldentry;	/* where the interpreter went */
 };
 
 static int
 elf_load(struct vmspace *vm, struct vnode *vp, Elf64_Ehdr *eh,
-    struct loadinfo *li)
+    struct loadinfo *li, vaddr_t dynbase)
 {
 	Elf64_Phdr *ph;
 	size_t phsz = eh->e_phnum * sizeof(Elf64_Phdr);
-	vaddr_t base = eh->e_type == ET_DYN ? ET_DYN_BASE : 0, lastend = 0;
+	vaddr_t base = eh->e_type == ET_DYN ? dynbase : 0, lastend = 0;
 	int err;
 
 	ph = malloc(phsz, M_TEMP, M_WAITOK);
@@ -155,10 +159,19 @@ elf_load(struct vmspace *vm, struct vnode *vp, Elf64_Ehdr *eh,
 	li->phnum = eh->e_phnum;
 	li->phdr = 0;
 	li->dataend = 0;
+	li->interp[0] = 0;
 	for (int i = 0; i < eh->e_phnum; i++) {
 		if (ph[i].p_type == PT_INTERP) {
-			err = ENOEXEC;	/* dynamic linking: not yet */
-			goto out;
+			/* dynamically linked: the path of its ld.so */
+			if (ph[i].p_filesz < 2 ||
+			    ph[i].p_filesz > sizeof(li->interp)) {
+				err = ENOEXEC;
+				goto out;
+			}
+			if ((err = vn_rdwr(UIO_READ, vp, li->interp,
+			    ph[i].p_filesz, ph[i].p_offset, NULL)) != 0)
+				goto out;
+			li->interp[ph[i].p_filesz - 1] = 0;
 		}
 		if (ph[i].p_type == PT_PHDR)
 			li->phdr = ph[i].p_vaddr + base;
@@ -215,6 +228,48 @@ out:
 	return err;
 }
 
+/*
+ * Map the ELF interpreter (PT_INTERP, normally /usr/libexec/ld.so) at
+ * LDSO_BASE.  It must be a static ET_DYN object itself; it relocates
+ * itself from AUX_base and loads the program's libraries.
+ */
+static int
+load_interp(struct proc *p, struct vmspace *vm, struct loadinfo *li)
+{
+	struct nameidata nd;
+	struct loadinfo ld;
+	Elf64_Ehdr *eh;
+	struct vnode *vp;
+	int err;
+
+	ndinit(&nd, LOOKUP, FOLLOW, p, AT_FDCWD, li->interp);
+	if ((err = namei(&nd)) != 0)
+		return err;
+	vp = nd.ni_vp;
+	nd.ni_vp = NULL;
+	nddone(&nd);
+	if (vp->v_type != VREG) {
+		vrele(vp);
+		return EACCES;
+	}
+	eh = malloc(sizeof(*eh), M_TEMP, M_WAITOK);
+	if ((err = vn_rdwr(UIO_READ, vp, eh, sizeof(*eh), 0, NULL)) == 0 &&
+	    (err = elf_check(eh)) == 0) {
+		if (eh->e_type != ET_DYN)
+			err = ENOEXEC;
+		else if ((err = elf_load(vm, vp, eh, &ld, LDSO_BASE)) == 0 &&
+		    ld.interp[0])
+			err = ENOEXEC;		/* an interpreter of its own */
+	}
+	free(eh, M_TEMP, sizeof(*eh));
+	vrele(vp);	/* the mappings hold their own references */
+	if (err)
+		return err;
+	li->ldbase = ld.base;
+	li->ldentry = ld.entry;
+	return 0;
+}
+
 /* Build argc/argv/envp/auxv at the top of the new stack. */
 static int
 copyargs(struct proc *p, struct execargs *ea, struct loadinfo *li,
@@ -226,7 +281,7 @@ copyargs(struct proc *p, struct execargs *ea, struct loadinfo *li,
 	uint64_t aux[] = {
 		AUX_phdr, li->phdr, AUX_phent, sizeof(Elf64_Phdr),
 		AUX_phnum, li->phnum, AUX_pagesz, PAGE_SIZE,
-		AUX_base, 0, AUX_flags, 0, AUX_entry, li->entry,
+		AUX_base, li->ldbase, AUX_flags, 0, AUX_entry, li->entry,
 		AUX_sun_uid, p->p_ucred->cr_uid, AUX_sun_ruid, p->p_ucred->cr_ruid,
 		AUX_sun_gid, p->p_ucred->cr_gid, AUX_sun_rgid, p->p_ucred->cr_rgid,
 		AUX_openbsd_execpath, 0,
@@ -357,7 +412,10 @@ again:
 
 	/* ---- point of no return is after the new image is built ---- */
 	vm = uvmspace_alloc();
-	if ((err = elf_load(vm, vp, (Elf64_Ehdr *)hdr, &li)) != 0)
+	if ((err = elf_load(vm, vp, (Elf64_Ehdr *)hdr, &li, ET_DYN_BASE)) != 0)
+		goto bad;
+	li.ldbase = li.ldentry = 0;
+	if (li.interp[0] && (err = load_interp(p, vm, &li)) != 0)
 		goto bad;
 	va_stack = USRSTACK - MAXSSIZ;
 	if ((err = uvm_map(vm, &va_stack, MAXSSIZ, PROT_READ | PROT_WRITE,
@@ -435,6 +493,7 @@ again:
 	p->p_p->ps_textvp = vp;
 	vp = NULL;
 	p->p_p->ps_flags |= PS_EXEC;
+	p->p_p->ps_kbind_addr = 0;	/* the new ld.so registers again */
 	knote(&p->p_p->ps_klist, NOTE_EXEC);	/* EVFILT_PROC */
 	if (p->p_p->ps_flags & PS_TRACED)	/* the tracer sees the new image */
 		psignal(p, SIGTRAP);
@@ -443,7 +502,8 @@ again:
 		wakeup(p->p_p->ps_pptr);
 	}
 	p->p_name[0] = '\0';
-	cpu_exec_setregs(p, li.entry, sp);
+	/* a dynamic program starts in ld.so, which finds it through auxv */
+	cpu_exec_setregs(p, li.ldentry ? li.ldentry : li.entry, sp);
 	free(path, M_TEMP, MAXPATHLEN);
 	free(hdr, M_TEMP, PAGE_SIZE);
 	free(ea.buf, M_TEMP, ARGBUF_SIZE);

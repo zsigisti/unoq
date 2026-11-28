@@ -24,6 +24,7 @@
 #include <sys/uio.h>
 #include <sys/signal.h>
 #include <sys/mman.h>
+#include <sys/unistd.h>
 #include <machine/reg.h>
 #include <machine/cpu.h>
 #include <machine/cpufunc.h>
@@ -428,4 +429,78 @@ sys_ptrace(struct proc *p, uint64_t *args, register_t *retval)
 		return 0;
 	}
 	return EINVAL;
+}
+
+/*
+ * kbind(2): ld.so writes resolved PLT/GOT entries into its own process,
+ * through pages that are read-only by then (RELRO).  The first call fixes
+ * the caller's PC and a cookie; any later call from elsewhere, or with
+ * another cookie, kills the process with SIGILL (OpenBSD's rules).  A
+ * NULL param disables kbind for the process (lazy binding off).
+ */
+#define BOGO_PC	((u_long)-1)
+
+int
+sys_kbind(struct proc *p, uint64_t *args, register_t *retval)
+{
+	const struct __kbind *up = (const struct __kbind *)args[0];
+	size_t psize = (size_t)args[1];
+	uint64_t cookie = args[2];
+	struct process *pr = p->p_p;
+	union {
+		struct __kbind uk[KBIND_BLOCK_MAX];
+		char upad[KBIND_BLOCK_MAX * sizeof(struct __kbind) +
+		    KBIND_DATA_MAX];
+	} param;
+	u_long pc = p->p_tf->tf_elr;
+	const char *data;
+	size_t s;
+	int count, err = 0, sigill = 0;
+
+	if (up == NULL) {
+		if (pr->ps_kbind_addr == 0)
+			pr->ps_kbind_addr = BOGO_PC;
+		else if (pr->ps_kbind_addr != BOGO_PC)
+			sigill = 1;
+	} else if (pr->ps_kbind_addr == 0) {
+		pr->ps_kbind_addr = pc;
+		pr->ps_kbind_cookie = cookie;
+	} else if (pc != pr->ps_kbind_addr || pc == BOGO_PC ||
+	    pr->ps_kbind_cookie != cookie)
+		sigill = 1;
+	if (sigill) {
+		sigexit(p, SIGILL);
+		/* NOTREACHED */
+	}
+	if (up == NULL)
+		return 0;
+	if (psize < sizeof(struct __kbind) || psize > sizeof(param))
+		return EINVAL;
+	if ((err = copyin(up, &param, psize)) != 0)
+		return err;
+	s = psize;
+	for (count = 0; s > 0 && count < KBIND_BLOCK_MAX; count++) {
+		if (s < sizeof(struct __kbind))
+			return EINVAL;
+		s -= sizeof(struct __kbind);
+		vaddr_t base = (vaddr_t)param.uk[count].kb_addr;
+		size_t n = param.uk[count].kb_size;
+		if (base == 0 || n == 0 || n > KBIND_DATA_MAX ||
+		    base >= VM_MAXUSER_ADDRESS ||
+		    base + n - 1 >= VM_MAXUSER_ADDRESS || s < n)
+			return EINVAL;
+		s -= n;
+	}
+	if (s > 0)
+		return EINVAL;
+	data = (const char *)&param.uk[count];
+	for (int i = 0; i < count && err == 0; i++) {
+		struct iovec iov = { (void *)data, param.uk[i].kb_size };
+		struct uio uio = { &iov, 1,
+		    (off_t)(vaddr_t)param.uk[i].kb_addr, param.uk[i].kb_size,
+		    UIO_SYSSPACE, UIO_WRITE, p };
+		err = process_domem(p, pr, &uio, PT_WRITE_D);
+		data += param.uk[i].kb_size;
+	}
+	return err;
 }
