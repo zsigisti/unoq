@@ -441,42 +441,87 @@ disk_rawio(dev_t dev, struct uio *uio, int rw)
 {
 	size_t chunk = 64 * 1024;
 	struct buf *bp;
-	int err = 0;
+	struct disk *dk;
+	int part, err = 0;
+	uint64_t psize;
 
 	if (uio->uio_offset % DEV_BSIZE)
 		return EINVAL;
+	if ((dk = disk_lookup(dev, &part)) == NULL || part >= MAXPARTITIONS)
+		return ENXIO;
+	psize = DL_GETPSIZE(&dk->dk_label.d_partitions[part]);
 	/* small transfers (swap pages) must not need 64 KiB contiguous */
 	if ((size_t)uio->uio_resid < chunk)
 		chunk = roundup((size_t)uio->uio_resid, DEV_BSIZE);
 	bp = geteblk(chunk);
 	while (uio->uio_resid > 0 && err == 0) {
-		size_t n = MIN(chunk, uio->uio_resid);
-		if (n % DEV_BSIZE)
-			n = roundup(n, DEV_BSIZE);
-		bp->b_flags = B_BUSY | B_RAW | (rw == UIO_READ ? B_READ : 0);
+		size_t n = MIN(chunk, (size_t)uio->uio_resid);
+		size_t full = n & ~(DEV_BSIZE - 1);
+		size_t rem = n - full;
+
+		/*
+		 * A write can't end mid-sector: whole sectors go as they
+		 * are, and a short tail (only possible on the final piece,
+		 * where n == uio_resid) is merged into its sector by a
+		 * read-modify-write that keeps the bytes not provided.
+		 */
+		if (rw == UIO_WRITE) {
+			if (full) {
+				bp->b_flags = B_BUSY | B_RAW;
+				bp->b_dev = dev;
+				bp->b_blkno = uio->uio_offset / DEV_BSIZE;
+				bp->b_bcount = full;
+				bp->b_error = 0;
+				if ((err = uiomove(bp->b_data, full, uio)) != 0)
+					break;
+				disk_strategy(bp);
+				if ((err = biowait(bp)) != 0)
+					break;
+				binval(makedev(BDEV_DISK, minor(dev)));
+			}
+			if (rem == 0)
+				continue;
+			off_t boff = uio->uio_offset;
+			bp->b_flags = B_BUSY | B_RAW | B_READ;
+			bp->b_dev = dev;
+			bp->b_blkno = boff / DEV_BSIZE;
+			bp->b_bcount = DEV_BSIZE;
+			bp->b_error = 0;
+			disk_strategy(bp);
+			if ((err = biowait(bp)) != 0)
+				break;
+			if ((err = uiomove(bp->b_data, rem, uio)) != 0)
+				break;
+			bp->b_flags = B_BUSY | B_RAW;
+			bp->b_bcount = DEV_BSIZE;
+			disk_strategy(bp);
+			if ((err = biowait(bp)) != 0)
+				break;
+			binval(makedev(BDEV_DISK, minor(dev)));
+			break;
+		}
+
+		/* reads: clamp the request to the sectors left in the part */
+		size_t nb = roundup(n, DEV_BSIZE);
+		uint64_t blk = (uint64_t)(uio->uio_offset / DEV_BSIZE);
+		if (blk >= psize)
+			break;	/* EOF */
+		uint64_t maxb = (psize - blk) * DEV_BSIZE;
+		if (nb > maxb)
+			nb = maxb;
+		bp->b_flags = B_BUSY | B_RAW | B_READ;
 		bp->b_dev = dev;
 		bp->b_blkno = uio->uio_offset / DEV_BSIZE;
-		bp->b_bcount = n;
+		bp->b_bcount = nb;
 		bp->b_error = 0;
-		if (rw == UIO_WRITE) {
-			/* uiomove advances uio_offset itself */
-			if ((err = uiomove(bp->b_data, MIN(n, uio->uio_resid),
-			    uio)) != 0)
-				break;
-		}
 		disk_strategy(bp);
 		if ((err = biowait(bp)) != 0)
 			break;
-		size_t done = n - bp->b_resid;
-		if (rw == UIO_READ) {
-			if (done == 0)
-				break;	/* EOF */
-			err = uiomove(bp->b_data, MIN(done, uio->uio_resid),
-			    uio);
-		} else {
-			/* the block side may cache these sectors */
-			binval(makedev(BDEV_DISK, minor(dev)));
-		}
+		size_t done = nb - bp->b_resid;
+		if (done == 0)
+			break;	/* EOF */
+		err = uiomove(bp->b_data, MIN(done, (size_t)uio->uio_resid),
+		    uio);
 	}
 	bp->b_flags |= B_INVAL;
 	brelse(bp);
