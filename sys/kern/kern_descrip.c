@@ -43,6 +43,7 @@ frele(struct file *fp, struct proc *p)
 		return 0;
 	if (fp->f_ops && fp->f_ops->fo_close)
 		err = fp->f_ops->fo_close(fp, p);
+	flock_forget(fp);
 	LIST_REMOVE(fp, f_list);
 	numfiles--;
 	if (fp->f_cred != NULL)

@@ -282,7 +282,15 @@ sys_fcntl(SYSARGS)
 int
 sys_flock(SYSARGS)
 {
-	return fd_getfile(p->p_fd, (int)args[0]) ? 0 : EBADF;
+	struct file *fp = fd_getfile_ref(p->p_fd, (int)args[0]);
+	int err;
+
+	if (fp == NULL)
+		return EBADF;
+	/* the reference keeps fp alive while a blocking flock sleeps */
+	err = flock_lock(fp, (int)args[1]);
+	FRELE(fp, p);
+	return err;
 }
 
 int

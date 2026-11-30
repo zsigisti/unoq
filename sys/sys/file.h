@@ -72,4 +72,6 @@ extern const struct fileops socketops;
 #define FREF(fp)	fhold(fp)
 #define FRELE(fp, p)	frele((fp), (p))
 int		 closef(struct file *, struct proc *);	/* drops two refs */
+int		 flock_lock(struct file *, int);
+void		 flock_forget(struct file *);
 #endif
