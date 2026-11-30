@@ -127,6 +127,10 @@ extra_swaptest() {
 extra_flocktest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/flocktest tests/flock/flocktest.c
 }
+# raw /dev/rvdX I/O: unaligned writes and end-of-partition reads (tests/disk)
+extra_rawtest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/rawtest tests/disk/rawtest.c
+}
 extra_nettests() {
 	mkdir -p $R/usr/tests/net
 	for t in tests/net/*.c; do
