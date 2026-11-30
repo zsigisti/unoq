@@ -25,8 +25,8 @@ PY
   printf '====\nstty echo\ngunzip -f %s.gz\nchmod +x %s\n' "$GUEST" "$GUEST"
   [ -n "$EXTRA" ] && printf '%s\n' "$EXTRA"
   sleep "$SECS" ) | timeout $((SECS + 50)) \
-  qemu-system-aarch64 -M virt,gic-version=3,acpi=off -cpu cortex-a53 -smp 4 \
-  -m 2G -bios /usr/share/edk2/aarch64/QEMU_EFI.fd -nographic -no-reboot \
+  qemu-system-aarch64 -M virt,gic-version=3,acpi=off -cpu cortex-a53 -smp ${SMP:-4} \
+  -m ${MEM:-2G} -bios /usr/share/edk2/aarch64/QEMU_EFI.fd -nographic -no-reboot \
   -drive format=raw,file=fat:obj/base/esp,readonly=on -serial mon:stdio \
   -global virtio-mmio.force-legacy=false \
   -drive if=none,id=d0,format=raw,file=obj/disk.img \

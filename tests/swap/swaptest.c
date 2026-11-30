@@ -48,7 +48,7 @@ main(int argc, char **argv)
 {
 	size_t mb = argc > 1 ? atoi(argv[1]) : 160, npg = mb * 256;
 	const char *path = argc > 2 ? argv[2] : "/swapfile";
-	int isfile = argc <= 2;
+	int isfile = strncmp(path, "/dev/", 5) != 0;
 	static char zero[65536];
 	int fd, n;
 	(void)fd;
