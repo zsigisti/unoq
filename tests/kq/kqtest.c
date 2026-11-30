@@ -12,6 +12,7 @@
 #include <sys/wait.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -273,6 +274,11 @@ t_devnull_and_close(void)
 	errno = 0;
 	CHECK("badfd", add(kq, 999, EVFILT_READ, EV_ADD, 0, 0) == -1 &&
 	    errno == EBADF, "accepted fd 999");
+
+	/* poll/select on the kqueue fd itself must not crash */
+	struct pollfd pfd = { .fd = kq, .events = POLLIN };
+	CHECK("kq.poll", poll(&pfd, 1, 10) == 1 &&
+	    (pfd.revents & POLLIN), "revents %x", pfd.revents);
 	close(kq);
 }
 

@@ -42,6 +42,7 @@
 #include <sys/eventvar.h>
 #include <sys/ktrace.h>
 #include <sys/pool.h>
+#include <sys/poll.h>
 #include <sys/stat.h>
 /* unoq: no sys/mount.h; nothing here needs it */
 #include <sys/socket.h>	/* unoq: socklen_t for syscallargs.h */
@@ -78,6 +79,7 @@ int	kqueue_read(struct file *, struct uio *, int);
 int	kqueue_write(struct file *, struct uio *, int);
 int	kqueue_ioctl(struct file *fp, u_long com, void *data,	/* unoq: void * */
 		    struct proc *p);
+int	kqueue_poll(struct file *, int, struct proc *);
 int	kqueue_kqfilter(struct file *fp, struct knote *kn);
 int	kqueue_stat(struct file *fp, struct stat *st, struct proc *p);
 int	kqueue_close(struct file *fp, struct proc *p);
@@ -105,6 +107,7 @@ const struct fileops kqueueops = {
 	.fo_read	= kqueue_read,
 	.fo_write	= kqueue_write,
 	.fo_ioctl	= kqueue_ioctl,
+	.fo_poll	= kqueue_poll,
 	.fo_kqfilter	= kqueue_kqfilter,
 	.fo_stat	= kqueue_stat,
 	.fo_close	= kqueue_close
@@ -1883,6 +1886,17 @@ int
 kqueue_ioctl(struct file *fp, u_long com, void *data, struct proc *p)
 {
 	return (ENOTTY);
+}
+
+/*
+ * A kqueue is always readable for poll(2)/select(2): kevent(2) is the
+ * read side and reports whatever is queued (possibly nothing) without
+ * blocking on the descriptor itself.
+ */
+int
+kqueue_poll(struct file *fp, int events, struct proc *p)
+{
+	return (events & (POLLIN | POLLRDNORM));
 }
 
 int
