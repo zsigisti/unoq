@@ -354,8 +354,9 @@ pollscan(struct proc *p, struct pollfd *pfd, int n)
 			ready++;
 			continue;
 		}
-		pfd[i].revents = (short)fp->f_ops->fo_poll(fp,
-		    pfd[i].events | POLLHUP | POLLERR, p);
+		pfd[i].revents = fp->f_ops->fo_poll ?
+		    (short)fp->f_ops->fo_poll(fp,
+		    pfd[i].events | POLLHUP | POLLERR, p) : 0;
 		pfd[i].revents &= pfd[i].events | POLLHUP | POLLERR | POLLNVAL;
 		if (pfd[i].revents)
 			ready++;
@@ -507,7 +508,8 @@ doselect(struct proc *p, int nd, fd_set *uin, fd_set *uou, fd_set *uex,
 				err = EBADF;
 				goto done;
 			}
-			int r = fp->f_ops->fo_poll(fp, ev, p);
+			int r = fp->f_ops->fo_poll ?
+			    fp->f_ops->fo_poll(fp, ev, p) : 0;
 			if ((r & (POLLIN | POLLRDNORM | POLLHUP)) &&
 			    FD_ISSET(fd, &in)) {
 				FD_SET(fd, &rin);
