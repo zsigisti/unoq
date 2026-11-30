@@ -123,6 +123,10 @@ extra_kqtest() {
 extra_swaptest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/swaptest tests/swap/swaptest.c
 }
+# flock(2): lock semantics and blocking wake (tests/flock)
+extra_flocktest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/flocktest tests/flock/flocktest.c
+}
 extra_nettests() {
 	mkdir -p $R/usr/tests/net
 	for t in tests/net/*.c; do
