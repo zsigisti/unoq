@@ -1,7 +1,10 @@
 /*
  * TCP throughput benchmark.
  *
- *   tcpbench loop <MiB>            loopback (127.0.0.1), both directions
+ *   tcpbench loop <MiB> [swap|noshut]   loopback (127.0.0.1), both
+ *                                     directions; "swap" reverses the
+ *                                     phase order, "noshut" skips the
+ *                                     shutdown() between phases
  *   tcpbench send <host> <port> <MiB>   connect and send MiB, report MB/s
  *   tcpbench recv <port> <MiB>          listen, receive MiB, report MB/s
  *
@@ -16,6 +19,7 @@
 #include <err.h>
 #include <errno.h>
 #include <netdb.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -236,44 +240,64 @@ main(int argc, char **argv)
 		struct sockaddr_in sa;
 		socklen_t sl;
 
-		if (argc != 3)
-			errx(1, "usage: tcpbench loop <MiB>");
+		if (argc != 3 && argc != 4)
+			errx(1, "usage: tcpbench loop <MiB> [swap|noshut]");
 		mib = atol(argv[2]);
 		len = (size_t)mib << 20;
 
 		lfd = listener(&port);
 		snprintf(pbuf, sizeof(pbuf), "%d", port);
 
-		/* Phase 1: parent sends, child receives. */
+		/* Optional 4th arg: "swap" reverses the phase order,
+		 * "noshut" skips the shutdown() between phases. */
+		int swap = argc == 4 && !strcmp(argv[3], "swap");
 		pid = fork();
 		if (pid == 0) {
 			int c = accept(lfd, NULL, NULL);
 			if (c < 0)
 				_exit(2);
-			t0 = now();
-			if (recvall(c, len, &ck) == 0)
-				report("loop parent->child", len, now() - t0, ck);
-			/* Phase 2: child sends, parent receives. */
-			t0 = now();
-			if (sendall(c, len, &ck) == 0)
-				report("loop child->parent", len, now() - t0, ck);
+			if (!swap) {
+				t0 = now();
+				if (recvall(c, len, &ck) == 0)
+					report("loop parent->child", len, now() - t0, ck);
+				t0 = now();
+				if (sendall(c, len, &ck) == 0)
+					report("loop child->parent", len, now() - t0, ck);
+			} else {
+				t0 = now();
+				if (sendall(c, len, &ck) == 0)
+					report("loop child->parent", len, now() - t0, ck);
+				t0 = now();
+				if (recvall(c, len, &ck) == 0)
+					report("loop parent->child", len, now() - t0, ck);
+			}
 			close(c);
 			_exit(0);
 		}
 		close(lfd);
 		cfd = connect_to("127.0.0.1", pbuf);
-		/* phase 1 send */
-		t0 = now();
-		if (sendall(cfd, len, &ck) < 0)
-			err(1, "send");
-		report("loop parent->child", len, now() - t0, ck);
-		shutdown(cfd, SHUT_WR);
-		/* phase 2 recv on same connection? child sends after recv;
-		 * but we shut down our write side only, read still open */
-		t0 = now();
-		if (recvall(cfd, len, &ck) < 0)
-			err(1, "recv");
-		report("loop child->parent", len, now() - t0, ck);
+		if (!swap) {
+			t0 = now();
+			if (sendall(cfd, len, &ck) < 0)
+				err(1, "send");
+			report("loop parent->child", len, now() - t0, ck);
+			if (argc < 4 || strcmp(argv[3], "noshut"))
+				shutdown(cfd, SHUT_WR);
+			t0 = now();
+			if (recvall(cfd, len, &ck) < 0)
+				err(1, "recv");
+			report("loop child->parent", len, now() - t0, ck);
+		} else {
+			t0 = now();
+			if (recvall(cfd, len, &ck) < 0)
+				err(1, "recv");
+			report("loop child->parent", len, now() - t0, ck);
+			t0 = now();
+			if (sendall(cfd, len, &ck) < 0)
+				err(1, "send");
+			report("loop parent->child", len, now() - t0, ck);
+			shutdown(cfd, SHUT_WR);
+		}
 		close(cfd);
 		waitpid(pid, &status, 0);
 		(void)sa; (void)sl; (void)afd;
