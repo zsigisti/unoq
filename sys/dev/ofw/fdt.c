@@ -138,7 +138,7 @@ fdt_get_size(void *fdt)
 char *
 fdt_get_str(u_int32_t num)
 {
-	if (num > tree.strings_size)
+	if (num >= tree.strings_size)
 		return NULL;
 	return (tree.strings) ? (tree.strings + num) : NULL;
 }
@@ -230,7 +230,7 @@ fdt_node_property(void *node, char *name, char **out)
 	while (betoh32(*ptr) == FDT_PROPERTY) {
 		nameid = betoh32(*(ptr + 2)); /* id of name in strings table */
 		tmp = fdt_get_str(nameid);
-		if (!strcmp(name, tmp)) {
+		if (tmp != NULL && !strcmp(name, tmp)) {
 			*out = (char *)(ptr + 3); /* beginning of the value */
 			return betoh32(*(ptr + 1)); /* size of value */
 		}
@@ -262,7 +262,7 @@ fdt_node_set_property(void *node, char *name, void *data, int len)
 		nameid = betoh32(*(ptr + 2)); /* id of name in strings table */
 		tmp = fdt_get_str(nameid);
 		next = skip_property(ptr);
-		if (!strcmp(name, tmp)) {
+		if (tmp != NULL && !strcmp(name, tmp)) {
 			curlen = betoh32(*(ptr + 1));
 			delta = roundup(len, sizeof(uint32_t)) -
 			    roundup(curlen, sizeof(uint32_t));
@@ -395,17 +395,26 @@ fdt_next_property(void *node, char *name, char **nextname)
 	ptr = skip_node_name(ptr + 1);
 
 	while (betoh32(*ptr) == FDT_PROPERTY) {
+		char *pname;
+
 		nameid = betoh32(*(ptr + 2)); /* id of name in strings table */
+		pname = fdt_get_str(nameid);
+		if (pname == NULL) {
+			ptr = skip_property(ptr);
+			continue;
+		}
 		if (strcmp(name, "") == 0) {
-			*nextname = fdt_get_str(nameid);
+			*nextname = pname;
 			return 1;
 		}
-		if (strcmp(name, fdt_get_str(nameid)) == 0) {
+		if (strcmp(name, pname) == 0) {
 			ptr = skip_property(ptr);
 			if (betoh32(*ptr) != FDT_PROPERTY)
 				break;
 			nameid = betoh32(*(ptr + 2));
 			*nextname = fdt_get_str(nameid);
+			if (*nextname == NULL)
+				*nextname = "";
 			return 1;
 		}
 		ptr = skip_property(ptr);
