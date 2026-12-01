@@ -77,6 +77,10 @@
 #define ADDCARRY(x)  (x > 65535 ? x -= 65535 : x)
 #define REDUCE {l_util.l = sum; sum = l_util.s[0] + l_util.s[1]; ADDCARRY(sum);}
 
+/* Unaligned 32-bit load for checksum accumulation; aarch64 LDR
+ * tolerates unaligned addresses for normal memory. */
+typedef uint32_t u32u __attribute__((__aligned__(1), __may_alias__));
+
 /*
  * m MUST contain a continuous IP6 header.
  * off is a offset where TCP/UDP/ICMP6 header starts.
@@ -178,22 +182,49 @@ skip_phdr:
 		byte_swapped = 1;
 	}
 	/*
-	 * Unroll the loop to make overhead from
-	 * branches &c small.
+	 * Sum complete 32-bit words into a 64-bit accumulator.
+	 * In one's-complement arithmetic 2**16 == 1 (mod 2**16-1),
+	 * so each 32-bit word contributes the sum of its two 16-bit
+	 * halves; folding the accumulator's four 16-bit lanes back
+	 * into 'sum' once per mbuf produces the same result with far
+	 * fewer additions.  Only complete 4-byte groups are consumed
+	 * here; the (at most 3) remaining bytes are handled by the
+	 * tail loop below, which sees exactly the same state as the
+	 * old unrolled loops left behind.
 	 */
-	while ((mlen -= 32) >= 0) {
-		sum += w[0]; sum += w[1]; sum += w[2]; sum += w[3];
-		sum += w[4]; sum += w[5]; sum += w[6]; sum += w[7];
-		sum += w[8]; sum += w[9]; sum += w[10]; sum += w[11];
-		sum += w[12]; sum += w[13]; sum += w[14]; sum += w[15];
-		w += 16;
+	{
+		uint64_t acc0 = 0, acc1 = 0;
+		uint8_t *wp = (uint8_t *)w;
+		int ng = mlen >> 2;
+
+		mlen &= 3;
+		while (ng >= 8) {
+			acc0 += *(u32u *)(wp +  0);
+			acc1 += *(u32u *)(wp +  4);
+			acc0 += *(u32u *)(wp +  8);
+			acc1 += *(u32u *)(wp + 12);
+			acc0 += *(u32u *)(wp + 16);
+			acc1 += *(u32u *)(wp + 20);
+			acc0 += *(u32u *)(wp + 24);
+			acc1 += *(u32u *)(wp + 28);
+			wp += 32;
+			ng -= 8;
+		}
+		while (ng >= 2) {
+			acc0 += *(u32u *)(wp + 0);
+			acc1 += *(u32u *)(wp + 4);
+			wp += 8;
+			ng -= 2;
+		}
+		if (ng) {
+			acc0 += *(u32u *)wp;
+			wp += 4;
+		}
+		w = (uint16_t *)wp;
+		acc0 += acc1;
+		sum += (int)((acc0 & 0xffff) + ((acc0 >> 16) & 0xffff) +
+		    ((acc0 >> 32) & 0xffff) + (acc0 >> 48));
 	}
-	mlen += 32;
-	while ((mlen -= 8) >= 0) {
-		sum += w[0]; sum += w[1]; sum += w[2]; sum += w[3];
-		w += 4;
-	}
-	mlen += 8;
 	if (mlen == 0 && byte_swapped == 0)
 		goto next;
 	REDUCE;
@@ -254,22 +285,50 @@ skip_phdr:
 			byte_swapped = 1;
 		}
 		/*
-		 * Unroll the loop to make overhead from
-		 * branches &c small.
+		 * Sum complete 32-bit words into a 64-bit accumulator.
+		 * In one's-complement arithmetic 2**16 == 1 (mod
+		 * 2**16-1), so each 32-bit word contributes the sum of
+		 * its two 16-bit halves; folding the accumulator's four
+		 * 16-bit lanes back into 'sum' once per mbuf produces
+		 * the same result with far fewer additions.  Only
+		 * complete 4-byte groups are consumed here; the (at
+		 * most 3) remaining bytes are handled by the tail loop
+		 * below, which sees exactly the same state as the old
+		 * unrolled loops left behind.
 		 */
-		while ((mlen -= 32) >= 0) {
-			sum += w[0]; sum += w[1]; sum += w[2]; sum += w[3];
-			sum += w[4]; sum += w[5]; sum += w[6]; sum += w[7];
-			sum += w[8]; sum += w[9]; sum += w[10]; sum += w[11];
-			sum += w[12]; sum += w[13]; sum += w[14]; sum += w[15];
-			w += 16;
+		{
+			uint64_t acc0 = 0, acc1 = 0;
+			uint8_t *wp = (uint8_t *)w;
+			int ng = mlen >> 2;
+
+			mlen &= 3;
+			while (ng >= 8) {
+				acc0 += *(u32u *)(wp +  0);
+				acc1 += *(u32u *)(wp +  4);
+				acc0 += *(u32u *)(wp +  8);
+				acc1 += *(u32u *)(wp + 12);
+				acc0 += *(u32u *)(wp + 16);
+				acc1 += *(u32u *)(wp + 20);
+				acc0 += *(u32u *)(wp + 24);
+				acc1 += *(u32u *)(wp + 28);
+				wp += 32;
+				ng -= 8;
+			}
+			while (ng >= 2) {
+				acc0 += *(u32u *)(wp + 0);
+				acc1 += *(u32u *)(wp + 4);
+				wp += 8;
+				ng -= 2;
+			}
+			if (ng) {
+				acc0 += *(u32u *)wp;
+				wp += 4;
+			}
+			w = (uint16_t *)wp;
+			acc0 += acc1;
+			sum += (int)((acc0 & 0xffff) + ((acc0 >> 16) & 0xffff) +
+			    ((acc0 >> 32) & 0xffff) + (acc0 >> 48));
 		}
-		mlen += 32;
-		while ((mlen -= 8) >= 0) {
-			sum += w[0]; sum += w[1]; sum += w[2]; sum += w[3];
-			w += 4;
-		}
-		mlen += 8;
 		if (mlen == 0 && byte_swapped == 0)
 			continue;
 		REDUCE;
