@@ -313,21 +313,30 @@ qcuart_close(dev_t dev, int flags, struct proc *p)
 {
 	struct qcuart_softc *sc = qcuart_sc(dev);
 
+	if (sc == NULL)
+		return ENXIO;
 	return ttyclose(&sc->sc_tty, p);
 }
 
 static int
 qcuart_read(dev_t dev, struct uio *uio, int ioflag)
 {
-	return ttread(&qcuart_sc(dev)->sc_tty, uio, ioflag);
+	struct qcuart_softc *sc = qcuart_sc(dev);
+
+	if (sc == NULL)
+		return ENXIO;
+	return ttread(&sc->sc_tty, uio, ioflag);
 }
 
 static int
 qcuart_write(dev_t dev, struct uio *uio, int ioflag)
 {
 	struct qcuart_softc *sc = qcuart_sc(dev);
-	int err = ttwrite(&sc->sc_tty, uio, ioflag);
+	int err;
 
+	if (sc == NULL)
+		return ENXIO;
+	err = ttwrite(&sc->sc_tty, uio, ioflag);
 	qcuart_txfill(sc);
 	return err;
 }
@@ -335,13 +344,21 @@ qcuart_write(dev_t dev, struct uio *uio, int ioflag)
 static int
 qcuart_ioctl(dev_t dev, u_long cmd, void *data, int fflag, struct proc *p)
 {
-	return ttioctl(&qcuart_sc(dev)->sc_tty, cmd, data, fflag, p);
+	struct qcuart_softc *sc = qcuart_sc(dev);
+
+	if (sc == NULL)
+		return ENXIO;
+	return ttioctl(&sc->sc_tty, cmd, data, fflag, p);
 }
 
 static int
 qcuart_poll(dev_t dev, int events, struct proc *p)
 {
-	return ttpoll(&qcuart_sc(dev)->sc_tty, events, p);
+	struct qcuart_softc *sc = qcuart_sc(dev);
+
+	if (sc == NULL)
+		return ENXIO;
+	return ttpoll(&sc->sc_tty, events, p);
 }
 
 static struct tty *
