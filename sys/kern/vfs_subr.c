@@ -21,6 +21,7 @@ vnalloc(enum vtype type, const struct vops *ops, void *data, struct mount *mp)
 	vp->v_data = data;
 	vp->v_mount = mp;
 	vp->v_usecount = 1;
+	LIST_INIT(&vp->v_advlocks);
 	return vp;
 }
 

@@ -12,10 +12,16 @@
 #include <sys/vnode.h>
 #include <sys/syslimits.h>
 #include <sys/fcntl.h>
+#include <sys/sigio.h>
 #include <sys/event.h>
 #include <machine/cpu.h>
 
 #define PIPE_SIZE	16384
+
+/* FIOASYNC/O_ASYNC per direction: readers want SIGIO on data/EOF,
+ * writers on freed space/peer close */
+#define PIPE_ASYNC_R	0x01
+#define PIPE_ASYNC_W	0x02
 
 struct pipe {
 	char		*buf;
@@ -24,7 +30,40 @@ struct pipe {
 	ino_t		 ino;
 	struct timespec	 ctime;
 	struct klist	 klist;		/* kqueue: both ends */
+	u_int		 async;
+	struct sigio_ref	 rsigio,	/* F_SETOWN on the read end */
+			 wsigio;	/* F_SETOWN on the write end */
 };
+
+/* fcntl(2) F_SETOWN/FIOSETOWN target for this descriptor's direction */
+struct sigio_ref *
+pipe_sigio(struct file *fp)
+{
+	struct pipe *pp = fp->f_data;
+
+	return (fp->f_flag & FWRITE) && !(fp->f_flag & FREAD) ?
+	    &pp->wsigio : &pp->rsigio;
+}
+
+void
+pipe_setasync(struct file *fp, int on)
+{
+	struct pipe *pp = fp->f_data;
+	u_int bit = (fp->f_flag & FWRITE) && !(fp->f_flag & FREAD) ?
+	    PIPE_ASYNC_W : PIPE_ASYNC_R;
+
+	if (on)
+		pp->async |= bit;
+	else
+		pp->async &= ~bit;
+}
+
+static void
+pipe_notify(struct pipe *pp, u_int async, struct sigio_ref *sir)
+{
+	if ((pp->async & async) && sir->sir_sigio != NULL)
+		pgsigio(sir, SIGIO, 0);
+}
 
 static ino_t pipe_ino = 1;
 
@@ -54,6 +93,7 @@ pipe_read(struct file *fp, struct uio *uio, int flags)
 	if (got) {
 		wakeup(pp);
 		knote(&pp->klist, 0);
+		pipe_notify(pp, PIPE_ASYNC_W, &pp->wsigio);	/* space freed */
 	}
 	return 0;
 }
@@ -90,6 +130,8 @@ pipe_write(struct file *fp, struct uio *uio, int flags)
 		wakeup(pp);
 		knote(&pp->klist, 0);
 	}
+	if (uio->uio_resid != orig)
+		pipe_notify(pp, PIPE_ASYNC_R, &pp->rsigio);	/* data arrived */
 	return 0;
 }
 
@@ -103,7 +145,14 @@ pipe_ioctl(struct file *fp, u_long cmd, void *data, struct proc *p)
 		*(int *)data = (int)pp->len;
 		return 0;
 	case FIONBIO:
+		return 0;
 	case FIOASYNC:
+		pipe_setasync(fp, *(int *)data);
+		return 0;
+	case FIOSETOWN:
+		return sigio_setown(pipe_sigio(fp), cmd, data);
+	case FIOGETOWN:
+		sigio_getown(pipe_sigio(fp), cmd, data);
 		return 0;
 	}
 	return ENOTTY;
@@ -149,13 +198,23 @@ pipe_close(struct file *fp, struct proc *p)
 {
 	struct pipe *pp = fp->f_data;
 
-	if (fp->f_flag & FREAD)
+	if (fp->f_flag & FREAD) {
 		pp->readers--;
-	if (fp->f_flag & FWRITE)
+		sigio_free(&pp->rsigio);	/* no read end left to own it */
+	}
+	if (fp->f_flag & FWRITE) {
 		pp->writers--;
+		sigio_free(&pp->wsigio);
+	}
 	wakeup(pp);
 	knote(&pp->klist, 0);		/* the other end sees EOF */
+	if (fp->f_flag & FREAD && pp->writers > 0)
+		pipe_notify(pp, PIPE_ASYNC_W, &pp->wsigio);	/* POLLERR */
+	if (fp->f_flag & FWRITE && pp->readers > 0)
+		pipe_notify(pp, PIPE_ASYNC_R, &pp->rsigio);	/* EOF/HUP */
 	if (pp->readers == 0 && pp->writers == 0) {
+		sigio_free(&pp->rsigio);
+		sigio_free(&pp->wsigio);
 		klist_free(&pp->klist);
 		free(pp->buf, M_DEVBUF, PIPE_SIZE);
 		free(pp, M_DEVBUF, sizeof(*pp));
@@ -251,6 +310,8 @@ sys_pipe2(struct proc *p, uint64_t *args, register_t *retval)
 	pp->readers = pp->writers = 1;
 	pp->ino = pipe_ino++;
 	klist_init(&pp->klist, NULL, NULL);	/* giant-locked */
+	sigio_init(&pp->rsigio);
+	sigio_init(&pp->wsigio);
 	vfs_timestamp(&pp->ctime);
 	rf = falloc();
 	wf = falloc();

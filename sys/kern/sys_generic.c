@@ -18,11 +18,74 @@
 #include <sys/limits.h>
 #include <sys/syslimits.h>
 #include <sys/signal.h>
+#include <sys/tty.h>
 #include <machine/cpu.h>
 
 #define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
 
 extern int selchan;
+
+/* async-I/O plumbing owned by the object layer (kern_sigio.c does the rest) */
+struct sigio_ref *pipe_sigio(struct file *);
+void		 pipe_setasync(struct file *, int);
+struct sigio_ref *fifo_sigio(struct vnode *, int fflag);
+void		 fifo_setasync(struct vnode *, int fflag, int on);
+struct tty	*spec_tty(struct vnode *);
+struct sigio_ref *soo_sigio(struct file *);
+void		 soo_fasync(struct file *, int on);
+
+/*
+ * Where F_SETOWN/FIOSETOWN registrations and FIOASYNC/O_ASYNC flags
+ * live for this descriptor: the socket, the pipe direction or fifo
+ * direction, the tty behind a character device, or — for everything
+ * else — the file itself (stored, but no object ever raises SIGIO).
+ */
+static struct sigio_ref *
+sigio_target(struct file *fp)
+{
+	struct vnode *vp;
+	struct tty *tp;
+	struct sigio_ref *sir;
+
+	switch (fp->f_type) {
+	case DTYPE_SOCKET:
+		return soo_sigio(fp);
+	case DTYPE_PIPE:
+		return pipe_sigio(fp);
+	case DTYPE_VNODE:
+		vp = fp->f_data;
+		if (vp->v_type == VFIFO &&
+		    (sir = fifo_sigio(vp, fp->f_flag)) != NULL)
+			return sir;
+		if (vp->v_type == VCHR && (tp = spec_tty(vp)) != NULL)
+			return &tp->t_sigio;
+		break;
+	}
+	return &fp->f_sigio;
+}
+
+static void
+file_setasync(struct file *fp, int on)
+{
+	struct vnode *vp;
+	struct tty *tp;
+
+	switch (fp->f_type) {
+	case DTYPE_SOCKET:
+		soo_fasync(fp, on);
+		break;
+	case DTYPE_PIPE:
+		pipe_setasync(fp, on);
+		break;
+	case DTYPE_VNODE:
+		vp = fp->f_data;
+		if (vp->v_type == VFIFO)
+			fifo_setasync(vp, fp->f_flag, on);
+		else if (vp->v_type == VCHR && (tp = spec_tty(vp)) != NULL)
+			tp->t_async = on;
+		break;
+	}
+}
 
 static int
 dofileio(struct proc *p, int fd, struct iovec *iov, int iovcnt, off_t *offp,
@@ -244,27 +307,45 @@ sys_fcntl(SYSARGS)
 	case F_GETFL:
 		retval[0] = OFLAGS(fp->f_flag);
 		return 0;
-	case F_SETFL:
+	case F_SETFL: {
+		u_int old = fp->f_flag & FASYNC;
+		u_int new;
+
 		fp->f_flag &= ~(FNONBLOCK | FAPPEND | FASYNC);
 		fp->f_flag |= FFLAGS(arg) & (FNONBLOCK | FAPPEND | FASYNC);
+		new = fp->f_flag & FASYNC;
+		if (new != old)
+			file_setasync(fp, new != 0);
 		return 0;
-	case F_GETOWN:
-		retval[0] = 0;
+	}
+	case F_GETOWN: {
+		int own = 0;
+		sigio_getown(sigio_target(fp), cmd, (caddr_t)&own);
+		retval[0] = own;
 		return 0;
-	case F_SETOWN:
-		return 0;
+	}
+	case F_SETOWN: {
+		int pid = (int)arg;
+		return sigio_setown(sigio_target(fp), cmd, (caddr_t)&pid);
+	}
 	case F_GETLK:
 	case F_SETLK:
-	case F_SETLKW:
-		/* advisory locks: single-user box, always granted */
+	case F_SETLKW: {
+		struct flock fl;
+		int err;
+
+		if (fp->f_type != DTYPE_VNODE)
+			return ENOTSUP;
+		if ((err = copyin((void *)arg, &fl, sizeof(fl))) != 0)
+			return err;
 		if (cmd == F_GETLK) {
-			struct flock fl;
-			if ((err = copyin((void *)arg, &fl, sizeof(fl))) != 0)
+			err = posixlock_getlk(p, fp, &fl);
+			if (err)
 				return err;
-			fl.l_type = F_UNLCK;
 			return copyout(&fl, (void *)arg, sizeof(fl));
 		}
-		return 0;
+		return posixlock_advlock(p, fp, cmd, &fl);
+	}
 	case F_ISATTY:
 		if (fp->f_type == DTYPE_VNODE &&
 		    ((struct vnode *)fp->f_data)->v_type == VCHR) {

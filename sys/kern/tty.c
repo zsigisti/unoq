@@ -361,6 +361,8 @@ tty_process_input(struct tty *tp)
 		uart_rxwake();
 	if (moved && tp->t_start)	/* echo went to t_outq */
 		tp->t_start(tp);
+	if (moved && tp->t_async && q_len(&tp->t_canq) > 0)
+		pgsigio(&tp->t_sigio, SIGIO, 0);
 }
 
 static void
@@ -655,10 +657,17 @@ ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
 		*(int *)data = q_len(&tp->t_canq);
 		return 0;
 	case FIONBIO:
-	case FIOASYNC:
 	case TIOCEXCL:
 	case TIOCNXCL:
 	case TIOCDRAIN:
+		return 0;
+	case FIOASYNC:
+		tp->t_async = *(int *)data;
+		return 0;
+	case FIOSETOWN:
+		return sigio_setown(&tp->t_sigio, cmd, data);
+	case FIOGETOWN:
+		sigio_getown(&tp->t_sigio, cmd, data);
 		return 0;
 	case TIOCOUTQ:
 		*(int *)data = tp->t_start ? q_len(&tp->t_outq) : 0;

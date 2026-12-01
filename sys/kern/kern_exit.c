@@ -72,6 +72,7 @@ process_teardown(struct proc *p)
 		panic("init died (status %#x)", pr->ps_xstat);
 	timerclear(&pr->ps_itimer.it_value);
 	pr->ps_alarm_tick = 0;
+	sigio_dispose(&pr->ps_sigio);	/* SIGIO registrations die with it */
 
 	/* session leader: hang up the terminal */
 	if (pr->ps_pgrp && pr->ps_pgrp->pg_session->s_leader == pr) {
