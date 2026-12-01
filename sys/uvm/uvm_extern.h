@@ -50,6 +50,7 @@ int		 uvm_map(struct vmspace *, vaddr_t *va, size_t len, int prot,
 		    int flags, struct vnode *, off_t off, off_t filesz,
 		    int fixed);
 int		 uvm_unmap(struct vmspace *, vaddr_t, vaddr_t);
+int		 uvm_range_free(struct vmspace *, vaddr_t, vaddr_t);
 int		 uvm_protect(struct vmspace *, vaddr_t, vaddr_t, int prot);
 int		 uvm_fault(struct vmspace *, vaddr_t, int write, int exec);
 struct vm_map_entry *uvm_lookup(struct vmspace *, vaddr_t);

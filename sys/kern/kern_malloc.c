@@ -5,6 +5,7 @@
  */
 #include <sys/systm.h>
 #include <sys/malloc.h>
+#include <sys/proc.h>
 #include <sys/lock.h>
 #include <machine/bootinfo.h>
 #include <uvm/uvm_page.h>
@@ -26,6 +27,27 @@ struct freeobj { struct freeobj *next; };
 static struct freeobj	*bucket[MAXSHIFT + 1];
 static struct spinlock	 mlock;
 static size_t		 inuse;
+extern int uvm_freewait;	/* woken when pages may be free again */
+
+/*
+ * Pages for the kernel may use the pagedaemon's reserve, so this is the
+ * plain allocator plus a wait for frees before giving up (M_NOWAIT
+ * callers get one immediate try, as before).
+ */
+static paddr_t
+kmem_pages(int order, int flags)
+{
+	paddr_t pa;
+
+	for (int t = 0; t < 100; t++) {
+		if ((pa = uvm_pages_alloc(order, 0)) != 0)
+			return pa;
+		if ((flags & M_NOWAIT) || !uvm_page_ready())
+			break;
+		tsleep(&uvm_freewait, 0, "kmwait", hz / 10);
+	}
+	return 0;
+}
 
 static int
 order_for(size_t n)
@@ -49,14 +71,23 @@ malloc(size_t size, int type, int flags)
 			s++;
 		spin_lock(&mlock);
 		if (bucket[s] == NULL) {
-			paddr_t pa = uvm_pages_alloc(0, 0);
-			if (pa == 0) {
-				spin_unlock(&mlock);
+			paddr_t npa;
+
+			/* the wait may sleep: don't hold mlock across it */
+			spin_unlock(&mlock);
+			npa = kmem_pages(0, flags);
+			if (npa == 0) {
 				if (flags & M_NOWAIT)
 					return NULL;
 				panic("malloc: out of memory");
 			}
-			char *pg = (char *)PHYS_TO_DMAP(pa);
+			spin_lock(&mlock);
+			/*
+			 * Carve unconditionally: another thread may have
+			 * refilled the bucket while we slept, and extra free
+			 * objects are harmless.
+			 */
+			char *pg = (char *)PHYS_TO_DMAP(npa);
 			for (size_t o = 0; o < PAGE_SIZE; o += 1U << s) {
 				struct freeobj *f = (struct freeobj *)(pg + o);
 				f->next = bucket[s];
@@ -70,7 +101,7 @@ malloc(size_t size, int type, int flags)
 		h->shift = (uint16_t)s;
 	} else {
 		int o = order_for(need);
-		paddr_t pa = uvm_pages_alloc(o, 0);
+		paddr_t pa = kmem_pages(o, flags);
 		if (pa == 0) {
 			if (flags & M_NOWAIT)
 				return NULL;
