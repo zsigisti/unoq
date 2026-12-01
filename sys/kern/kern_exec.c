@@ -139,7 +139,56 @@ struct loadinfo {
 	int	phnum;
 	char	interp[MAXPATHLEN];	/* PT_INTERP, "" if static */
 	vaddr_t	ldbase, ldentry;	/* where the interpreter went */
+	int	linux;			/* Linux binary: use linux_sysent */
 };
+
+static int
+has_substr(const char *s, const char *sub)
+{
+	size_t n = strlen(sub);
+
+	for (; *s; s++)
+		if (strncmp(s, sub, n) == 0)
+			return 1;
+	return 0;
+}
+
+/*
+ * A PT_NOTE segment owned by "GNU" (ABI tag, build-id, property) is a
+ * reliable marker of a Linux-toolchain binary; OpenBSD's own ld never
+ * emits one.
+ */
+static int
+note_is_gnu(struct vnode *vp, Elf64_Phdr *p)
+{
+	char *buf;
+	size_t off = 0;
+	int found = 0;
+
+	if (p->p_filesz < 12 || p->p_filesz > 64 * 1024)
+		return 0;
+	buf = malloc(p->p_filesz, M_TEMP, M_WAITOK);
+	if (vn_rdwr(UIO_READ, vp, buf, p->p_filesz, p->p_offset, NULL) == 0) {
+		while (off + 12 <= p->p_filesz) {
+			uint32_t namesz = *(uint32_t *)(buf + off);
+			uint32_t descsz = *(uint32_t *)(buf + off + 4);
+			uint32_t type = *(uint32_t *)(buf + off + 8);
+			size_t noff = off + 12;
+
+			if (namesz == 0 || noff + namesz > p->p_filesz)
+				break;
+			if (namesz == 4 && memcmp(buf + noff, "GNU", 3) == 0 &&
+			    (type == 1 || type == 3)) {
+				found = 1;
+				break;
+			}
+			off = (noff + namesz + 3) & ~3UL;
+			off = (off + descsz + 3) & ~3UL;
+		}
+	}
+	free(buf, M_TEMP, p->p_filesz);
+	return found;
+}
 
 static int
 elf_load(struct vmspace *vm, struct vnode *vp, Elf64_Ehdr *eh,
@@ -160,6 +209,7 @@ elf_load(struct vmspace *vm, struct vnode *vp, Elf64_Ehdr *eh,
 	li->phdr = 0;
 	li->dataend = 0;
 	li->interp[0] = 0;
+	li->linux = 0;
 	for (int i = 0; i < eh->e_phnum; i++) {
 		if (ph[i].p_type == PT_INTERP) {
 			/* dynamically linked: the path of its ld.so */
@@ -172,10 +222,25 @@ elf_load(struct vmspace *vm, struct vnode *vp, Elf64_Ehdr *eh,
 			    ph[i].p_filesz, ph[i].p_offset, NULL)) != 0)
 				goto out;
 			li->interp[ph[i].p_filesz - 1] = 0;
+			/* /lib/ld-linux-*.so.1, /lib/ld-musl-*.so.1 */
+			if (has_substr(li->interp, "linux") ||
+			    has_substr(li->interp, "musl"))
+				li->linux = 1;
 		}
+		if (ph[i].p_type == PT_NOTE && note_is_gnu(vp, &ph[i]))
+			li->linux = 1;
 		if (ph[i].p_type == PT_PHDR)
 			li->phdr = ph[i].p_vaddr + base;
 	}
+	/*
+	 * Fallback for static binaries with no notes: every binary the
+	 * OpenBSD toolchain produces carries ELFOSABI_OPENBSD, while
+	 * Linux objects are SYSV (0) or GNU/Linux (3).
+	 */
+	if (!li->linux && eh->e_ident[EI_OSABI] != ELFOSABI_OPENBSD &&
+	    (eh->e_ident[EI_OSABI] == ELFOSABI_SYSV ||
+	    eh->e_ident[EI_OSABI] == ELFOSABI_LINUX))
+		li->linux = 1;
 	for (int i = 0; i < eh->e_phnum; i++) {
 		Elf64_Phdr *p = &ph[i];
 		vaddr_t va, end;
@@ -493,6 +558,11 @@ again:
 	p->p_p->ps_textvp = vp;
 	vp = NULL;
 	p->p_p->ps_flags |= PS_EXEC;
+	/* Linux binaries keep the linux_sysent ABI across exec(2) */
+	if (li.linux)
+		p->p_p->ps_flags |= PS_LINUX;
+	else
+		p->p_p->ps_flags &= ~PS_LINUX;
 	p->p_p->ps_kbind_addr = 0;	/* the new ld.so registers again */
 	knote(&p->p_p->ps_klist, NOTE_EXEC);	/* EVFILT_PROC */
 	if (p->p_p->ps_flags & PS_TRACED)	/* the tracer sees the new image */

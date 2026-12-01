@@ -58,7 +58,7 @@ fork1(struct proc *p1, int flags, pid_t *pidp)
 
 	pr2->ps_pid = pid_alloc();
 	pr2->ps_pptr = pr1;
-	pr2->ps_flags = pr1->ps_flags & (PS_CONTROLT | PS_SUGID);
+	pr2->ps_flags = pr1->ps_flags & (PS_CONTROLT | PS_SUGID | PS_LINUX);
 	pr2->ps_ucred = pr1->ps_ucred;
 	crhold(pr2->ps_ucred);
 	pr2->ps_umask = pr1->ps_umask;

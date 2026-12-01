@@ -207,6 +207,7 @@ struct proc {
 #define PS_ZOMBIE	0x00040000	/* dead, waiting for wait4 */
 #define PS_CONTINUED	0x20000000	/* continued, not yet waited for */
 #define PS_STOPPED	0x40000000	/* stopped by a signal */
+#define PS_LINUX	0x00000080	/* Linux binary: linux_sysent ABI */
 
 /* single_thread_set() modes */
 #define SINGLE_UNWIND	0x02		/* others park at the kernel boundary */
