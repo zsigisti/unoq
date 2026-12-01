@@ -26,6 +26,7 @@ static struct spinlock	 pglock;
 
 static struct { paddr_t pa; size_t len; } reserved[64];
 static int nreserved;
+extern int uvm_freewait;	/* woken when pages may be free again */
 
 void
 uvm_reserve(paddr_t pa, size_t len)
@@ -201,11 +202,22 @@ uvm_pages_alloc(int order, int flags)
 paddr_t
 uvm_page_alloc_pa(int flags)
 {
-	paddr_t pa = uvm_pages_alloc(0, flags);
+	paddr_t pa;
 
-	if (pa == 0)
-		panic("out of physical memory");
-	return pa;
+	/*
+	 * Kernel allocations may dip into the pagedaemon's reserve, so this
+	 * is the plain allocator plus a wait for frees (exit, munmap, the
+	 * pagedaemon) before giving up.  Before the allocator is ready
+	 * (boot) it panics on the spot, as before.
+	 */
+	for (int t = 0; t < 100; t++) {
+		if ((pa = uvm_pages_alloc(0, flags)) != 0)
+			return pa;
+		if (!ready)
+			break;
+		tsleep(&uvm_freewait, 0, "pwait", hz / 10);
+	}
+	panic("out of physical memory");
 }
 
 void
