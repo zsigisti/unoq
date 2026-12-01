@@ -38,6 +38,10 @@ apply_node(int node)
 	if (len <= 0 || OF_getprop(node, "function", func, sizeof(func)) <= 0)
 		return;
 	func[sizeof(func) - 1] = 0;
+	/* OF_getprop reports the full property length; a truncated copy
+	 * must not be walked past the buffer */
+	len = MIN(len, (int)sizeof(pins));
+	pins[sizeof(pins) - 1] = 0;
 	drv = OF_getpropint(node, "drive-strength", 2);
 	if (OF_getproplen(node, "bias-pull-up") >= 0)
 		pull = 3;
@@ -85,6 +89,7 @@ qctlmm_apply_pinctrl(int node, const char *state)
 		char *p = names;
 
 		names[sizeof(names) - 1] = 0;
+		len = MIN(len, (int)sizeof(names));
 		while (p < names + len && strcmp(p, state) != 0) {
 			p += strlen(p) + 1;
 			idx++;
