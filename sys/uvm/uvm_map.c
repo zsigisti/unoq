@@ -383,7 +383,8 @@ uvmspace_fork(struct vmspace *old)
 				paddr_t pa;
 				if (!pmap_extract(old->vm_pmap, va, &pa)) {
 					uvm_fault(old, va, 0, 0);
-					pmap_extract(old->vm_pmap, va, &pa);
+					if (!pmap_extract(old->vm_pmap, va, &pa))
+						continue;	/* fault failed: leave hole */
 				}
 				pa = trunc_page(pa);
 				uvm_page_ref(pa);
