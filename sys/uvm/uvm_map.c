@@ -139,8 +139,8 @@ uvm_unmap(struct vmspace *vm, vaddr_t s, vaddr_t e)
 	return 0;
 }
 
-static int
-range_free(struct vmspace *vm, vaddr_t s, vaddr_t e)
+int
+uvm_range_free(struct vmspace *vm, vaddr_t s, vaddr_t e)
 {
 	struct vm_map_entry *ent;
 
@@ -165,7 +165,8 @@ find_space(struct vmspace *vm, vaddr_t hint, size_t len)
 			break;
 		va = ent->e_end;
 	}
-	if (va + len > USRSTACK - MAXSSIZ)
+	/* subtraction form: va + len may wrap for a huge hint */
+	if (len > USRSTACK - MAXSSIZ || va > USRSTACK - MAXSSIZ - len)
 		return 0;
 	return va;
 }
@@ -186,7 +187,7 @@ uvm_map(struct vmspace *vm, vaddr_t *vap, size_t len, int prot, int flags,
 		if ((va & PAGE_MASK) || va < VM_MIN_ADDRESS ||
 		    va + len > VM_MAXUSER_ADDRESS || va + len < va)
 			return EINVAL;
-		if (!range_free(vm, va, va + len) &&
+		if (!uvm_range_free(vm, va, va + len) &&
 		    (err = uvm_unmap(vm, va, va + len)) != 0)
 			return err;
 	} else {
@@ -223,6 +224,11 @@ uvm_protect(struct vmspace *vm, vaddr_t s, vaddr_t e, int prot)
 
 	s = trunc_page(s);
 	e = round_page(e);
+	/* check before clipping: a failure must not half-apply */
+	TAILQ_FOREACH(ent, &vm->vm_entries, e_list)
+		if (ent->e_end > s && ent->e_start < e &&
+		    (ent->e_flags & ME_IMMUTABLE))
+			return EPERM;
 	vm->vm_gen++;
 	clip(vm, s);
 	clip(vm, e);
@@ -231,8 +237,6 @@ uvm_protect(struct vmspace *vm, vaddr_t s, vaddr_t e, int prot)
 			break;
 		if (ent->e_end <= s)
 			continue;
-		if (ent->e_flags & ME_IMMUTABLE)
-			return EPERM;
 		ent->e_prot = prot;
 		/* re-enter resident pages with the new protection */
 		for (vaddr_t va = ent->e_start; va < ent->e_end;
@@ -242,8 +246,13 @@ uvm_protect(struct vmspace *vm, vaddr_t s, vaddr_t e, int prot)
 				continue;
 			paddr_t pa = *pte & ATTR_ADDR_MASK;
 			int cow = (*pte & ATTR_SW_COW) != 0;
+			/*
+			 * Keep the COW mark however prot changes: dropping it
+			 * for a read-only prot would let a later write-protect
+			 * expose the still-shared page as writable.
+			 */
 			pmap_enter(vm->vm_pmap, va, pa, prot,
-			    cow && (prot & PROT_WRITE) ? PMAP_COW : 0);
+			    cow ? PMAP_COW : 0);
 		}
 	}
 	return 0;
@@ -312,10 +321,18 @@ uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
 		return 0;
 	}
 
+	/*
+	 * The waits below drop the giant lock: another thread may unmap or
+	 * remap this range meanwhile, freeing e.  vm_gen is sampled before
+	 * the first sleep and rechecked after it (and again after the file
+	 * read), so a stale entry is never used.
+	 */
+	u_int gen = vm->vm_gen;
 	if ((npa = uvm_page_alloc_wait(UVM_ZERO)) == 0)
 		return ENOMEM;
 	pte = pmap_pte_raw(vm->vm_pmap, va);
-	if (pte && ((*pte & 1) || IS_SWP(*pte))) {	/* raced while we waited */
+	if (vm->vm_gen != gen ||
+	    (pte && ((*pte & 1) || IS_SWP(*pte)))) {	/* raced while we waited */
 		uvm_page_free_pa(npa);
 		return 0;
 	}
@@ -325,7 +342,6 @@ uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
 			size_t n = MIN((off_t)PAGE_SIZE, e->e_filesz - rel);
 			size_t resid;
 			struct vnode *vp = e->e_vp;
-			u_int gen = vm->vm_gen;
 			int err;
 
 			vref(vp);

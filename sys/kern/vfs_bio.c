@@ -77,7 +77,13 @@ getnewbuf(size_t size)
 	struct buf *bp;
 
 	for (;;) {
-		if (nbufs < MAXBUFS || TAILQ_EMPTY(&freelist)) {
+		/*
+		 * Reuse a released buffer whenever there is one: its b_data
+		 * page stays allocated, so allocating a fresh buf per I/O
+		 * (as long as nbufs < MAXBUFS) leaks a page per transfer —
+		 * enough to OOM the kernel during heavy swap I/O.
+		 */
+		if (TAILQ_EMPTY(&freelist)) {
 			bp = malloc(sizeof(*bp), M_DEVBUF, M_WAITOK | M_ZERO);
 			nbufs++;
 			bp->b_flags = B_BUSY | B_INVAL;
