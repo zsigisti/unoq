@@ -72,6 +72,24 @@ first within each section.
   high speed after 15 s. The ANX7625's on-chip firmware is not loaded, so nothing
   switches its Type-C crossbar onto the SoC's SS lane; its registers are
   undocumented. Treated as blocked.
+  Exhaustive 2026-12-01 session: OCM never loads (FLASH_LOAD_STA bit7
+  stays 0) across a 5 s no-reset wait, 8 GPIO power cycles (both
+  XTAL_FRQ_SEL settings 27 MHz/19.2 MHz, vendor and coreboot-slow
+  timings, R_BOOT_RETRY kick). Flash-read and JEDEC-ID requests never
+  set FLASH_DONE and return constant garbage, so the flash engine is
+  dead without the OCM — the SPI flash contents cannot be verified.
+  Schematic (ABX00162): ANX7625 rails are PMIC L11 (1.0 V)/L15
+  (1.8 V)/fixed 3.0 V, always-on, plus AVDD1P8V from a TPS7A2030 LDO
+  fed by USB_VBUS_IN (VBUS is present: the USB2 gadget enumerates).
+  Stock Arduino kernel has no anx7625 driver, so OCM state on stock
+  was never exercised either. GPIO44/45/46 = RESET_N/POWER_EN/
+  CABLE_DET confirmed against the schematic GPIO table. Conclusion:
+  the chip's boot ROM never loads its OCM — most likely a blank or
+  unprogrammable SPI flash (firmware is NDA, not in the kernel tree);
+  remaining suspects are a missing rail (AVDD1P8V needs VBUS +
+  MUX_LDO_EN) or a dead crystal/flash, all needing a multimeter or
+  the NDA datasheet to confirm. USB2 (HS NCM ~29/42 MiB/s) unaffected:
+  D+/D- do not pass through the ANX crossbar.
 - Windows 11 (Tiny11 in QEMU, board passed through, 2026-11-21): UsbNcm
   and the COM port bind with no driver install (Microsoft OS descriptor,
   compatible ID WINNCM); ping, 20 MiB TCP each way with matching hashes.
