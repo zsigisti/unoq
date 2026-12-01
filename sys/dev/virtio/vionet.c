@@ -405,6 +405,8 @@ vionet_attach(struct device *self, struct fdt_attach_args *fa)
 	KERNEL_UNLOCK();
 
 	irq = fdt_intr_decode(fa->fa_node, 0, &type);
+	/* QEMU drives the line from isr!=0: level, whatever the DT says */
+	type = IST_LEVEL;
 	if (irq < 0 || intr_establish(irq, type, vionet_intr, sc,
 	    ifp->if_xname) == NULL) {
 		printf("vionet: no interrupt\n");
