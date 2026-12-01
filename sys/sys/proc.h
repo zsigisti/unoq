@@ -13,6 +13,7 @@
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/mutex.h>
+#include <sys/sigio.h>
 #include <sys/event.h>
 #include <machine/frame.h>
 #include <machine/pcb.h>
@@ -46,6 +47,7 @@ struct pgrp {
 	struct session		*pg_session;
 	pid_t			pg_id;
 	int			pg_jobc;
+	struct sigiolst		pg_sigiolist;	/* SIGIO registrations */
 };
 
 struct sigacts {
@@ -114,6 +116,7 @@ struct process {
 
 	/* wave1-net: per-process network state */
 	u_int			ps_rtableid;	/* setrtable(2) */
+	struct sigiolst		ps_sigio;	/* SIGIO registrations */
 
 	/* kqueue (kern_event.c): EVFILT_PROC knotes and exit status */
 	struct mutex		ps_mtx;

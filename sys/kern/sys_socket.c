@@ -135,6 +135,33 @@ soo_write(struct file *fp, struct uio *uio, int fflags)
 	return (sosend(so, NULL, uio, NULL, NULL, flags));
 }
 
+/* fcntl(2) F_SETOWN/F_GETOWN on a socket fd lands on so_sigio */
+struct sigio_ref *
+soo_sigio(struct file *fp)
+{
+	return &((struct socket *)fp->f_data)->so_sigio;
+}
+
+/* FIOASYNC ioctl and fcntl(2) O_ASYNC both land here: SB_ASYNC makes
+ * sowakeup() raise SIGIO through so_sigio. */
+void
+soo_fasync(struct file *fp, int on)
+{
+	struct socket *so = (struct socket *)fp->f_data;
+
+	mtx_enter(&so->so_rcv.sb_mtx);
+	mtx_enter(&so->so_snd.sb_mtx);
+	if (on) {
+		so->so_rcv.sb_flags |= SB_ASYNC;
+		so->so_snd.sb_flags |= SB_ASYNC;
+	} else {
+		so->so_rcv.sb_flags &= ~SB_ASYNC;
+		so->so_snd.sb_flags &= ~SB_ASYNC;
+	}
+	mtx_leave(&so->so_snd.sb_mtx);
+	mtx_leave(&so->so_rcv.sb_mtx);
+}
+
 int
 soo_ioctl(struct file *fp, u_long cmd, void *data, struct proc *p)
 {
@@ -143,17 +170,7 @@ soo_ioctl(struct file *fp, u_long cmd, void *data, struct proc *p)
 	switch (cmd) {
 
 	case FIOASYNC:
-		mtx_enter(&so->so_rcv.sb_mtx);
-		mtx_enter(&so->so_snd.sb_mtx);
-		if (*(int *)data) {
-			so->so_rcv.sb_flags |= SB_ASYNC;
-			so->so_snd.sb_flags |= SB_ASYNC;
-		} else {
-			so->so_rcv.sb_flags &= ~SB_ASYNC;
-			so->so_snd.sb_flags &= ~SB_ASYNC;
-		}
-		mtx_leave(&so->so_snd.sb_mtx);
-		mtx_leave(&so->so_rcv.sb_mtx);
+		soo_fasync(fp, *(int *)data);
 		break;
 
 	case FIONBIO:		/* unoq: sys_ioctl() already set FNONBLOCK */
