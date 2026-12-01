@@ -71,6 +71,9 @@ sys_mmap(SYSARGS)
 	}
 	if (flags & MAP_STACK)
 		me |= ME_STACK;
+	if ((flags & MAP_FIXED) && (flags & __MAP_NOREPLACE) &&
+	    !uvm_range_free(p->p_vmspace, addr, addr + round_page(len)))
+		return EEXIST;
 	err = uvm_map(p->p_vmspace, &addr, len, prot, me, vp, pos, filesz,
 	    (flags & MAP_FIXED) != 0);
 	if (err)
@@ -154,8 +157,10 @@ sys_obreak(SYSARGS)
 		if ((err = uvm_map(vm, &va, nend - oend, PROT_READ | PROT_WRITE,
 		    0, NULL, 0, 0, 1)) != 0)
 			return err;
-	} else if (nend < oend)
-		uvm_unmap(vm, nend, oend);
+	} else if (nend < oend) {
+		if ((err = uvm_unmap(vm, nend, oend)) != 0)
+			return err;
+	}
 	vm->vm_dend = nend;
 	return 0;
 }
