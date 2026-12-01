@@ -78,18 +78,22 @@ first within each section.
   timings, R_BOOT_RETRY kick). Flash-read and JEDEC-ID requests never
   set FLASH_DONE and return constant garbage, so the flash engine is
   dead without the OCM — the SPI flash contents cannot be verified.
-  Schematic (ABX00162): ANX7625 rails are PMIC L11 (1.0 V)/L15
-  (1.8 V)/fixed 3.0 V, always-on, plus AVDD1P8V from a TPS7A2030 LDO
-  fed by USB_VBUS_IN (VBUS is present: the USB2 gadget enumerates).
+  Schematic (ABX00162): ANX7625 digital rails are PMIC L11 (1.0 V) /
+  L15 (1.8 V) / fixed 3.0 V, always-on; AVDD1P8V is strapped via 0R
+  links to VREG_L15A_1P8V (always-on), and the TPS7A2030 LDO (U3004)
+  is a fixed 3.0 V part feeding AVDD3P0V (MIPI/DP analog), gated by
+  MUX_LDO_EN — not an OCM supply. The OCM firmware lives in the
+  ANX7625's internal flash (no external SPI NOR on the board).
   Stock Arduino kernel has no anx7625 driver, so OCM state on stock
   was never exercised either. GPIO44/45/46 = RESET_N/POWER_EN/
   CABLE_DET confirmed against the schematic GPIO table. Conclusion:
   the chip's boot ROM never loads its OCM — most likely a blank or
-  unprogrammable SPI flash (firmware is NDA, not in the kernel tree);
-  remaining suspects are a missing rail (AVDD1P8V needs VBUS +
-  MUX_LDO_EN) or a dead crystal/flash, all needing a multimeter or
-  the NDA datasheet to confirm. USB2 (HS NCM ~29/42 MiB/s) unaffected:
-  D+/D- do not pass through the ANX crossbar.
+  unprogrammable internal flash (firmware is NDA, not in the kernel
+  tree); remaining suspects are a dead 27 MHz crystal or an
+  undocumented power/clock condition. The crossbar may still be
+  drivable without OCM via TCPC_SWITCH_0/1 (0xB4/0xB5 on I2C 0x58) —
+  being tested. USB2 (HS NCM ~29/42 MiB/s) unaffected: D+/D- do not
+  pass through the ANX crossbar.
 - Windows 11 (Tiny11 in QEMU, board passed through, 2026-11-21): UsbNcm
   and the COM port bind with no driver install (Microsoft OS descriptor,
   compatible ID WINNCM); ping, 20 MiB TCP each way with matching hashes.
