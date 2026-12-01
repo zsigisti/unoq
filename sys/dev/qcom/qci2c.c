@@ -197,6 +197,13 @@ i2c_scan(void)
 #define NEW_CC_STATUS	0x46
 #define XTAL_FRQ_SEL	0x3f
 #define  XTAL_FRQ_27M	(4 << 5)	/* Y3001 is 27 MHz */
+#define  XTAL_FRQ_19M2	0		/* try the other xtal too */
+#define R_BOOT_RETRY	0x00
+#define R_RAM_ADDR_H	0x01
+#define R_RAM_LEN_H	0x03
+#define R_FLASH_RW_CTRL 0x33
+#define  FLASH_READ	(1 << 1)
+#define  RDID_READ_EN	(1 << 4)
 #define ANX_TX_P0	(0x70 >> 1)
 #define ANX_TX_P1	(0x7a >> 1)
 #define ANX_RX_P1	(0x84 >> 1)
@@ -258,31 +265,70 @@ anx7625_ocm_wait(int ms)
 	return ld;
 }
 
-/* vendor anx7625_power_on_init: up to 5 tries of power on, crystal
- * select, wait for the OCM to have loaded its firmware from flash */
 static void
-anx7625_power_cycle(void)
+anx7625_dump_boot_regs(const char *tag)
+{
+	printf("anx7625: %s r00(retry) %#x r01 %#x r03(lenH) %#x "
+	    "sta05 %#x xtal %#x\n", tag,
+	    anx_rd(ANX_RX_P0, R_BOOT_RETRY), anx_rd(ANX_RX_P0, R_RAM_ADDR_H),
+	    anx_rd(ANX_RX_P0, R_RAM_LEN_H), anx_rd(ANX_RX_P0, FLASH_LOAD_STA),
+	    anx_rd(ANX_RX_P0, XTAL_FRQ_SEL));
+}
+
+/* one power-on attempt at the given xtal setting; returns load status.
+ * `slow` gives the rails a coreboot-like settle (PWREN, 100 ms, then
+ * reset release) instead of the snappy vendor timing. */
+static int
+anx7625_power_try(uint8_t xtal, int wait_ms, int slow)
 {
 	int ld;
 
+	qctlmm_gpio_out(ANX_GPIO_RESET_N, 0);
+	delay(1100);
+	qctlmm_gpio_out(ANX_GPIO_POWER_EN, 0);
+	delay(slow ? 100000 : 50000);
+	qctlmm_gpio_out(ANX_GPIO_POWER_EN, 1);
+	delay(slow ? 100100 : 20100);
+	qctlmm_gpio_out(ANX_GPIO_RESET_N, 1);
+	delay(slow ? 50100 : 10100);
+	anx_last = -1;
+	(void)anx_wr(ANX_RX_P0, XTAL_FRQ_SEL, xtal);
+	/* a boot-retry kick, as the vendor flow does for key loads */
+	(void)anx_wr(ANX_RX_P0, R_BOOT_RETRY, 0x00);
+	ld = anx7625_ocm_wait(wait_ms);
+	printf("anx7625: power-on xtal %#x%s: load status %#x\n", xtal,
+	    slow ? " slow" : "", ld);
+	return ld;
+}
+
+/* vendor anx7625_power_on_init: up to 5 tries of power on, crystal
+ * select, wait for the OCM to have loaded its firmware from flash.
+ * Debug ("anxreset"): much longer waits, both xtal settings, a slow
+ * no-reset wait first, and a register dump per try. */
+static void
+anx7625_power_cycle(void)
+{
+	static const uint8_t xtals[] = { XTAL_FRQ_27M, XTAL_FRQ_19M2 };
+	int ld;
+
 	ld = anx_wr(ANX_RX_P0, XTAL_FRQ_SEL, XTAL_FRQ_27M);
-	ld = anx7625_ocm_wait(50);
-	printf("anx7625: crystal set without reset: load status %#x\n", ld);
+	anx7625_dump_boot_regs("at boot");
+	/* maybe it just needs time: no reset at all, 5 s */
+	ld = anx7625_ocm_wait(5000);
+	printf("anx7625: slow wait, no reset: load status %#x\n", ld);
 	if (ld >= 0 && (ld & 0x80))
 		return;
-	for (int t = 0; t < 5; t++) {
-		qctlmm_gpio_out(ANX_GPIO_RESET_N, 0);
-		delay(1100);
-		qctlmm_gpio_out(ANX_GPIO_POWER_EN, 0);
-		delay(20000);
-		qctlmm_gpio_out(ANX_GPIO_POWER_EN, 1);
-		delay(10100);
-		qctlmm_gpio_out(ANX_GPIO_RESET_N, 1);
-		delay(10100);
-		anx_last = -1;
-		(void)anx_wr(ANX_RX_P0, XTAL_FRQ_SEL, XTAL_FRQ_27M);
-		ld = anx7625_ocm_wait(500);
-		printf("anx7625: power-on try %d: load status %#x\n", t, ld);
+	for (unsigned x = 0; x < nitems(xtals); x++)
+		for (int t = 0; t < 3; t++) {
+			ld = anx7625_power_try(xtals[x], 2000, 0);
+			anx7625_dump_boot_regs("after try");
+			if (ld >= 0 && (ld & 0x80))
+				return;
+		}
+	/* last resort: coreboot-style slow power-on, 27 MHz only */
+	for (int t = 0; t < 2; t++) {
+		ld = anx7625_power_try(XTAL_FRQ_27M, 3000, 1);
+		anx7625_dump_boot_regs("after slow");
 		if (ld >= 0 && (ld & 0x80))
 			return;
 	}
@@ -312,6 +358,26 @@ anx7625_flash_dump(uint16_t fa)
 		n += snprintf(line + n, sizeof(line) - n, "%s%02x",
 		    i % 8 ? "" : " ", anx_rd(ANX_RX_P0, 0x60 + i) & 0xff);
 	printf("%s\n", line);
+}
+
+/* JEDEC ID read, if the flash controller groks RDID_READ_EN */
+static void
+anx7625_flash_rdid(void)
+{
+	int st;
+
+	anx_wr(ANX_RX_P0, R_FLASH_RW_CTRL, RDID_READ_EN);
+	for (int i = 0; i < 150; i++) {
+		st = anx_rd(ANX_RX_P0, FLASH_LOAD_STA);
+		if (st >= 0 && (st & 0x80))
+			break;
+		delay(2000);
+	}
+	printf("anx7625: flash rdid (st %#x, ctrl %#x):",
+	    st, anx_rd(ANX_RX_P0, R_FLASH_RW_CTRL));
+	for (int i = 0; i < 4; i++)
+		printf(" %02x", anx_rd(ANX_RX_P0, 0x60 + i) & 0xff);
+	printf("\n");
 }
 
 static void
@@ -424,6 +490,7 @@ qci2c_attach(struct device *self, struct fdt_attach_args *fa)
 		    0x8000, 0x91a0 };
 		for (unsigned i = 0; i < nitems(at); i++)
 			anx7625_flash_dump(at[i]);
+		anx7625_flash_rdid();
 	}
 	anx7625_report();
 	if (cmdline_get("anxreset")) {
