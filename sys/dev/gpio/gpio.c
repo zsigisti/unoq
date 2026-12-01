@@ -320,7 +320,7 @@ gpio_ioctl(struct gpio_softc *sc, u_long cmd, caddr_t data, int flag)
 				nm = malloc(sizeof(*nm), M_DEVBUF, M_WAITOK);
 				strlcpy(nm->gp_name, set->gp_name2,
 				    sizeof(nm->gp_name));
-				nm->gp_pin = set->gp_pin;
+				nm->gp_pin = pin;	/* resolved, not gp_pin */
 				LIST_INSERT_HEAD(&sc->sc_names, nm, gp_next);
 			}
 		}
