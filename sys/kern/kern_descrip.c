@@ -18,6 +18,7 @@ falloc(void)
 	struct proc *p = curproc;
 
 	fp->f_count = 1;
+	sigio_init(&fp->f_sigio);
 	mtx_init(&fp->f_mtx, IPL_MPFLOOR);
 	if (p != NULL && p->p_ucred != NULL) {
 		fp->f_cred = p->p_ucred;
@@ -44,6 +45,7 @@ frele(struct file *fp, struct proc *p)
 	if (fp->f_ops && fp->f_ops->fo_close)
 		err = fp->f_ops->fo_close(fp, p);
 	flock_forget(fp);
+	sigio_free(&fp->f_sigio);
 	LIST_REMOVE(fp, f_list);
 	numfiles--;
 	if (fp->f_cred != NULL)
@@ -114,6 +116,8 @@ fdfree(struct filedesc *fdp, struct proc *p)
 			/* knotes on this fd in our kqueues go first */
 			if (p != NULL && p->p_p->ps_fd == fdp)
 				knote_fdclose(p, i);
+			if (p != NULL)
+				file_locks_revoke(fdp->fd_ofiles[i], p);
 			frele(fdp->fd_ofiles[i], p);
 		}
 	free(fdp->fd_ofiles, M_DEVBUF, 0);
@@ -242,6 +246,7 @@ fdclose(struct proc *p, int fd)
 	fdp->fd_ofiles[fd] = NULL;
 	fdp->fd_ofileflags[fd] = 0;
 	knote_fdclose(p, fd);	/* kqueue: drop knotes watching this fd */
+	file_locks_revoke(fp, p);	/* POSIX: any close drops the file's locks */
 	while (fdp->fd_lastfile >= 0 && fdp->fd_ofiles[fdp->fd_lastfile] == NULL)
 		fdp->fd_lastfile--;
 	return frele(fp, p);

@@ -17,9 +17,14 @@
 #include <sys/signal.h>
 #include <sys/syslimits.h>
 #include <sys/fcntl.h>
+#include <sys/sigio.h>
 #include <machine/cpu.h>
 
 #define FIFO_SIZE	16384
+
+/* FIOASYNC/O_ASYNC per direction, like pipes */
+#define FI_ASYNC_R	0x01
+#define FI_ASYNC_W	0x02
 
 struct fifoinfo {
 	char		*fi_buf;
@@ -28,7 +33,44 @@ struct fifoinfo {
 	u_int		 fi_rgen, fi_wgen;	/* bumped on each open, so a
 						   sleeper sees a peer that
 						   came and went */
+	u_int		 fi_async;
+	struct sigio_ref	 fi_rsigio,	/* F_SETOWN on a read fd */
+				 fi_wsigio;	/* F_SETOWN on a write fd */
 };
+
+/* fcntl(2) F_SETOWN/FIOSETOWN target for this descriptor's direction */
+struct sigio_ref *
+fifo_sigio(struct vnode *vp, int fflag)
+{
+	struct fifoinfo *fi = vp->v_fifoinfo;
+
+	if (fi == NULL)
+		return NULL;
+	return (fflag & FWRITE) && !(fflag & FREAD) ?
+	    &fi->fi_wsigio : &fi->fi_rsigio;
+}
+
+void
+fifo_setasync(struct vnode *vp, int fflag, int on)
+{
+	struct fifoinfo *fi = vp->v_fifoinfo;
+	u_int bit;
+
+	if (fi == NULL)
+		return;
+	bit = (fflag & FWRITE) && !(fflag & FREAD) ? FI_ASYNC_W : FI_ASYNC_R;
+	if (on)
+		fi->fi_async |= bit;
+	else
+		fi->fi_async &= ~bit;
+}
+
+static void
+fifo_notify(struct fifoinfo *fi, u_int async, struct sigio_ref *sir)
+{
+	if ((fi->fi_async & async) && sir->sir_sigio != NULL)
+		pgsigio(sir, SIGIO, 0);
+}
 
 static struct fifoinfo *
 fifo_get(struct vnode *vp)
@@ -45,6 +87,8 @@ fifo_get(struct vnode *vp)
 			return vp->v_fifoinfo;
 		}
 		vp->v_fifoinfo = fi;
+		sigio_init(&fi->fi_rsigio);
+		sigio_init(&fi->fi_wsigio);
 	}
 	return fi;
 }
@@ -56,6 +100,8 @@ fifo_put(struct vnode *vp)
 
 	if (fi && fi->fi_readers == 0 && fi->fi_writers == 0) {
 		vp->v_fifoinfo = NULL;
+		sigio_free(&fi->fi_rsigio);
+		sigio_free(&fi->fi_wsigio);
 		free(fi->fi_buf, M_DEVBUF, FIFO_SIZE);
 		free(fi, M_DEVBUF, sizeof(*fi));
 	}
@@ -122,10 +168,20 @@ fifo_close(struct vnode *vp, int fflag, struct proc *p)
 
 	if (fi == NULL)
 		return 0;
-	if (fflag & FREAD)
+	if (fflag & FREAD) {
 		fi->fi_readers--;
-	if (fflag & FWRITE)
+		if (fi->fi_readers == 0)
+			sigio_free(&fi->fi_rsigio);
+		/* writers see POLLERR */
+		fifo_notify(fi, FI_ASYNC_W, &fi->fi_wsigio);
+	}
+	if (fflag & FWRITE) {
 		fi->fi_writers--;
+		if (fi->fi_writers == 0)
+			sigio_free(&fi->fi_wsigio);
+		/* readers see EOF */
+		fifo_notify(fi, FI_ASYNC_R, &fi->fi_rsigio);
+	}
 	wakeup(fi);
 	VN_KNOTE(vp, 0);
 	fifo_put(vp);
@@ -161,9 +217,11 @@ fifo_read(struct vnode *vp, struct uio *uio, int ioflag)
 	}
 	if (fi->fi_len == 0)
 		fi->fi_head = 0;
-	if (got)
+	if (got) {
 		wakeup(fi);
-		VN_KNOTE(vp, 0);
+		fifo_notify(fi, FI_ASYNC_W, &fi->fi_wsigio);	/* space freed */
+	}
+	VN_KNOTE(vp, 0);
 	return 0;
 }
 
@@ -204,6 +262,8 @@ fifo_write(struct vnode *vp, struct uio *uio, int ioflag)
 		wakeup(fi);
 		VN_KNOTE(vp, 0);
 	}
+	if (uio->uio_resid != orig)
+		fifo_notify(fi, FI_ASYNC_R, &fi->fi_rsigio);	/* data arrived */
 	return 0;
 }
 
@@ -229,7 +289,7 @@ fifo_poll(struct vnode *vp, int fflag, int events, struct proc *p)
 }
 
 int
-fifo_ioctl(struct vnode *vp, u_long cmd, void *data)
+fifo_ioctl(struct vnode *vp, u_long cmd, void *data, int fflag)
 {
 	struct fifoinfo *fi = vp->v_fifoinfo;
 
@@ -238,8 +298,26 @@ fifo_ioctl(struct vnode *vp, u_long cmd, void *data)
 		*(int *)data = fi ? (int)fi->fi_len : 0;
 		return 0;
 	case FIONBIO:
-	case FIOASYNC:
 		return 0;
+	case FIOASYNC:
+		fifo_setasync(vp, fflag, *(int *)data);
+		return 0;
+	case FIOSETOWN: {
+		struct sigio_ref *sir = fifo_sigio(vp, fflag);
+
+		if (sir == NULL)
+			return ENOTTY;
+		return sigio_setown(sir, cmd, data);
+	}
+	case FIOGETOWN: {
+		struct sigio_ref *sir = fifo_sigio(vp, fflag);
+
+		if (sir != NULL)
+			sigio_getown(sir, cmd, data);
+		else
+			*(int *)data = 0;
+		return 0;
+	}
 	}
 	return ENOTTY;
 }

@@ -90,6 +90,7 @@ process_alloc(void)
 	struct process *pr = malloc(sizeof(*pr), M_DEVBUF, M_WAITOK | M_ZERO);
 
 	LIST_INIT(&pr->ps_children);
+	LIST_INIT(&pr->ps_sigio);
 	TAILQ_INIT(&pr->ps_threads);
 	mtx_init(&pr->ps_mtx, IPL_HIGH);
 	klist_init_mutex(&pr->ps_klist, &pr->ps_mtx);	/* EVFILT_PROC */
@@ -216,6 +217,7 @@ suser(struct proc *p)
 static void
 pgdelete(struct pgrp *pg)
 {
+	sigio_dispose(&pg->pg_sigiolist);	/* SIGIO registrations die with it */
 	if (pg->pg_session->s_ttyp && pg->pg_session->s_ttyp->t_pgrp == pg)
 		pg->pg_session->s_ttyp->t_pgrp = NULL;
 	LIST_REMOVE(pg, pg_hash);
@@ -289,6 +291,7 @@ enterpgrp(struct process *pr, pid_t pgid, int mksess)
 	if (pg == NULL) {
 		pg = malloc(sizeof(*pg), M_DEVBUF, M_WAITOK | M_ZERO);
 		LIST_INIT(&pg->pg_members);
+		LIST_INIT(&pg->pg_sigiolist);
 		pg->pg_id = pgid;
 		if (mksess) {
 			struct session *s = malloc(sizeof(*s), M_DEVBUF,

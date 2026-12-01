@@ -127,6 +127,14 @@ extra_swaptest() {
 extra_flocktest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/flocktest tests/flock/flocktest.c
 }
+# fcntl(2) POSIX record locks (tests/fcntl)
+extra_fcntltest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/fcntltest tests/fcntl/fcntltest.c
+}
+# SIGIO/F_SETOWN/FIOASYNC delivery (tests/sigio)
+extra_sigiotest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/sigiotest tests/sigio/sigiotest.c
+}
 # raw /dev/rvdX I/O: unaligned writes and end-of-partition reads (tests/disk)
 extra_rawtest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/rawtest tests/disk/rawtest.c

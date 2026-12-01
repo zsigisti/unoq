@@ -531,34 +531,7 @@ cond_signal_handler(void *arg)
 
 /* klist / knote: sys/kern/kern_event.c (OpenBSD's, imported) */
 
-/* ---- SIGIO (F_SETOWN/FIOASYNC delivery): not implemented yet ---- */
-void
-sigio_free(struct sigio_ref *sir)
-{
-}
-
-void
-sigio_copy(struct sigio_ref *dst, struct sigio_ref *src)
-{
-	sigio_init(dst);
-}
-
-void
-sigio_getown(struct sigio_ref *sir, u_long cmd, caddr_t data)
-{
-	*(int *)data = 0;
-}
-
-int
-sigio_setown(struct sigio_ref *sir, u_long cmd, caddr_t data)
-{
-	return 0;
-}
-
-void
-pgsigio(struct sigio_ref *sir, int sig, int checkctty)
-{
-}
+/* ---- SIGIO (F_SETOWN/FIOASYNC delivery): kern_sigio.c ---- */
 
 /* ---- TCP debugging (SO_DEBUG): tcp_debug.c is not ported ---- */
 struct tcpcb;

@@ -69,7 +69,7 @@ struct sigio {
 		struct	pgrp *siu_pgrp; /* [I] process group to receive ... */
 	} sio_u;
 	LIST_ENTRY(sigio) sio_pgsigio;	/* [S] sigio's for process or group */
-	struct	sigio_ref *sio_myref;	/* [I] location of the pointer that
+	struct	sigio **sio_myref;	/* [I] location of the pointer that
 					 *     holds the reference to
 					 *     this structure */
 	struct	ucred *sio_ucred;	/* [I] current credentials */
@@ -87,8 +87,10 @@ sigio_init(struct sigio_ref *sir)
 void	sigio_copy(struct sigio_ref *, struct sigio_ref *);
 void	sigio_free(struct sigio_ref *);
 void	sigio_freelist(struct sigiolst *);
+void	sigio_dispose(struct sigiolst *);
 void	sigio_getown(struct sigio_ref *, u_long, caddr_t);
 int	sigio_setown(struct sigio_ref *, u_long, caddr_t);
+void	pgsigio(struct sigio_ref *, int, int);
 
 #endif /* _KERNEL */
 
