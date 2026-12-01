@@ -60,9 +60,10 @@ ENTRY_NB(sbrk)
 	/* Get the current brk address */
 	ldr	x1, [x2]
 
-	/* Calculate new value */
-	mov	x3, x0
-	add	x0, x0, x1
+	/* Calculate new value: the increment is a signed int in w0;
+	 * the upper half of x0 is unspecified, so sign-extend it */
+	sxtw	x3, w0
+	add	x0, x3, x1
 	SYSTRAP(break)
 	bcs	CERROR
 
