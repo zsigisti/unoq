@@ -135,6 +135,10 @@ extra_fcntltest() {
 extra_sigiotest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/sigiotest tests/sigio/sigiotest.c
 }
+# memory-management checks: MAP_NOREPLACE, mprotect, COW, fault races (tests/mem)
+extra_memtest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/memtest tests/mem/memtest.c
+}
 # raw /dev/rvdX I/O: unaligned writes and end-of-partition reads (tests/disk)
 extra_rawtest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/rawtest tests/disk/rawtest.c
