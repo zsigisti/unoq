@@ -69,7 +69,10 @@ apid_of(uint8_t sid, uint16_t addr, uint16_t *apid)
 {
 	uint16_t ppid = (sid << 8) | (addr >> 8);
 
-	if (!sp.ok || !(sp.ppid_to_apid[ppid] & PPID_VALID))
+	/* ppid is 12 bits; a sid above 15 (or a bad reg) must not index
+	 * past ppid_to_apid */
+	if (!sp.ok || sid > 15 || ppid >= MAX_PPID ||
+	    !(sp.ppid_to_apid[ppid] & PPID_VALID))
 		return ENXIO;
 	*apid = sp.ppid_to_apid[ppid] & 0x7fff;
 	return 0;
@@ -282,6 +285,9 @@ regindex(int node, const char *name)
 	char names[128];
 	int len = OF_getprop(node, "reg-names", names, sizeof(names));
 
+	if (len > (int)sizeof(names))
+		len = sizeof(names);
+	names[sizeof(names) - 1] = 0;
 	for (int i = 0, off = 0; off < len; i++) {
 		if (strcmp(names + off, name) == 0)
 			return i;
