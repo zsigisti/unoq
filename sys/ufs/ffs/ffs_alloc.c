@@ -458,7 +458,7 @@ ffs_ialloc(struct inode *pip, mode_t mode, ino_t *inop)
 		}
 		/* FFS2: inode blocks past cg_initediblk are uninitialised */
 		while ((uint32_t)found + INOPB(fs) > cgp->cg_initediblk &&
-		    cgp->cg_initediblk < cgp->cg_niblk) {
+		    cgp->cg_initediblk < cgp->cg_ffs2_niblk) {
 			ino_t first = cg * fs->fs_ipg + cgp->cg_initediblk;
 			struct buf *ibp = getblk(ump->um_dev,
 			    fsbtodb(fs, ino_to_fsba(fs, first)), fs->fs_bsize);
