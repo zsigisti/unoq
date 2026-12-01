@@ -325,6 +325,10 @@ main(void)
 		qcuart_mknodes();
 	}
 	{
+		extern void viconsole_mknodes(void);
+		viconsole_mknodes();
+	}
+	{
 		extern void qctlmm_gpio_attach(void), gpio_mknodes(void);
 		qctlmm_gpio_attach();	/* no TLMM (QEMU): no /dev/gpio0 */
 		gpio_mknodes();
