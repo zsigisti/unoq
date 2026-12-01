@@ -141,6 +141,7 @@ vq_setup(struct vionet_softc *sc, struct vq *q, int idx)
 	for (int i = 0; i < QSIZE; i++)
 		q->desc[i] = (struct vring_desc){ q->buf_pa + i * BUFSZ, BUFSZ,
 		    idx == 0 ? VRING_DESC_F_WRITE : 0, 0 };
+	dcache_wb_poc((vaddr_t)ring, 8192);
 
 	wr(sc, VIRTIO_QUEUE_SEL, idx);
 	if (rd(sc, VIRTIO_QUEUE_NUM_MAX) < QSIZE)
@@ -165,6 +166,8 @@ vq_post(struct vq *q, int i)
 	dmb_sy();
 	q->avail->idx = q->avail_next;
 	q->inflight++;
+	/* the device reads the avail ring behind our back */
+	dcache_wb_poc((vaddr_t)q->avail, sizeof(*q->avail));
 }
 
 static void
@@ -176,20 +179,28 @@ vionet_rxeof(struct vionet_softc *sc)
 	int posted = 0;
 
 	mtx_enter(&sc->sc_rxmtx);
-	while (*(volatile uint16_t *)&q->used->idx != q->used_seen) {
+	for (;;) {
 		struct vring_used_elem *e;
 		struct mbuf *m;
 		uint32_t id, len;
 
+		/* the device updates the used ring behind our back: drop the
+		 * lines before every read or the cached copies never change */
+		dcache_inv_poc((vaddr_t)&q->used->idx, 8);
+		if (*(volatile uint16_t *)&q->used->idx == q->used_seen)
+			break;
 		dmb_sy();
 		e = &q->used->ring[q->used_seen % QSIZE];
+		dcache_inv_poc((vaddr_t)e, sizeof(*e));
 		id = e->id;
 		len = e->len;
 		q->used_seen++;
 		q->inflight--;
 		if (id < QSIZE && len > HDRLEN && len <= BUFSZ) {
 			len -= HDRLEN;
-			m = m_devget(q->buf + id * BUFSZ + HDRLEN, len, ETHER_ALIGN);
+			dcache_inv_poc((vaddr_t)(q->buf + id * BUFSZ), BUFSZ);
+			m = m_devget(q->buf + id * BUFSZ + HDRLEN, len,
+			    ETHER_ALIGN);
 			if (m != NULL)
 				ml_enqueue(&ml, m);
 			else
@@ -215,7 +226,10 @@ vionet_txeof(struct vionet_softc *sc)
 {
 	struct vq *q = &sc->sc_txq;
 
-	while (*(volatile uint16_t *)&q->used->idx != q->used_seen) {
+	for (;;) {
+		dcache_inv_poc((vaddr_t)&q->used->idx, 8);
+		if (*(volatile uint16_t *)&q->used->idx == q->used_seen)
+			break;
 		q->used_seen++;
 		q->inflight--;
 	}
@@ -256,6 +270,10 @@ vionet_start(struct ifqueue *ifq)
 			bpf_mtap_ether(ifp->if_bpf, m, BPF_DIRECTION_OUT);
 		q->desc[slot].len = HDRLEN + m->m_pkthdr.len;
 		q->desc[slot].flags = 0;
+		/* the device reads the frame and the descriptor */
+		dcache_wb_poc((vaddr_t)b, q->desc[slot].len);
+		dcache_wb_poc((vaddr_t)&q->desc[slot],
+		    sizeof(struct vring_desc));
 		m_freem(m);
 		vq_post(q, slot);
 		sent = 1;
