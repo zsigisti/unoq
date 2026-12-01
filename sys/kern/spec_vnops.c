@@ -32,6 +32,16 @@ sw_of(struct vnode *vp)
 	return m < NCDEV ? cdevsw[m] : NULL;
 }
 
+/* fcntl(2) F_SETOWN on a terminal goes to the tty's sigio registration */
+struct tty *
+spec_tty(struct vnode *vp)
+{
+	const struct cdevsw *sw = sw_of(vp);
+
+	return sw != NULL && sw->d_tty != NULL ? sw->d_tty(vp->v_rdev) :
+	    NULL;
+}
+
 /*
  * Block devices: open/close/ioctl through the bdevsw; reads and writes
  * go through the matching raw device (no buffering for user I/O).

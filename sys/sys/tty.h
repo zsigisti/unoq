@@ -4,6 +4,8 @@
 #include <sys/termios.h>
 #include <sys/ttycom.h>
 #include <sys/lock.h>
+#include <sys/queue.h>
+#include <sys/sigio.h>
 
 struct pgrp;
 struct session;
@@ -44,6 +46,8 @@ struct tty {
 	int		 (*t_param)(struct tty *, struct termios *);	/* hw: speed etc. */
 	void		*t_sc;		/* driver data */
 	const char	*t_name;
+	int		 t_async;	/* FIOASYNC/O_ASYNC: SIGIO on input */
+	struct sigio_ref	 t_sigio;	/* F_SETOWN/FIOSETOWN target */
 };
 #define TS_ISOPEN	0x01
 #define TS_STOPPED	0x02	/* ^S */

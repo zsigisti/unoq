@@ -5,6 +5,7 @@
 #include <sys/unistd.h>
 #include <sys/queue.h>
 #include <sys/mutex.h>
+#include <sys/sigio.h>
 
 struct proc;
 struct uio;
@@ -42,6 +43,7 @@ struct file {
 	struct ucred		*f_cred;	/* opener's, held */
 	uint64_t		 f_rxfer, f_wxfer, f_seek;
 	uint64_t		 f_rbytes, f_wbytes;
+	struct sigio_ref	 f_sigio;	/* SIGIO target (fcntl F_SETOWN) */
 };
 #define FIF_HASLOCK	0x01
 #define FIF_LARVAL	0x02	/* in the table but not yet visible */
@@ -65,6 +67,11 @@ extern int numfiles, maxfiles;
 struct file	*falloc(void);
 void		 fhold(struct file *);
 int		 frele(struct file *, struct proc *);
+void		 file_locks_revoke(struct file *, struct proc *);
+int		 posixlock_advlock(struct proc *, struct file *, int,
+		    struct flock *);
+int		 posixlock_getlk(struct proc *, struct file *,
+		    struct flock *);
 extern const struct fileops vnops;
 extern const struct fileops socketops;
 

@@ -16,6 +16,9 @@ struct ucred;
 struct mount;
 struct vnode;
 struct dirent;
+struct process;
+struct posixlock;
+LIST_HEAD(posixlock_head, posixlock);
 
 enum vtype { VNON, VREG, VDIR, VBLK, VCHR, VLNK, VSOCK, VFIFO, VBAD };
 
@@ -88,6 +91,7 @@ struct vnode {
 	void		*v_fifoinfo;	/* wave1-ipc: VFIFO buffer while open */
 	struct socket	*v_socket;	/* wave1-net: bound AF_UNIX socket */
 	struct klist	 v_klist;	/* kqueue: EVFILT_VNODE, FIFO filters */
+	struct posixlock_head v_advlocks;	/* fcntl(2) POSIX record locks */
 };
 /* kqueue: report a change to EVFILT_VNODE watchers (NOTE_* hint) */
 #define VN_KNOTE(vp, hint)	knote(&(vp)->v_klist, (hint))
@@ -163,7 +167,7 @@ int	fifo_close(struct vnode *, int fflag, struct proc *);
 int	fifo_read(struct vnode *, struct uio *, int ioflag);
 int	fifo_write(struct vnode *, struct uio *, int ioflag);
 int	fifo_poll(struct vnode *, int fflag, int events, struct proc *);
-int	fifo_ioctl(struct vnode *, u_long, void *);
+int	fifo_ioctl(struct vnode *, u_long, void *, int fflag);
 int	fifo_kqfilter(struct vnode *, int fflag, struct knote *);
 int	spec_kqfilter(struct vnode *, struct knote *);
 
