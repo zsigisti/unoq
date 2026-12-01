@@ -119,8 +119,10 @@ vioblk_strategy(struct disk *dk, struct buf *bp)
 	sc->req->reserved = 0;
 	sc->req->sector = bp->b_rawblkno;
 	*sc->status = 0xff;
-	if (writing)
+	if (writing) {
 		memcpy(sc->bounce, bp->b_data, len);
+		dcache_wb_poc((vaddr_t)sc->bounce, len);
+	}
 
 	paddr_t rpa = sc->ring_pa + 2048;	/* req + status live there */
 	sc->desc[0] = (struct vring_desc){ rpa, sizeof(struct blk_req),
@@ -132,6 +134,8 @@ vioblk_strategy(struct disk *dk, struct buf *bp)
 	dmb_sy();
 	sc->avail->idx++;
 	dsb_sy();
+	/* the device reads the whole ring page and the bounce buffer */
+	dcache_wb_poc((vaddr_t)sc->desc, PAGE_SIZE);
 	wr(sc, VIRTIO_QUEUE_NOTIFY, 0);
 
 	/*
@@ -141,8 +145,12 @@ vioblk_strategy(struct disk *dk, struct buf *bp)
 	 * wrong request (reads returning other blocks' data).  A loaded host
 	 * can take seconds; only a device silent for a minute is fatal.
 	 */
-	for (int us = 0; *(volatile uint16_t *)&sc->used->idx == sc->used_seen;
-	    us++) {
+	for (int us = 0;; us++) {
+		/* the device writes used->idx behind our back: drop the
+		 * line before every poll or the cached copy never changes */
+		dcache_inv_poc((vaddr_t)sc->used, 64);
+		if (*(volatile uint16_t *)&sc->used->idx != sc->used_seen)
+			break;
 		if (us > 1000)
 			delay(1);
 		else
@@ -157,12 +165,15 @@ vioblk_strategy(struct disk *dk, struct buf *bp)
 		sc->used_seen++;
 		wr(sc, VIRTIO_INT_ACK, rd(sc, VIRTIO_INT_STATUS));
 		dmb_sy();
+		dcache_inv_poc((vaddr_t)sc->status, 64);
 		if (*sc->status != 0) {
 			bp->b_error = EIO;
 			bp->b_flags |= B_ERROR;
 		} else {
-			if (!writing)
+			if (!writing) {
+				dcache_inv_poc((vaddr_t)sc->bounce, len);
 				memcpy(bp->b_data, sc->bounce, len);
+			}
 			bp->b_resid = 0;
 		}
 	}
