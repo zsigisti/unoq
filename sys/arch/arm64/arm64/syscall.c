@@ -19,6 +19,7 @@ extern const unsigned char sysent_nargs[];
 extern sy_call_t *const linux_sysent[];
 extern const int linux_nsysent;
 extern const char *const linux_syscallnames[];
+extern int linux_errno(int);
 static int strace_on;
 
 int
@@ -34,10 +35,10 @@ syscall(struct trapframe *tf)
 	uint64_t code = tf->tf_x[8], args[8];
 	register_t rval[2] = { 0, 0 };
 	int err, shift = 0;
+	int linux = (p->p_p->ps_flags & PS_LINUX) != 0;
 
-	tf->tf_elr += 8;
 #ifdef SYS___syscall
-	if (code == SYS___syscall) {
+	if (!linux && code == SYS___syscall) {
 		code = tf->tf_x[0];
 		shift = 1;
 	}
@@ -48,9 +49,12 @@ syscall(struct trapframe *tf)
 	KERNEL_LOCK();
 	if (p->p_ucred != p->p_p->ps_ucred)
 		refreshcreds(p);	/* another thread changed them */
-	if (p->p_p->ps_flags & PS_LINUX) {
+	if (linux) {
 		/* Linux ABI: same registers, different table and a
-		 * -errno return in x0 instead of the carry flag */
+		 * -errno return in x0 instead of the carry flag.  ELR
+		 * already points just past the svc, which is where a
+		 * Linux stub expects to resume (Linux stubs have no
+		 * dsb/isb barrier, unlike the OpenBSD ones below). */
 		if (code < (uint64_t)linux_nsysent)
 			err = linux_sysent[code](p, args, rval);
 		else
@@ -71,12 +75,17 @@ syscall(struct trapframe *tf)
 		case EJUSTRETURN:
 			break;
 		default:
-			tf->tf_x[0] = (uint64_t)(-(int64_t)err);
+			/* handlers return BSD errnos; Linux expects its own
+			 * numbering, negated into x0 */
+			tf->tf_x[0] = (uint64_t)(-(int64_t)linux_errno(err));
 			tf->tf_spsr &= ~PSR_C;
 			break;
 		}
 		return;
 	}
+	/* OpenBSD stubs are "svc; dsb nsh; isb": skip the svc and the
+	 * dsb, landing on the isb */
+	tf->tf_elr += 8;
 	if (code < (uint64_t)nsysent && KTRPOINT(p, KTR_SYSCALL))
 		ktrsyscall(p, code, sysent_nargs[code] * sizeof(register_t),
 		    (register_t *)args);
