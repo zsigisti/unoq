@@ -21,7 +21,7 @@ P=${PROFILE:-base}; O=obj/$P; mkdir -p $O
 
 CON=tools/con.py
 ESPDEV=/dev/sd0i
-BOOTOPTS="msgbuf=0xb8000000,0x100000 panic=reboot emmc=rw root=sd0a qcuart qcrpm"
+BOOTOPTS="${BOOTOPTS:-msgbuf=0xb8000000,0x100000 panic=reboot emmc=rw root=sd0a qcuart qcrpm}"
 
 # Wait for our shell; answer a crash-dump reset (the watchdog-bite reset
 # lands in Qualcomm's dump mode, which needs the host to continue).
