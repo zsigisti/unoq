@@ -257,3 +257,159 @@ qcgcc_qup_enable(int se, uint32_t want)
 		return 0;
 	return qup_ftbl[bi].hz;
 }
+
+/*
+ * SDCC applications clock: on sdhci-msm the SDHCI clock divider is
+ * unused, the SDCLK comes straight from this RCG (for DDR bus modes
+ * the core runs at twice the card clock).  RCG2 tables from Linux
+ * gcc-qcm2290.c: rate = parent * 2/(hid+1) * m/n with hid = 2*prediv-1
+ * and src a parent-map index.  Only the freq_tbl rates are reachable.
+ */
+#define GCC_SDCC1_APPS_RCGR	0x38028
+#define GCC_SDCC2_APPS_RCGR	0x1e00c
+#define SDCC_MND_MASK		0xff	/* mnd_width = 8 */
+
+struct sdcc_ftbl {
+	uint32_t	hz, src;
+	uint16_t	hid, m, n;
+};
+/* src index -> parent rate in Hz (0 = not used / unknown) */
+static const uint32_t sdcc1_parents[] = {
+	19200000, 0, 300000000, 0, 384000000, 0, 0, 0
+};
+static const uint32_t sdcc2_parents[] = {
+	19200000, 0, 300000000, 808000000, 0, 0, 0, 0
+};
+static const struct sdcc_ftbl sdcc1_ftbl[] = {
+	{ 144000,    0, 31,  3, 25 },	/* TCXO 19.2 MHz */
+	{ 400000,    0, 23,  1,  4 },
+	{ 20000000,  2,  9,  1,  3 },	/* GPLL0 AUX2 300 MHz */
+	{ 25000000,  2, 11,  1,  2 },
+	{ 50000000,  2, 11,  0,  0 },
+	{ 100000000, 2,  5,  0,  0 },
+	{ 192000000, 4,  3,  0,  0 },	/* GPLL6 384 MHz */
+	{ 384000000, 4,  1,  0,  0 },
+};
+static const struct sdcc_ftbl sdcc2_ftbl[] = {
+	{ 400000,    0, 23,  1,  4 },	/* TCXO 19.2 MHz */
+	{ 19200000,  0,  1,  0,  0 },
+	{ 25000000,  2, 23,  0,  0 },	/* GPLL0 AUX2 300 MHz */
+	{ 50000000,  2, 11,  0,  0 },
+	{ 100000000, 2,  5,  0,  0 },
+	{ 202000000, 3,  7,  0,  0 },	/* GPLL7 808 MHz */
+};
+
+static uint32_t sdcc_saved[2][8];	/* rcgr..rcgr+0x1c per sdcc */
+static int sdcc_saved_ok[2];
+
+static int
+sdcc_setup(int sdcc, uint32_t *rcgr, const struct sdcc_ftbl **tbl,
+    int *ntbl, const uint32_t **parents)
+{
+	if (sdcc < 1 || sdcc > 2 || gcc_map())
+		return -1;
+	if (sdcc == 1) {
+		*rcgr = GCC_SDCC1_APPS_RCGR;
+		*tbl = sdcc1_ftbl;
+		*ntbl = nitems(sdcc1_ftbl);
+		*parents = sdcc1_parents;
+	} else {
+		*rcgr = GCC_SDCC2_APPS_RCGR;
+		*tbl = sdcc2_ftbl;
+		*ntbl = nitems(sdcc2_ftbl);
+		*parents = sdcc2_parents;
+	}
+	return 0;
+}
+
+/*
+ * Set the SDCC apps clock to the highest table rate <= want_hz
+ * (Linux uses floor semantics here too).  The previous register
+ * contents are saved for qcgcc_sdcc_restore().  Returns the rate
+ * actually selected, 0 on error.
+ */
+uint32_t
+qcgcc_sdcc_rate(int sdcc, uint32_t want_hz)
+{
+	uint32_t rcgr;
+	const struct sdcc_ftbl *tbl;
+	const uint32_t *parents;
+	int ntbl, bi = -1;
+
+	if (sdcc_setup(sdcc, &rcgr, &tbl, &ntbl, &parents))
+		return 0;
+	for (int i = 0; i < ntbl; i++)
+		if (tbl[i].hz <= want_hz)
+			bi = i;
+	if (bi < 0)
+		bi = 0;
+
+	for (int i = 0; i < 8; i++)
+		sdcc_saved[sdcc - 1][i] = mmio_read32(gcc + rcgr + 4 * i);
+	sdcc_saved_ok[sdcc - 1] = 1;
+
+	uint32_t r = rcgr;
+	if (tbl[bi].n) {
+		mmio_write32(gcc + r + 8, tbl[bi].m & SDCC_MND_MASK);
+		mmio_write32(gcc + r + 0xc,
+		    ~(tbl[bi].n - tbl[bi].m) & SDCC_MND_MASK);
+		mmio_write32(gcc + r + 0x10, ~tbl[bi].n & SDCC_MND_MASK);
+	}
+	uint32_t cfg = mmio_read32(gcc + r + 4);
+	cfg &= ~((7U << 8) | 0x1fU | (3U << 12));
+	cfg |= ((uint32_t)tbl[bi].src << 8) | tbl[bi].hid;
+	if (tbl[bi].n && tbl[bi].m != tbl[bi].n)
+		cfg |= 2U << 12;		/* M/N mode, as qcgcc_qup_enable */
+	mmio_write32(gcc + r + 4, cfg);
+	mmio_write32(gcc + r, mmio_read32(gcc + r) | RCG_CMD_UPDATE);
+	if (wait_clear(gcc + r, RCG_CMD_UPDATE, "sdcc rcg update"))
+		return 0;
+	return tbl[bi].hz;
+}
+
+/* Current apps clock rate in Hz, 0 when it cannot be determined. */
+uint32_t
+qcgcc_sdcc_cur(int sdcc)
+{
+	uint32_t rcgr;
+	const struct sdcc_ftbl *tbl;
+	const uint32_t *parents;
+	int ntbl, cfg, src, hid, mode;
+	uint64_t rate;
+
+	if (sdcc_setup(sdcc, &rcgr, &tbl, &ntbl, &parents))
+		return 0;
+	cfg = mmio_read32(gcc + rcgr + 4);
+	src = (cfg >> 8) & 7;
+	hid = cfg & 0x1f;
+	mode = (cfg >> 12) & 3;
+	if (src >= 8 || parents[src] == 0)
+		return 0;
+	rate = parents[src];
+	if (hid)
+		rate = rate * 2 / (hid + 1);
+	if (mode) {
+		uint32_t m = mmio_read32(gcc + rcgr + 8) & SDCC_MND_MASK;
+		uint32_t n = ~mmio_read32(gcc + rcgr + 0x10) & SDCC_MND_MASK;
+		if (n)
+			rate = rate * m / n;
+	}
+	return (uint32_t)rate;
+}
+
+/* Restore the register contents saved by the last qcgcc_sdcc_rate(). */
+void
+qcgcc_sdcc_restore(int sdcc)
+{
+	uint32_t rcgr;
+	const struct sdcc_ftbl *tbl;
+	const uint32_t *parents;
+	int ntbl;
+
+	if (sdcc_setup(sdcc, &rcgr, &tbl, &ntbl, &parents) ||
+	    !sdcc_saved_ok[sdcc - 1])
+		return;
+	for (int i = 0; i < 8; i++)
+		mmio_write32(gcc + rcgr + 4 * i, sdcc_saved[sdcc - 1][i]);
+	sdcc_saved_ok[sdcc - 1] = 0;
+}
