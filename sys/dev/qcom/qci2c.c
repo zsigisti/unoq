@@ -755,11 +755,42 @@ anx7625_probe(void)
 	    (anx_rd(ANX_RX_P0, STATUS_REGISTER) >> 1) & 1,
 	    anx_rd(ANX_RX_P0, STATUS_REGISTER) & 0x7c);
 
+	/* XTAL_FRQ_SEL was never set on this boot: the mask ROM ran with
+	 * whatever default, and every flash op so far used the 19.2 MHz
+	 * setting while the board has a 27 MHz xtal.  The MI2 driver
+	 * writes 0x80 (27M) right after power-on.  Re-run the key flash
+	 * probes with the correct xtal. */
+	(void)anx_wr(ANX_RX_P0, XTAL_FRQ_SEL, XTAL_FRQ_27M);
+	delay(50000);
+	printf("anxprobe: xtal now %#x\n", anx_rd(ANX_RX_P0, XTAL_FRQ_SEL));
+	for (unsigned i = 0; i < 4; i++)
+		anx_flash_try(0x0000, i);
+	for (unsigned i = 0; i < 2; i++)
+		anx_flash_try(0x91a0, i);
+	anx_wr(ANX_RX_P0, FLASH_RW_CTRL, RW_RDID_READ_EN);
+	st = anx_sta_wait(300);
+	printf("anxprobe: rdid@27M sta %#x\n", st);
+	anx_buf_dump("anxprobe: rdid@27M buf");
+	anx_wr(ANX_RX_P0, FLASH_RW_CTRL, RW_REMS_READ_EN);
+	st = anx_sta_wait(300);
+	printf("anxprobe: rems@27M sta %#x\n", st);
+	anx_buf_dump("anxprobe: rems@27M buf");
+	anx_wr(ANX_RX_P0, FLASH_RW_CTRL, RW_GENERAL_INSTR);
+	anx_wr(ANX_RX_P0, GENERAL_INSTR_TYPE, GI_WRITE_ENABLE);
+	st = anx_sta_wait(100);
+	printf("anxprobe: write-enable@27M sta %#x stat38 %#x\n", st,
+	    anx_rd(ANX_RX_P0, STATUS_REGISTER));
+	anx_wr(ANX_RX_P0, GENERAL_INSTR_TYPE, GI_WRITE_DISABLE);
+	anx_wr(ANX_RX_P0, FLASH_RW_CTRL, 0);
+
 	/* write-path smoke test: program 32 x 0xFF at flash 0x0000.
 	 * On NOR this cannot change a single bit (program ANDs the
 	 * cell with the data; 0xFF is the identity), so it exercises
 	 * buf-load + FLASH_WRITE + status polling with zero risk.
-	 * WEL must still be set, so no WRITE_DISABLE yet. */
+	 * WEL must still be set, so WRITE_ENABLE again, no disable yet. */
+	anx_wr(ANX_RX_P0, FLASH_RW_CTRL, RW_GENERAL_INSTR);
+	anx_wr(ANX_RX_P0, GENERAL_INSTR_TYPE, GI_WRITE_ENABLE);
+	delay(2000);
 	for (int i = 0; i < 32; i++)
 		(void)anx_wr(ANX_RX_P0, FLASH_WRITE_BUF + i, 0xff);
 	anx_wr(ANX_RX_P0, 0x0f, 0);
@@ -783,14 +814,21 @@ anx7625_probe(void)
 	anx_flash_try(0x0000, 0);	/* did the window change? */
 
 	/* R_RAM_CTRL: mask ROM's "load OCM from flash to SRAM and run"
-	 * path.  R_RAM_ADDR/LEN describe the image; try offset 0 with a
-	 * few lengths, watch BOOT_LOAD_DONE(6)/CRC_OK(5)/LOAD_DONE(4). */
-	static const uint16_t lens[] = { 0x0400, 0x1000, 0x2000 };
-	for (unsigned i = 0; i < nitems(lens); i++) {
-		anx_wr(ANX_RX_P0, R_RAM_ADDR_H, 0);
-		anx_wr(ANX_RX_P0, R_RAM_ADDR_H + 1, 0);
-		anx_wr(ANX_RX_P0, R_RAM_LEN_H, lens[i] >> 8);
-		anx_wr(ANX_RX_P0, R_RAM_LEN_H + 1, lens[i] & 0xff);
+	 * path.  R_RAM_ADDR/LEN describe the image; try offset 0 and
+	 * the leftover address the mask ROM left in regs 0x01/0x02
+	 * (0xa0/0x02 -> 0x02a0 or 0xa002), watch
+	 * BOOT_LOAD_DONE(6)/CRC_OK(5)/LOAD_DONE(4).  Last boot these
+	 * reads returned 0xff: the slave stopped ACKing, which may
+	 * mean the load actually started. */
+	static const struct { uint16_t a, l; } ram[] = {
+	    { 0x0000, 0x0400 }, { 0x0000, 0x1000 }, { 0x0000, 0x2000 },
+	    { 0x02a0, 0x0400 }, { 0xa002, 0x0400 },
+	};
+	for (unsigned i = 0; i < nitems(ram); i++) {
+		anx_wr(ANX_RX_P0, R_RAM_ADDR_H, ram[i].a >> 8);
+		anx_wr(ANX_RX_P0, R_RAM_ADDR_H + 1, ram[i].a & 0xff);
+		anx_wr(ANX_RX_P0, R_RAM_LEN_H, ram[i].l >> 8);
+		anx_wr(ANX_RX_P0, R_RAM_LEN_H + 1, ram[i].l & 0xff);
 		anx_wr(ANX_RX_P0, FLASH_LOAD_STA, 0x01);	/* LOAD_START */
 		st = -1;
 		for (int k = 0; k < 500; k++) {
@@ -799,10 +837,29 @@ anx7625_probe(void)
 				break;
 			delay(1000);
 		}
-		printf("anxprobe: ramload len %#x sta %#x ver %02x%02x\n",
-		    lens[i], st, anx_rd(ANX_RX_P0, OCM_FW_VERSION) & 0xff,
+		printf("anxprobe: ramload a %#x len %#x sta %#x ver %02x%02x\n",
+		    ram[i].a, ram[i].l, st,
+		    anx_rd(ANX_RX_P0, OCM_FW_VERSION) & 0xff,
 		    anx_rd(ANX_RX_P0, OCM_FW_REVERSION) & 0xff);
 	}
+	/* did the slave come back? is the OCM alive now? */
+	delay(200000);
+	printf("anxprobe: post-ramload sta %#x ver %02x%02x tcpc %02x%02x\n",
+	    anx_rd(ANX_RX_P0, FLASH_LOAD_STA),
+	    anx_rd(ANX_RX_P0, OCM_FW_VERSION) & 0xff,
+	    anx_rd(ANX_RX_P0, OCM_FW_REVERSION) & 0xff,
+	    anx_rd(ANX_TCPC, 0) & 0xff, anx_rd(ANX_TCPC, 1) & 0xff);
+	/* last resort: hardware power-cycle the ANX and see if the
+	 * ramload persisted anything (fresh mask ROM boot) */
+	qctlmm_gpio_out(ANX_GPIO_RESET_N, 0);
+	delay(20000);
+	qctlmm_gpio_out(ANX_GPIO_RESET_N, 1);
+	delay(200000);
+	anx_last = -1;
+	printf("anxprobe: after ANX reset sta %#x ver %02x%02x\n",
+	    anx_rd(ANX_RX_P0, FLASH_LOAD_STA),
+	    anx_rd(ANX_RX_P0, OCM_FW_VERSION) & 0xff,
+	    anx_rd(ANX_RX_P0, OCM_FW_REVERSION) & 0xff);
 }
 
 static int
