@@ -598,6 +598,213 @@ anxsweep_step(void *arg)
 	timeout_add_msec(&anxsw_to, 60);
 }
 
+/*
+ * "anxprobe": board-exp-B.  The flash engine at 0x3f (7-bit) is the
+ * mask ROM's own boot path and may be alive even though the OCM never
+ * loads.  Everything below is read-only except a program of 32 x 0xFF
+ * bytes (a no-op on NOR flash: programming can only clear bits, and
+ * 0xFF clears none) and general instructions that cannot erase.
+ */
+#define FLASH_WRITE_BUF	0x11	/* 32 regs 0x11-0x30 */
+#define FLASH_ADDR_L_REG 0x10
+#define FLASH_LEN_H_REG	0x31
+#define FLASH_LEN_L_REG	0x32
+#define FLASH_RW_CTRL	0x33
+#define  RW_FLASH_WRITE	0x01
+#define  RW_FLASH_READ	0x02
+#define  RW_WRITE_STATUS_EN 0x04
+#define  RW_RDID_READ_EN	0x10
+#define  RW_REMS_READ_EN	0x08
+#define  RW_FLASH_ERASE_EN 0x20
+#define  RW_GENERAL_INSTR 0x40
+#define  RW_READ_DELAY	0x80
+#define STATUS_REG_IN	0x34
+#define REMS_READ_ADDR	0x35
+#define GENERAL_INSTR_TYPE 0x36
+#define  GI_WRITE_ENABLE	0x06
+#define  GI_WRITE_DISABLE	0x04
+#define  GI_DEEP_PD		0xb9
+#define  GI_DEEP_PD_REL		0xab
+#define FLASH_ERASE_TYPE	0x37
+#define STATUS_REGISTER	0x38
+#define MANUFACTURE_ID	0x39
+#define DEVICE_ID	0x3a
+#define MEM_TYPE	0x3b
+#define CAPACITY	0x3c
+
+static int
+anx_sta_wait(int ms)
+{
+	int st = -1;
+
+	for (int i = 0; i < ms; i++) {
+		st = anx_rd(ANX_RX_P0, FLASH_LOAD_STA);
+		if (st >= 0 && (st & 0x80))
+			break;
+		delay(1000);
+	}
+	return st;
+}
+
+static void
+anx_buf_dump(const char *tag)
+{
+	char line[200];
+	int n = snprintf(line, sizeof(line), "%s:", tag);
+
+	for (int i = 0; i < 32; i++)
+		n += snprintf(line + n, sizeof(line) - n, "%s%02x",
+		    i % 8 ? "" : " ", anx_rd(ANX_RX_P0, 0x60 + i) & 0xff);
+	printf("%s (sta %#x, ctrl %#x, stat38 %#x)\n", line,
+	    anx_rd(ANX_RX_P0, FLASH_LOAD_STA),
+	    anx_rd(ANX_RX_P0, FLASH_RW_CTRL),
+	    anx_rd(ANX_RX_P0, STATUS_REGISTER));
+}
+
+/* one 32-byte flash read attempt; v selects the register encoding */
+static void
+anx_flash_try(uint16_t fa, int v)
+{
+	char tag[64];
+
+	snprintf(tag, sizeof(tag), "anxprobe: flashread %04x v%d", fa, v);
+	if (v == 1) {		/* spec-order addr: low byte to 0x0f */
+		anx_wr(ANX_RX_P0, 0x0f, fa & 0xff);
+		anx_wr(ANX_RX_P0, 0x10, fa >> 8);
+	} else {		/* MI-2 note: high byte to 0x0f (as Linux/qci2c) */
+		anx_wr(ANX_RX_P0, 0x0f, fa >> 8);
+		anx_wr(ANX_RX_P0, 0x10, fa & 0xff);
+	}
+	if (v == 2) {		/* len field as a count, not count-1 */
+		anx_wr(ANX_RX_P0, FLASH_LEN_H_REG, 0);
+		anx_wr(ANX_RX_P0, FLASH_LEN_L_REG, 32);
+	} else {
+		anx_wr(ANX_RX_P0, FLASH_LEN_H_REG, 0);
+		anx_wr(ANX_RX_P0, FLASH_LEN_L_REG, 31);
+	}
+	anx_wr(ANX_RX_P0, FLASH_RW_CTRL,
+	    v == 3 ? (RW_FLASH_READ | RW_READ_DELAY) : RW_FLASH_READ);
+	int st = anx_sta_wait(300);
+	printf("anxprobe:   -> sta %#x\n", st);
+	anx_buf_dump(tag);
+}
+
+static void
+anx7625_probe(void)
+{
+	printf("anxprobe: reg dump 0x00-0x3f on %#x\n", ANX_RX_P0);
+	for (int r = 0; r < 0x40; r += 8) {
+		char line[140];
+		int n = snprintf(line, sizeof(line), "anxprobe: %02x:", r);
+		for (int i = 0; i < 8; i++)
+			n += snprintf(line + n, sizeof(line) - n, " %02x",
+			    anx_rd(ANX_RX_P0, r + i) & 0xff);
+		printf("%s\n", line);
+	}
+
+	/* I2C sweep: every 7-bit address that ACKs a reg-0 read */
+	{
+		char line[256];
+		int n = snprintf(line, sizeof(line), "anxprobe: i2c ack:");
+		for (int a = 0x08; a < 0x78 && n < 240; a++) {
+			int x = qci2c_readreg(a, 0);
+			if (x >= 0)
+				n += snprintf(line + n, sizeof(line) - n,
+				    " %02x=%02x", a, x);
+		}
+		printf("%s\n", line);
+	}
+
+	/* flash read variants at offset 0 and the HDCP key offset */
+	for (unsigned i = 0; i < 4; i++)
+		anx_flash_try(0x0000, i);
+	for (unsigned i = 0; i < 2; i++)
+		anx_flash_try(0x91a0, i);
+
+	/* JEDEC ID via RDID_READ_EN */
+	anx_wr(ANX_RX_P0, FLASH_RW_CTRL, RW_RDID_READ_EN);
+	int st = anx_sta_wait(300);
+	printf("anxprobe: rdid sta %#x ctrl %#x\n", st,
+	    anx_rd(ANX_RX_P0, FLASH_RW_CTRL));
+	anx_buf_dump("anxprobe: rdid buf");
+
+	/* JEDEC ID via REMS (REMS_READ_ADDR=0) */
+	anx_wr(ANX_RX_P0, REMS_READ_ADDR, 0);
+	anx_wr(ANX_RX_P0, FLASH_RW_CTRL, RW_REMS_READ_EN);
+	st = anx_sta_wait(300);
+	printf("anxprobe: rems sta %#x\n", st);
+	anx_buf_dump("anxprobe: rems buf");
+
+	/* manufacturer/device id regs may hold the last id read */
+	printf("anxprobe: id regs mfr %#x dev %#x mem %#x cap %#x\n",
+	    anx_rd(ANX_RX_P0, MANUFACTURE_ID), anx_rd(ANX_RX_P0, DEVICE_ID),
+	    anx_rd(ANX_RX_P0, MEM_TYPE), anx_rd(ANX_RX_P0, CAPACITY));
+
+	/* wake the flash from deep power-down, then WRITE_ENABLE and
+	 * read the status register: WEL(bit1) proves the SPI flash is
+	 * alive and listening.  No erase, no program. */
+	anx_wr(ANX_RX_P0, FLASH_RW_CTRL, RW_GENERAL_INSTR);
+	anx_wr(ANX_RX_P0, GENERAL_INSTR_TYPE, GI_DEEP_PD_REL);
+	delay(2000);
+	anx_wr(ANX_RX_P0, GENERAL_INSTR_TYPE, GI_WRITE_ENABLE);
+	st = anx_sta_wait(100);
+	printf("anxprobe: write-enable sta %#x, status38 %#x "
+	    "(wip %d wel %d bp %02x)\n", st,
+	    anx_rd(ANX_RX_P0, STATUS_REGISTER),
+	    anx_rd(ANX_RX_P0, STATUS_REGISTER) & 1,
+	    (anx_rd(ANX_RX_P0, STATUS_REGISTER) >> 1) & 1,
+	    anx_rd(ANX_RX_P0, STATUS_REGISTER) & 0x7c);
+
+	/* write-path smoke test: program 32 x 0xFF at flash 0x0000.
+	 * On NOR this cannot change a single bit (program ANDs the
+	 * cell with the data; 0xFF is the identity), so it exercises
+	 * buf-load + FLASH_WRITE + status polling with zero risk.
+	 * WEL must still be set, so no WRITE_DISABLE yet. */
+	for (int i = 0; i < 32; i++)
+		(void)anx_wr(ANX_RX_P0, FLASH_WRITE_BUF + i, 0xff);
+	anx_wr(ANX_RX_P0, 0x0f, 0);
+	anx_wr(ANX_RX_P0, FLASH_ADDR_L_REG, 0);
+	anx_wr(ANX_RX_P0, FLASH_LEN_H_REG, 0);
+	anx_wr(ANX_RX_P0, FLASH_LEN_L_REG, 31);
+	anx_wr(ANX_RX_P0, FLASH_RW_CTRL, RW_FLASH_WRITE);
+	st = anx_sta_wait(500);
+	printf("anxprobe: ff-write sta %#x status38 %#x ctrl %#x\n", st,
+	    anx_rd(ANX_RX_P0, STATUS_REGISTER),
+	    anx_rd(ANX_RX_P0, FLASH_RW_CTRL));
+	/* second try with GENERAL_INSTRUCTION_EN set, in case the write
+	 * path shares the general-instruction qualifier */
+	anx_wr(ANX_RX_P0, FLASH_RW_CTRL, RW_GENERAL_INSTR | RW_FLASH_WRITE);
+	st = anx_sta_wait(500);
+	printf("anxprobe: ff-write+gi sta %#x status38 %#x ctrl %#x\n", st,
+	    anx_rd(ANX_RX_P0, STATUS_REGISTER),
+	    anx_rd(ANX_RX_P0, FLASH_RW_CTRL));
+	anx_wr(ANX_RX_P0, GENERAL_INSTR_TYPE, GI_WRITE_DISABLE);
+	anx_wr(ANX_RX_P0, FLASH_RW_CTRL, 0);
+	anx_flash_try(0x0000, 0);	/* did the window change? */
+
+	/* R_RAM_CTRL: mask ROM's "load OCM from flash to SRAM and run"
+	 * path.  R_RAM_ADDR/LEN describe the image; try offset 0 with a
+	 * few lengths, watch BOOT_LOAD_DONE(6)/CRC_OK(5)/LOAD_DONE(4). */
+	static const uint16_t lens[] = { 0x0400, 0x1000, 0x2000 };
+	for (unsigned i = 0; i < nitems(lens); i++) {
+		anx_wr(ANX_RX_P0, R_RAM_ADDR_H, 0);
+		anx_wr(ANX_RX_P0, R_RAM_ADDR_H + 1, 0);
+		anx_wr(ANX_RX_P0, R_RAM_LEN_H, lens[i] >> 8);
+		anx_wr(ANX_RX_P0, R_RAM_LEN_H + 1, lens[i] & 0xff);
+		anx_wr(ANX_RX_P0, FLASH_LOAD_STA, 0x01);	/* LOAD_START */
+		st = -1;
+		for (int k = 0; k < 500; k++) {
+			st = anx_rd(ANX_RX_P0, FLASH_LOAD_STA);
+			if (st >= 0 && (st & 0x70))	/* done/crc/load bits */
+				break;
+			delay(1000);
+		}
+		printf("anxprobe: ramload len %#x sta %#x ver %02x%02x\n",
+		    lens[i], st, anx_rd(ANX_RX_P0, OCM_FW_VERSION) & 0xff,
+		    anx_rd(ANX_RX_P0, OCM_FW_REVERSION) & 0xff);
+	}
+}
+
 static int
 qci2c_attach(struct device *self, struct fdt_attach_args *fa)
 {
@@ -699,6 +906,8 @@ qci2c_attach(struct device *self, struct fdt_attach_args *fa)
 			i2c_scan();
 		anx7625_report();
 	}
+	if (cmdline_get("anxprobe"))
+		anx7625_probe();
 	qci2c_ready = 1;
 	return 0;
 }
