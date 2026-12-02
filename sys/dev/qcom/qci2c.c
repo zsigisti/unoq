@@ -7,11 +7,15 @@
  * firmware and Type-C state, read-only.
  */
 #include <sys/systm.h>
+#include <sys/endian.h>
+#include <sys/timeout.h>
 #include <machine/cpufunc.h>
 #include <machine/pmap.h>
 #include <dev/ofw/fdt.h>
 #include <dev/ofw/openfirm.h>
 #include <dev/qcom/qcom.h>
+
+extern char *fdt_get_str(u_int32_t);	/* fdt.c, not in fdt.h */
 
 #define GENI_FORCE_DEFAULT_REG	0x020
 #define GENI_OUTPUT_CTRL	0x024
@@ -409,6 +413,155 @@ anx7625_report(void)
 	    anx_rd(ANX_TCPC, 0x19));
 }
 
+/* dump every property of a DT node handle (debug: "anxdebug") */
+static void
+anx_dump_dt(int handle, const char *tag)
+{
+	void *node = fdt_node(handle);
+	uint32_t *p;
+	char *name;
+
+	if (node == NULL || betoh32(*(uint32_t *)node) != FDT_NODE_BEGIN) {
+		printf("anx7625: dt %s: no node\n", tag);
+		return;
+	}
+	name = (char *)node + 4;
+	printf("anx7625: dt %s '%s':\n", tag, name);
+	/* past the NUL-terminated, 4-aligned node name */
+	p = (uint32_t *)node + 1;
+	while (*(char *)p)
+		p++;
+	p++;
+	p = (uint32_t *)(((uintptr_t)p + 3) & ~(uintptr_t)3);
+	while (betoh32(*p) == FDT_PROPERTY) {
+		uint32_t len = betoh32(p[1]);
+		char *pname = fdt_get_str(betoh32(p[2]));
+		uint8_t *d = (uint8_t *)(p + 3);
+		char line[220];
+		int n = snprintf(line, sizeof(line), "  %s[%u]:",
+		    pname ? pname : "?", len);
+
+		for (uint32_t i = 0; i < len && i < 40 && n < 200; i++)
+			n += snprintf(line + n, sizeof(line) - n, " %02x", d[i]);
+		if (len > 40)
+			n += snprintf(line + n, sizeof(line) - n, " ...");
+		printf("%s\n", line);
+		p = (uint32_t *)(((uintptr_t)(d + len) + 3) & ~(uintptr_t)3);
+	}
+}
+
+/*
+ * "anxswitch": sweep the ANX7625 crosspoint switch (TCPC_SWITCH_0/1 =
+ * 0xB4/0xB5 on the TCPC slave) without the OCM firmware.  Linux writes
+ * these to pick which of the two SS/DP lane pairs carries SuperSpeed per
+ * plug orientation; the bits we sweep are 0/1 (DPTX pair) and 4/5 (SSRX/
+ * SSTX pair) of each register.  Called from dwc3 attach ("anxswitch" on
+ * the command line, SS PHY already up); a timeout does one combo per
+ * step and watches the DWC3 GDBGLTSSM register for the link leaving
+ * RX_DET.
+ */
+#define DWC3_GDBGLTSSM	0xc164
+#define DWC3_DSTS	0xc70c
+#define DWC3_DSTS_CONNECTSPD	7U
+#define DWC3_DSTS_SUPERSPEED	4U	/* as dwc3.c */
+
+static vaddr_t	dwc3_regs;
+static struct	timeout anxsw_to;
+static int	anxsw_i = -1;
+static uint32_t anxsw_ltssm0;
+static uint8_t	anxsw_saved[2];
+
+static void	anxsweep_step(void *);
+
+void
+anxsweep_start(void)
+{
+	int t;
+	struct fdt_reg dreg;
+
+	if (i2c_base == 0) {
+		printf("anxsw: no i2c, skipped\n");
+		return;
+	}
+	t = fdt_find_compatible("snps,dwc3");
+	if (t > 0 && fdt_get_reg(fdt_node(t), 0, &dreg) == 0)
+		dwc3_regs = pmap_mapdev(dreg.addr, dreg.size);
+	anxsw_i = 0;
+	anxsw_saved[0] = anx_rd(ANX_TCPC, 0xb4) & 0xff;
+	anxsw_saved[1] = anx_rd(ANX_TCPC, 0xb5) & 0xff;
+	anxsw_ltssm0 = dwc3_regs ? mmio_read32(dwc3_regs + DWC3_GDBGLTSSM) : 0;
+	printf("anxsw: sweep start, sw %02x/%02x, ltssm %#x, dsts %#x\n",
+	    anxsw_saved[0], anxsw_saved[1], anxsw_ltssm0,
+	    dwc3_regs ? mmio_read32(dwc3_regs + DWC3_DSTS) : 0);
+	timeout_set(&anxsw_to, anxsweep_step, NULL);
+	timeout_add_msec(&anxsw_to, 300);
+}
+
+/* combo index -> (reg0, reg1): ss pair in {0x20,0x10,0x00,0x30} first
+ * (the plausible ones), then the remaining SS states; dp pair in
+ * {0x00,0x01,0x02} (never both DP pairs).  144 combos, ~0.2 s each. */
+static void
+anxsweep_vals(int i, uint8_t *v0, uint8_t *v1)
+{
+	static const uint8_t ss_ord[] = { 0x20, 0x10, 0x00, 0x30 };
+	static const uint8_t dp_ord[] = { 0x00, 0x01, 0x02 };
+	int a, b, c, d;
+
+	/* outer: ss0, ss1 (16), then dp0, dp1 (9) -> enumerate dp fastest? no:
+	 * keep SS combos adjacent so a hit is found quickly */
+	i %= 144;
+	a = i / 36;			/* ss0 index 0..3 */
+	b = (i / 9) % 4;		/* ss1 index 0..3 */
+	c = (i / 3) % 3;		/* dp0 index 0..2 */
+	d = i % 3;			/* dp1 index 0..2 */
+	*v0 = ss_ord[a] | dp_ord[c];
+	*v1 = ss_ord[b] | dp_ord[d];
+}
+
+static void
+anxsweep_step(void *arg)
+{
+	uint8_t v0, v1;
+	uint32_t lt, ds;
+	int changed;
+
+	if (anxsw_i < 0)
+		return;
+	if (anxsw_i >= 144) {
+		(void)anx_wr(ANX_TCPC, 0xb4, anxsw_saved[0]);
+		(void)anx_wr(ANX_TCPC, 0xb5, anxsw_saved[1]);
+		printf("anxsw: sweep done (%d combos), restored %02x/%02x, "
+		    "ltssm %#x\n", anxsw_i, anxsw_saved[0], anxsw_saved[1],
+		    dwc3_regs ? mmio_read32(dwc3_regs + DWC3_GDBGLTSSM) : 0);
+		anxsw_i = -1;
+		return;
+	}
+	anxsweep_vals(anxsw_i, &v0, &v1);
+	(void)anx_wr(ANX_TCPC, 0xb4, v0);
+	(void)anx_wr(ANX_TCPC, 0xb5, v1);
+	delay(100000);	/* delay() is usec: let the crossbar + LTSSM settle */
+	lt = dwc3_regs ? mmio_read32(dwc3_regs + DWC3_GDBGLTSSM) : 0;
+	ds = dwc3_regs ? mmio_read32(dwc3_regs + DWC3_DSTS) : 0;
+	/* The ~15 s HS fallback also moves the LTSSM out of RX_DET, so an
+	 * LTSSM change alone is not a hit: only DSTS reporting SuperSpeed
+	 * means the crossbar actually passed the SS pairs. */
+	changed = (ds & DWC3_DSTS_CONNECTSPD) == DWC3_DSTS_SUPERSPEED;
+	printf("anxsw: #%d sw %02x/%02x (rd %02x/%02x) ltssm %#x dsts %#x%s\n",
+	    anxsw_i, v0, v1, anx_rd(ANX_TCPC, 0xb4) & 0xff,
+	    anx_rd(ANX_TCPC, 0xb5) & 0xff, lt, ds,
+	    changed ? "  <-- SUPER SPEED" :
+	    (lt & 0x1f) != (anxsw_ltssm0 & 0x1f) ? "  (ltssm moved)" : "");
+	if (changed) {
+		printf("anxsw: link may be up on sw %02x/%02x, holding\n",
+		    v0, v1);
+		anxsw_i = -1;
+		return;
+	}
+	anxsw_i++;
+	timeout_set(&anxsw_to, anxsweep_step, NULL);
+	timeout_add_msec(&anxsw_to, 60);
+}
+
 static int
 qci2c_attach(struct device *self, struct fdt_attach_args *fa)
 {
@@ -493,6 +646,11 @@ qci2c_attach(struct device *self, struct fdt_attach_args *fa)
 		anx7625_flash_rdid();
 	}
 	anx7625_report();
+	if (cmdline_get("anxdebug")) {
+		anx_dump_dt(anx, "anx7625");
+		anx_dump_dt(OF_parent(anx), "parent");
+		anx_dump_dt(node, "i2c");
+	}
 	if (cmdline_get("anxreset")) {
 		/* its supplies (always-on in the Linux DT, so Linux turns
 		 * them on; the firmware may not have) */
