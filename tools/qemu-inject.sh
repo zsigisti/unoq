@@ -12,15 +12,27 @@ open(sys.argv[2], 'w').write(base64.encodebytes(
     gzip.compress(open(sys.argv[1], 'rb').read(), 9)).decode())
 PY
 trap 'rm -f $B64' EXIT
-( sleep 6
+# NET=user / HOSTFWD like tools/qemu-run.sh: guest 10.0.2.15 behind QEMU
+# user networking; each hostfwd spec is forwarded to the same guest port.
+netargs=
+if [ "$NET" = user ]; then
+	fwd=
+	for f in $(echo "$HOSTFWD" | tr ',' ' '); do fwd="$fwd,hostfwd=$f"; done
+	netargs="-netdev user,id=n0$fwd -device virtio-net-device,netdev=n0"
+fi
+( sleep ${INJECT_DELAY:-6}
   printf 'stty -echo\n'
   printf 'b64decode -o %s.gz\nbegin-base64 644 x\n' "$GUEST"
   python3 - "$B64" <<'PY'
 import sys, time
 data = open(sys.argv[1]).read()
-for i in range(0, len(data), 512):
-    sys.stdout.write(data[i:i+512]); sys.stdout.flush()
-    time.sleep(0.02)
+# the guest tty drops bytes when we outrun it: small chunks, and a pause
+# between them (INJECT_CHUNK/INJECT_DELAY_MS tune the rate)
+chunk = int(__import__('os').environ.get('INJECT_CHUNK', '384'))
+pause = float(__import__('os').environ.get('INJECT_DELAY_MS', '60')) / 1000
+for i in range(0, len(data), chunk):
+    sys.stdout.write(data[i:i+chunk]); sys.stdout.flush()
+    time.sleep(pause)
 PY
   printf '====\nstty echo\ngunzip -f %s.gz\nchmod +x %s\n' "$GUEST" "$GUEST"
   [ -n "$EXTRA" ] && printf '%s\n' "$EXTRA"
@@ -30,4 +42,4 @@ PY
   -drive format=raw,file=fat:obj/base/esp,readonly=on -serial mon:stdio \
   -global virtio-mmio.force-legacy=false \
   -drive if=none,id=d0,format=raw,file=obj/disk.img \
-  -device virtio-blk-device,drive=d0 2>&1 | tr -d '\r'
+  -device virtio-blk-device,drive=d0 $netargs 2>&1 | tr -d '\r'
