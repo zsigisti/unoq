@@ -42,6 +42,7 @@
 #include <sys/socketvar.h>
 #include <sys/signalvar.h>
 #include <sys/pool.h>
+#include <net/netprof.h>
 
 /*
  * Primitive routines for operating on sockets and socket buffers
@@ -519,6 +520,7 @@ sbwait(struct sockbuf *sb)
 	MUTEX_ASSERT_LOCKED(&sb->sb_mtx);
 
 	sb->sb_flags |= SB_WAIT;
+	netprof_inc(np_sbwait);
 	return msleep_nsec(&sb->sb_cc, &sb->sb_mtx, prio, "sbwait",
 	    sb->sb_timeo_nsecs);
 }

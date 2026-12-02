@@ -27,6 +27,7 @@
 
 #include <net/if.h>
 #include <net/if_var.h>
+#include <net/netprof.h>
 
 #if NBPFILTER > 0
 #include <net/bpf.h>
@@ -776,9 +777,10 @@ ifiq_input(struct ifiqueue *ifiq, struct mbuf_list *ml)
 	}
 	mtx_leave(&ifiq->ifiq_mtx);
 
-	if (ml_empty(ml))
+	if (ml_empty(ml)) {
+		netprof_inc(np_ifiq_taskadd);
 		task_add(ifiq->ifiq_softnet, &ifiq->ifiq_task);
-	else
+	} else
 		ml_purge(ml);
 
 	return (len > ifiq_maxlen_return);
@@ -803,6 +805,7 @@ ifiq_enqueue_qlim(struct ifiqueue *ifiq, struct mbuf *m, unsigned int qlim)
 	caddr_t if_bpf = ifp->if_bpf;
 #endif
 
+	netprof_inc(np_ifiq_enq);
 	m->m_pkthdr.ph_ifidx = ifp->if_index;
 	m->m_pkthdr.ph_rtableid = ifp->if_rdomain;
 
@@ -841,6 +844,7 @@ ifiq_enqueue_qlim(struct ifiqueue *ifiq, struct mbuf *m, unsigned int qlim)
 		return (0);
 	}
 
+	netprof_inc(np_ifiq_taskadd);
 	task_add(ifiq->ifiq_softnet, &ifiq->ifiq_task);
 
 	return (0);
@@ -855,11 +859,13 @@ ifiq_process(void *arg)
 	if (ifiq_empty(ifiq))
 		return;
 
+	netprof_inc(np_ifiq_runs);
 	mtx_enter(&ifiq->ifiq_mtx);
 	ifiq->ifiq_dequeues++;
 	ml = ifiq->ifiq_ml;
 	ml_init(&ifiq->ifiq_ml);
 	mtx_leave(&ifiq->ifiq_mtx);
+	netprof_add(np_ifiq_run_pkts, ml_len(&ml));
 
 	if_input_process(ifiq->ifiq_if, &ml, ifiq->ifiq_idx);
 }

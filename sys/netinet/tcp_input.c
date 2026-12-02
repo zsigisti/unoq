@@ -81,6 +81,7 @@
 
 #include <net/if.h>
 #include <net/if_var.h>
+#include <net/netprof.h>
 #include <net/route.h>
 
 #include <netinet/if_ether.h>
@@ -360,9 +361,11 @@ tcp_input_mlist(struct mbuf_list *ml, int af)
 	struct socket *so = NULL;
 	struct mbuf *m;
 
+	netprof_inc(np_tcp_in_mlist_runs);
 	while ((m = ml_dequeue(ml)) != NULL) {
 		int off, nxt;
 
+		netprof_inc(np_tcp_in_mlist_pkts);
 		off = (long)m->m_pkthdr.ph_cookie;
 		m->m_pkthdr.ph_cookie = NULL;
 		nxt = tcp_input_solocked(&m, &off, IPPROTO_TCP, af, &so);
@@ -414,6 +417,8 @@ tcp_input_solocked(struct mbuf **mp, int *offp, int proto, int af,
 #endif
 
 	tcpstat_inc(tcps_rcvtotal);
+	netprof_inc(np_tcp_in_pkts);
+	netprof_add(np_tcp_in_bytes, m->m_pkthdr.len);
 
 	opti.ts_present = 0;
 	opti.maxseg = 0;
@@ -1033,6 +1038,8 @@ findpcb:
 			/* Packet has most recent segment, no urgent exists. */
 			tp->rcv_up = tp->rcv_nxt;
 			tcpstat_pkt(tcps_rcvpack, tcps_rcvbyte, tlen);
+			netprof_inc(np_tcp_in_data);
+			netprof_add(np_tcp_in_data_b, tlen);
 
 			TCP_SETUP_ACK(tp, tiflags, m);
 			/*
@@ -1055,6 +1062,30 @@ findpcb:
 				mtx_enter(&so->so_rcv.sb_mtx);
 				sbappendstream(&so->so_rcv, m);
 				mtx_leave(&so->so_rcv.sb_mtx);
+			}
+			/*
+			 * If accepting this segment opened the receive
+			 * window enough to be worth advertising (the
+			 * same thresholds tcp_output() uses to decide
+			 * on a window update), don't let the ACK sit in
+			 * the delayed-ACK timer: a window-limited peer
+			 * would otherwise idle for up to
+			 * tcp_delack_msecs per window.
+			 */
+			if ((tp->t_flags & (TF_ACKNOW|TF_NEEDOUTPUT)) == 0 &&
+			    TCP_TIMER_ISARMED(tp, TCPT_DELACK)) {
+				long win, adv, rcv_hiwat;
+
+				mtx_enter(&so->so_rcv.sb_mtx);
+				win = sbspace_locked(&so->so_rcv);
+				rcv_hiwat = (long)so->so_rcv.sb_hiwat;
+				mtx_leave(&so->so_rcv.sb_mtx);
+
+				adv = lmin(win, (long)TCP_MAXWIN << tp->rcv_scale) -
+				    (tp->rcv_adv - tp->rcv_nxt);
+				if (adv >= (long)(2 * tp->t_maxseg) ||
+				    2 * adv >= rcv_hiwat)
+					tp->t_flags |= TF_ACKNOW;
 			}
 			sorwakeup(so);
 			if (tp->t_flags & (TF_ACKNOW|TF_NEEDOUTPUT))
@@ -1954,6 +1985,8 @@ dodata:							/* XXX */
 			tp->rcv_nxt += tlen;
 			tiflags = th->th_flags & TH_FIN;
 			tcpstat_pkt(tcps_rcvpack, tcps_rcvbyte, tlen);
+			netprof_inc(np_tcp_in_data);
+			netprof_add(np_tcp_in_data_b, tlen);
 			if (so->so_rcv.sb_state & SS_CANTRCVMORE)
 				m_freem(m);
 			else {
