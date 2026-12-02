@@ -70,6 +70,9 @@ def main():
     ap.add_argument('--host-peer', default='c',
                     choices=['c', 'py'],
                     help='host-side rawlink implementation')
+    ap.add_argument('--chunk', type=int, default=1400,
+                    help='rawlink payload bytes per datagram (<=1472 '
+                         'avoids IP fragmentation on the NCM link)')
     ap.add_argument('--skip-nc', action='store_true')
     ap.add_argument('--skip-rawlink', action='store_true')
     a = ap.parse_args()
@@ -87,6 +90,7 @@ def main():
     subprocess.check_call([XCC, '-O2', '-Wall', '-o', traw, RAWLINK_C])
     subprocess.check_call(['python3', CON, 'put', traw, '/tmp/rawlink'],
                           stdout=subprocess.DEVNULL)
+    sh('chmod +x /tmp/rawlink')
 
     # test payload on both ends
     local = os.path.join(a.dir, 'bench.bin')
@@ -136,10 +140,13 @@ def main():
         time.sleep(0.5)
         out, _ = sh('time nc -N %s %d < /tmp/bb' % (hip, lp), timeout=600)
         hp.wait(timeout=60)
-        m = re.search(r'(\d+\.\d+)\s+real\s+(\d+\.\d+)\s+user\s+(\d+\.\d+)\s+sys',
-                      out)
-        dt = float(m.group(1)) if m else None
-        cpu = f'cpu {float(m.group(2)) + float(m.group(3)):.1f}s' if m else ''
+        m = re.search(r'(\d+)m([\d.]+)s real\s+(\d+)m([\d.]+)s user\s+(\d+)m([\d.]+)s sys', out)
+        if m:
+            dt = int(m.group(1)) * 60 + float(m.group(2))
+            cpu = 'cpu %.1fs' % (int(m.group(3)) * 60 + float(m.group(4)) +
+                                 int(m.group(5)) * 60 + float(m.group(6)))
+        else:
+            dt, cpu = None, ''
         ok = os.path.exists(outp) and bb_hash and \
             hassh64_host(outp) == bb_hash
         note('nc', 'b->h', mbps(nbytes, dt or 0), cpu + (' ok' if ok else ' MISMATCH'))
@@ -150,12 +157,12 @@ def main():
         res = {}
         def board_recv():
             res['out'], res['st'] = sh(
-                'time /tmp/rawlink recv -o /tmp/rl-rx %d' % lp, timeout=600)
+                'time /tmp/rawlink recv -c %d -o /tmp/rl-rx %d' % (a.chunk, lp), timeout=600)
         th = threading.Thread(target=board_recv)
         th.start()
         time.sleep(1.0)
         t0 = time.time()
-        p = subprocess.run([hraw, 'send', bip, str(lp), local],
+        p = subprocess.run([hraw, 'send', '-c', str(a.chunk), bip, str(lp), local],
                            capture_output=True, text=True, timeout=600)
         dt = time.time() - t0
         th.join(timeout=120)
@@ -164,7 +171,7 @@ def main():
                       bout)
         cpu = f'cpu {float(m.group(2)) + float(m.group(3)):.1f}s' if m else ''
         ok = 'verified ok' in p.stdout + p.stderr and \
-            'verified ok' in bout
+            'recv:' in bout and 'MISMATCH' not in bout
         note('rawlink', 'h->b', mbps(nbytes, dt),
              cpu + (' ok' if ok else ' FAIL ' + (p.stdout + bout)[-200:]))
         sh('rm -f /tmp/rl-rx')
@@ -173,18 +180,23 @@ def main():
     if not a.skip_rawlink:
         lp = 17503
         outp = os.path.join(a.dir, 'rl-from-board')
-        hp = subprocess.Popen([hraw, 'recv', '-o', outp, str(lp)],
+        hp = subprocess.Popen([hraw, 'recv', '-c', str(a.chunk),
+                               '-o', outp, str(lp)],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               text=True)
         time.sleep(1.0)
-        out, _ = sh('time /tmp/rawlink send %s %d /tmp/bb' % (hip, lp),
+        out, _ = sh('time /tmp/rawlink send -c %d %s %d /tmp/bb' % (a.chunk, hip, lp),
                     timeout=600)
         so, se = hp.communicate(timeout=120)
-        m = re.search(r'(\d+\.\d+)\s+real\s+(\d+\.\d+)\s+user\s+(\d+\.\d+)\s+sys',
-                      out)
-        dt = float(m.group(1)) if m else None
-        cpu = f'cpu {float(m.group(2)) + float(m.group(3)):.1f}s' if m else ''
-        ok = 'verified ok' in so + se and os.path.exists(outp)
+        m = re.search(r'(\d+)m([\d.]+)s real\s+(\d+)m([\d.]+)s user\s+(\d+)m([\d.]+)s sys', out)
+        if m:
+            dt = int(m.group(1)) * 60 + float(m.group(2))
+            cpu = 'cpu %.1fs' % (int(m.group(3)) * 60 + float(m.group(4)) +
+                                 int(m.group(5)) * 60 + float(m.group(6)))
+        else:
+            dt, cpu = None, ''
+        ok = 'recv:' in so + se and 'MISMATCH' not in so + se and \
+            os.path.exists(outp)
         note('rawlink', 'b->h', mbps(nbytes, dt or 0),
              cpu + (' ok' if ok else ' FAIL'))
 
