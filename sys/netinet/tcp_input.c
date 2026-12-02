@@ -1063,6 +1063,30 @@ findpcb:
 				sbappendstream(&so->so_rcv, m);
 				mtx_leave(&so->so_rcv.sb_mtx);
 			}
+			/*
+			 * If accepting this segment opened the receive
+			 * window enough to be worth advertising (the
+			 * same thresholds tcp_output() uses to decide
+			 * on a window update), don't let the ACK sit in
+			 * the delayed-ACK timer: a window-limited peer
+			 * would otherwise idle for up to
+			 * tcp_delack_msecs per window.
+			 */
+			if ((tp->t_flags & (TF_ACKNOW|TF_NEEDOUTPUT)) == 0 &&
+			    TCP_TIMER_ISARMED(tp, TCPT_DELACK)) {
+				long win, adv, rcv_hiwat;
+
+				mtx_enter(&so->so_rcv.sb_mtx);
+				win = sbspace_locked(&so->so_rcv);
+				rcv_hiwat = (long)so->so_rcv.sb_hiwat;
+				mtx_leave(&so->so_rcv.sb_mtx);
+
+				adv = lmin(win, (long)TCP_MAXWIN << tp->rcv_scale) -
+				    (tp->rcv_adv - tp->rcv_nxt);
+				if (adv >= (long)(2 * tp->t_maxseg) ||
+				    2 * adv >= rcv_hiwat)
+					tp->t_flags |= TF_ACKNOW;
+			}
 			sorwakeup(so);
 			if (tp->t_flags & (TF_ACKNOW|TF_NEEDOUTPUT))
 				(void) tcp_output(tp);
