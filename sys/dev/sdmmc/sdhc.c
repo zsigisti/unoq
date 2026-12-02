@@ -693,6 +693,23 @@ sdhc_attach_common(struct sdhc *s)
 	printf("%s: eMMC, rev %d, %u MiB, %s\n", s->name, ext[192],
 	    secs / 2048, s->writable ? "read-write" :
 	    "read-only (emmc=rw to allow writes)");
+
+	{
+		uint32_t caps = rd4(s, SDHC_CAPABILITIES);
+		uint32_t cc = rd4(s, SDHC_CLOCK_CTL);
+		uint32_t base = (caps >> 8) & 0xff;	/* MHz */
+		uint32_t div = (cc >> 8) & 0xff;
+		printf("%s: caps %#x clock_ctl %#x base %uMHz/%uMHz "
+		    "div %u -> %uMHz\n", s->name, caps, cc,
+		    base * 2, base, div, div ? base * 1000 / (2 * div) : 0);
+		printf("%s: extcsd 168-219:", s->name);
+		for (int i = 168; i <= 219; i++)
+			printf(" %02x", ext[i]);
+		printf("\n%s: extcsd 33:%02x 51:%02x 62-64:%02x %02x %02x "
+		    "165:%02x 226:%02x 255:%02x\n", s->name, ext[33],
+		    ext[51], ext[62], ext[63], ext[64], ext[165], ext[226],
+		    ext[255]);
+	}
 	free(ext, M_TEMP, 512);
 
 	if (s->opt_pio)
