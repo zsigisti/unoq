@@ -834,6 +834,52 @@ anx7625_probe(void)
 	    (anx_rd(ANX_RX_P0, STATUS_REGISTER) >> 1) & 1,
 	    anx_rd(ANX_RX_P0, STATUS_REGISTER) & 0x7c);
 
+	/* ANX7447 flash_operation_init(), adapted to the 7625 map:
+	 * 1. read a TCPC reg to wake the chip,
+	 * 2. stop/reset the on-chip MCU (0x88 bit6 STOP_MAIN_OCM),
+	 * 3. dummy flash read: wakes the SPI flash from deep
+	 *    power-down and proves the engine runs.
+	 * Then all ops use OR-ed control writes. */
+	(void)anx_rd(ANX_TCPC, 0);
+	delay(10000);
+	(void)anx_wr(ANX_RX_P0, 0x88, 0x40);
+	delay(1000);
+	anx_wr(ANX_RX_P0, 0x0f, 0);
+	anx_wr(ANX_RX_P0, FLASH_ADDR_L_REG, 0);
+	anx_wr(ANX_RX_P0, FLASH_LEN_H_REG, 0);
+	anx_wr(ANX_RX_P0, FLASH_LEN_L_REG, 31);
+	{
+		int c = anx_rd(ANX_RX_P0, FLASH_RW_CTRL);
+		(void)anx_wr(ANX_RX_P0, FLASH_RW_CTRL,
+		    (c < 0 ? 0 : c) | RW_FLASH_READ);
+	}
+	st = anx_sta_wait(500);
+	printf("anxprobe: wake-read sta %#x stat38 %#x\n", st,
+	    anx_rd(ANX_RX_P0, STATUS_REGISTER));
+	anx_buf_dump("anxprobe: wake-read buf");
+	/* and now with the engine (hopefully) awake: rdid + a real read */
+	{
+		int c = anx_rd(ANX_RX_P0, FLASH_RW_CTRL);
+		(void)anx_wr(ANX_RX_P0, FLASH_RW_CTRL,
+		    (c < 0 ? 0 : c) | RW_RDID_READ_EN);
+	}
+	st = anx_sta_wait(300);
+	printf("anxprobe: rdid-wake sta %#x\n", st);
+	anx_buf_dump("anxprobe: rdid-wake buf");
+	anx_flash_try(0x0000, 0);
+	anx_flash_try(0x91a0, 0);
+	/* write-enable + status register, OR-style */
+	{
+		int c = anx_rd(ANX_RX_P0, FLASH_RW_CTRL);
+		(void)anx_wr(ANX_RX_P0, FLASH_RW_CTRL,
+		    (c < 0 ? 0 : c) | RW_GENERAL_INSTR);
+	}
+	(void)anx_wr(ANX_RX_P0, GENERAL_INSTR_TYPE, GI_WRITE_ENABLE);
+	st = anx_sta_wait(300);
+	printf("anxprobe: wen-wake sta %#x stat38 %#x\n", st,
+	    anx_rd(ANX_RX_P0, STATUS_REGISTER));
+	(void)anx_wr(ANX_RX_P0, GENERAL_INSTR_TYPE, GI_WRITE_DISABLE);
+
 	/* XTAL_FRQ_SEL was never set on this boot: the mask ROM ran with
 	 * whatever default, and every flash op so far used the 19.2 MHz
 	 * setting while the board has a 27 MHz xtal.  The MI2 driver
