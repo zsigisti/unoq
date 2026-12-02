@@ -59,6 +59,7 @@ extern char *fdt_get_str(u_int32_t);	/* fdt.c, not in fdt.h */
 #define SLV_ADDR_SHFT		9
 
 static vaddr_t	i2c_base;
+int		qci2c_ready;	/* attach finished: the bus is safe to share */
 static uint32_t	last_status;
 
 static inline uint32_t rd(uint32_t r) { return mmio_read32(i2c_base + r); }
@@ -427,12 +428,14 @@ anx_dump_dt(int handle, const char *tag)
 	}
 	name = (char *)node + 4;
 	printf("anx7625: dt %s '%s':\n", tag, name);
-	/* past the NUL-terminated, 4-aligned node name */
-	p = (uint32_t *)node + 1;
-	while (*(char *)p)
-		p++;
-	p++;
-	p = (uint32_t *)(((uintptr_t)p + 3) & ~(uintptr_t)3);
+	/* past the NUL-terminated, 4-aligned node name; scan bytes, the
+	 * name's last word need not start with a NUL */
+	{
+		char *np = name;
+		while (*np)
+			np++;
+		p = (uint32_t *)(((uintptr_t)np + 4) & ~(uintptr_t)3);
+	}
 	while (betoh32(*p) == FDT_PROPERTY) {
 		uint32_t len = betoh32(p[1]);
 		char *pname = fdt_get_str(betoh32(p[2]));
@@ -467,20 +470,39 @@ anx_dump_dt(int handle, const char *tag)
 
 static vaddr_t	dwc3_regs;
 static struct	timeout anxsw_to;
-static int	anxsw_i = -1;
+static int	anxsw_i = -1;	/* -2: still waiting for the i2c */
+static int	anxsw_wait;
 static uint32_t anxsw_ltssm0;
 static uint8_t	anxsw_saved[2];
 
 static void	anxsweep_step(void *);
+static void	anxsweep_begin(void);
 
 void
 anxsweep_start(void)
+{
+	if (!qci2c_ready) {
+		/* dwc3 usually attaches before the GENI i2c; the sweep must
+		 * not touch the bus while qci2c's own probe is mid-transfer */
+		printf("anxsw: i2c not up yet, waiting\n");
+		anxsw_i = -2;
+		anxsw_wait = 0;
+		timeout_set(&anxsw_to, anxsweep_step, NULL);
+		timeout_add_msec(&anxsw_to, 250);
+		return;
+	}
+	anxsweep_begin();
+}
+
+static void
+anxsweep_begin(void)
 {
 	int t;
 	struct fdt_reg dreg;
 
 	if (i2c_base == 0) {
 		printf("anxsw: no i2c, skipped\n");
+		anxsw_i = -1;
 		return;
 	}
 	t = fdt_find_compatible("snps,dwc3");
@@ -525,6 +547,20 @@ anxsweep_step(void *arg)
 	uint32_t lt, ds;
 	int changed;
 
+	if (anxsw_i == -2) {
+		if (!qci2c_ready) {
+			if (++anxsw_wait < 240) {
+				timeout_set(&anxsw_to, anxsweep_step, NULL);
+				timeout_add_msec(&anxsw_to, 250);
+			} else {
+				printf("anxsw: i2c never came up, giving up\n");
+				anxsw_i = -1;
+			}
+			return;
+		}
+		anxsweep_begin();
+		return;
+	}
 	if (anxsw_i < 0)
 		return;
 	if (anxsw_i >= 144) {
@@ -610,8 +646,10 @@ qci2c_attach(struct device *self, struct fdt_attach_args *fa)
 	wr(SE_I2C_SCL_COUNTERS, (10U << 20) | (12U << 10) | 26);
 	printf("qci2c at %#llx: GENI I2C (SE%d)\n",
 	    (unsigned long long)reg.addr, se);
-	if (!cmdline_get("anxdebug"))
+	if (!cmdline_get("anxdebug")) {
+		qci2c_ready = 1;
 		return 0;
+	}
 	if (cmdline_get("i2cscan"))
 		i2c_probe_raw();
 	if (cmdline_get("anxpin")) {
@@ -661,6 +699,7 @@ qci2c_attach(struct device *self, struct fdt_attach_args *fa)
 			i2c_scan();
 		anx7625_report();
 	}
+	qci2c_ready = 1;
 	return 0;
 }
 
