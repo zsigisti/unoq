@@ -79,6 +79,7 @@
 
 #include <net/if.h>
 #include <net/if_var.h>
+#include <net/netprof.h>
 #if NPF > 0
 #include <net/pfvar.h>
 #endif
@@ -212,6 +213,7 @@ tcp_output(struct tcpcb *tp)
 #endif /* defined(TCP_SIGNATURE) && defined(DIAGNOSTIC) */
 
 	now = tcp_now();
+	netprof_inc(np_tcp_out_calls);
 
 	mtx_enter(&so->so_snd.sb_mtx);
 	doing_sosend = soissending(so);
@@ -683,9 +685,13 @@ send:
 			m_copydata(so->so_snd.sb_mb, off, (int) len,
 			    mtod(m, caddr_t) + hdrlen);
 			m->m_len += len;
+			netprof_inc(np_tcp_out_copydata);
+			netprof_add(np_tcp_out_copydata_b, len);
 		} else {
 			m->m_next = m_copym(so->so_snd.sb_mb, off, (int) len,
 			    M_NOWAIT);
+			netprof_inc(np_tcp_out_copym);
+			netprof_add(np_tcp_out_copym_b, len);
 			if (m->m_next == 0) {
 				(void) m_free(m);
 				error = ENOBUFS;
@@ -705,6 +711,7 @@ send:
 			flags |= TH_PUSH;
 		tp->t_sndtime = now;
 	} else {
+		netprof_inc(np_tcp_out_winup);
 		if (tp->t_flags & TF_ACKNOW)
 			tcpstat_inc(tcps_sndacks);
 		else if (flags & (TH_SYN|TH_FIN|TH_RST))
@@ -734,6 +741,7 @@ send:
 
 	/* Enable TSO and specify the size of the resulting segments. */
 	if (tso) {
+		netprof_inc(np_tcp_out_tso);
 		SET(m->m_pkthdr.csum_flags, M_TCP_TSO);
 		m->m_pkthdr.ph_mss = tp->t_maxseg;
 	}
@@ -1090,6 +1098,9 @@ send:
 		break;
 #endif /* INET6 */
 	}
+
+	netprof_inc(np_tcp_out_segs);
+	netprof_add(np_tcp_out_bytes, len);
 
 	if (error) {
 out:

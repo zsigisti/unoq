@@ -44,6 +44,7 @@
 #include <net/if.h>
 #include <net/if_var.h>
 #include <net/if_enc.h>
+#include <net/netprof.h>
 #include <net/route.h>
 
 #include <netinet/in.h>
@@ -111,6 +112,8 @@ ip_output(struct mbuf *m, struct mbuf *opt, struct route *ro, int flags,
 	u_int orig_rtableid;
 
 	NET_ASSERT_LOCKED();
+	netprof_inc(np_ip_out_calls);
+	netprof_add(np_ip_out_bytes, m->m_pkthdr.len);
 
 #ifdef	DIAGNOSTIC
 	if ((m->m_flags & M_PKTHDR) == 0)
