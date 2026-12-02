@@ -512,7 +512,8 @@ recv_main(int argc, char **argv)
 		die(out);
 	setvbuf(f, NULL, _IOFBF, 1 << 20);
 	hassh64_init(&fhs, 0);
-	t0 = last_prog = now();
+	last_prog = now();
+	t0 = 0;	/* transfer clock starts at the first packet */
 	fprintf(stderr, "rawlink: listening on udp/%d -> %s\n", port, out);
 
 	while (1) {
@@ -542,6 +543,8 @@ recv_main(int argc, char **argv)
 		if (n < HDATA)
 			continue;
 		last_prog = now();
+		if (!t0)
+			t0 = last_prog;
 
 		if (rx[0] == TYPE_DATA) {
 			uint16_t len = g16(rx + 2);
