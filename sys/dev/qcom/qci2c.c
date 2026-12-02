@@ -834,6 +834,37 @@ anx7625_probe(void)
 	    (anx_rd(ANX_RX_P0, STATUS_REGISTER) >> 1) & 1,
 	    anx_rd(ANX_RX_P0, STATUS_REGISTER) & 0x7c);
 
+	/* 7447 also resets the OCM via OCM_CTRL_0 (0x6e) bit6 and the
+	 * "core" via R_I2C_0 (0x80) COL_CORE_RESET bit7.  On the 7625
+	 * the same-numbered regs exist in the dump; try both resets,
+	 * then the unprotect sequence (WRITE_STATUS_EN + status&0x43)
+	 * and one more read. */
+	{
+		int c;
+		(void)anx_wr(ANX_RX_P0, 0x6e, (anx_rd(ANX_RX_P0, 0x6e) & 0xff) | 0x40);
+		delay(1000);
+		(void)anx_wr(ANX_RX_P0, 0x6e, (anx_rd(ANX_RX_P0, 0x6e) & 0xff) & ~0x40);
+		c = anx_rd(ANX_RX_P0, 0x80);
+		(void)anx_wr(ANX_RX_P0, 0x80, (c < 0 ? 0 : c) | 0x80);
+		delay(1000);
+		(void)anx_wr(ANX_RX_P0, 0x80, (c < 0 ? 0 : c) & ~0x80);
+	}
+	delay(10000);
+	anx_flash_try(0x0000, 0);
+	/* write-status unprotect: STATUS_REGISTER_IN(0x34)=0x00 then
+	 * WRITE_STATUS_EN, per 7447 flash_unprotect */
+	(void)anx_wr(ANX_RX_P0, STATUS_REG_IN, 0x00);
+	{
+		int c = anx_rd(ANX_RX_P0, FLASH_RW_CTRL);
+		(void)anx_wr(ANX_RX_P0, FLASH_RW_CTRL,
+		    (c < 0 ? 0 : c) | RW_WRITE_STATUS_EN);
+	}
+	st = anx_sta_wait(300);
+	printf("anxprobe: wrstatus sta %#x stat38 %#x\n", st,
+	    anx_rd(ANX_RX_P0, STATUS_REGISTER));
+	anx_flash_try(0x0000, 0);
+	anx_flash_try(0x91a0, 0);
+
 	/* ANX7447 flash_operation_init(), adapted to the 7625 map:
 	 * 1. read a TCPC reg to wake the chip,
 	 * 2. stop/reset the on-chip MCU (0x88 bit6 STOP_MAIN_OCM),
