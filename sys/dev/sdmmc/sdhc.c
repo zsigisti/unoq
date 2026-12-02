@@ -723,6 +723,10 @@ try_timing(struct sdhc *s, uint8_t *ext0)
 			goto out;
 		changed |= 2;
 	} else if (mode == 2) {
+		if (ext0[185] < 1 &&		/* DDR52 needs HS first */
+		    (err = extcsd_wr(s, 185, 1)) != 0)
+			goto out;
+		changed |= 2;
 		if (ext0[183] != 6 &&		/* 8-bit DDR */
 		    (err = extcsd_wr(s, 183, 6)) != 0)
 			goto out;
