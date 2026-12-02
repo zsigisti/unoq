@@ -53,6 +53,7 @@
 #include <sys/refcnt.h>
 
 #include <net/if.h>
+#include <net/netprof.h>
 
 #ifdef DDB
 #include <machine/db_machdep.h>
@@ -604,10 +605,14 @@ sosend(struct socket *so, struct mbuf *addr, struct uio *uio, struct mbuf *top,
 	int error;
 	int atomic = sosendallatonce(so) || top;
 
-	if (uio)
+	netprof_inc(np_sosend_calls);
+	if (uio) {
+		netprof_add(np_sosend_bytes, uio->uio_resid);
 		resid = uio->uio_resid;
-	else
+	} else {
+		netprof_add(np_sosend_bytes, top->m_pkthdr.len);
 		resid = top->m_pkthdr.len;
+	}
 	/* MSG_EOR on a SOCK_STREAM socket is invalid. */
 	if (so->so_type == SOCK_STREAM && (flags & MSG_EOR)) {
 		m_freem(top);

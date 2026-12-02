@@ -80,6 +80,7 @@
 
 #include <net/if.h>
 #include <net/if_var.h>
+#include <net/netprof.h>
 
 #include <netinet/in.h>
 #include <netinet/in_var.h>
@@ -840,6 +841,7 @@ tcp_send(struct socket *so, struct mbuf *m, struct mbuf *nam,
 
 	soassertlocked(so);
 
+	netprof_inc(np_tcp_send_calls);
 	if (control && control->m_len) {
 		error = EINVAL;
 		goto out;
@@ -854,6 +856,8 @@ tcp_send(struct socket *so, struct mbuf *m, struct mbuf *nam,
 	mtx_enter(&so->so_snd.sb_mtx);
 	sbappendstream(&so->so_snd, m);
 	mtx_leave(&so->so_snd.sb_mtx);
+	if (m)
+		netprof_add(np_tcp_send_bytes, m->m_pkthdr.len);
 	m = NULL;
 
 	error = tcp_output(tp);
@@ -1495,6 +1499,18 @@ tcp_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp,
 	}
 	case TCPCTL_STATS:
 		return (tcp_sysctl_tcpstat(oldp, oldlenp, newp));
+
+	case TCPCTL_NETPROF: {
+		uint64_t *buf;
+		size_t buflen = np_nctrs * sizeof(uint64_t);
+		int error;
+
+		buf = malloc(buflen, M_SYSCTL, M_WAITOK);
+		counters_read(netprofcounters, buf, np_nctrs, NULL);
+		error = sysctl_struct(oldp, oldlenp, newp, newlen, buf, buflen);
+		free(buf, M_SYSCTL, buflen);
+		return (error);
+	}
 
 	case TCPCTL_SYN_USE_LIMIT:
 		oval = nval = atomic_load_int(&tcp_syn_use_limit);

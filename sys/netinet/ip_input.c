@@ -50,6 +50,7 @@
 #include <net/if.h>
 #include <net/if_var.h>
 #include <net/if_dl.h>
+#include <net/netprof.h>
 #include <net/route.h>
 #include <net/netisr.h>
 
@@ -342,6 +343,8 @@ ipv4_input(struct ifnet *ifp, struct mbuf *m, struct netstack *ns)
 {
 	int off, nxt;
 
+	netprof_inc(np_ip_in_calls);
+	netprof_add(np_ip_in_bytes, m->m_pkthdr.len);
 	off = 0;
 	nxt = ip_input_if(&m, &off, IPPROTO_IPV4, AF_UNSPEC, ifp, ns);
 	KASSERT(nxt == IPPROTO_DONE);

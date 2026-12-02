@@ -87,6 +87,7 @@
 #include <net/if.h>
 #include <net/if_dl.h>
 #include <net/if_types.h>
+#include <net/netprof.h>
 #include <net/route.h>
 #include <net/netisr.h>
 
@@ -986,6 +987,7 @@ if_output_local(struct ifnet *ifp, struct mbuf *m, sa_family_t af)
 	struct ifiqueue *ifiq;
 	unsigned int flow = 0;
 
+	netprof_inc(np_ifout_local);
 	m->m_pkthdr.ph_family = af;
 
 	if (ISSET(m->m_pkthdr.csum_flags, M_FLOWID))
@@ -1009,6 +1011,7 @@ if_input_proto(struct ifnet *ifp, struct mbuf *m,
 
 	m->m_pkthdr.ph_ifidx = ifp->if_index;
 	m->m_pkthdr.ph_cookie = input;
+	netprof_inc(np_nsproto_enq);
 	ml_enqueue(&ns->ns_proto, m);
 }
 
@@ -1034,6 +1037,8 @@ if_input_process(struct ifnet *ifp, struct mbuf_list *ml, unsigned int idx)
 
 	sn = net_sn(idx);
 	ns = &sn->sn_netstack;
+	netprof_inc(np_ifin_runs);
+	netprof_add(np_ifin_pkts, ml_len(ml));
 	ml_init(&ns->ns_input);
 	ml_init(&ns->ns_proto);
 
