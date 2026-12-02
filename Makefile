@@ -45,7 +45,8 @@ KCFLAGS	 = --target=aarch64-none-elf -ffreestanding -fno-builtin -nostdinc \
 
 KSRCS	 = $(filter-out $(foreach o,$(KOPT_OFF),$(KOPT_SRCS_$(o))) $(KSRCS_DROP), \
 	   $(shell find sys -name '*.c' -o -name '*.S' | grep -v '/userland/' | sort))
-KOBJS	 = $(patsubst %,$(OBJ)/%.o,$(KSRCS)) $(OBJ)/syscalls.c.o
+KOBJS	 = $(patsubst %,$(OBJ)/%.o,$(KSRCS)) $(OBJ)/syscalls.c.o \
+	   $(OBJ)/linux_syscalls.c.o
 SYSSRCS	 = $(filter %.c,$(KSRCS))
 
 ECFLAGS	 = -Istand/efiboot/include --target=aarch64-unknown-windows -ffreestanding -fshort-wchar \
@@ -104,6 +105,13 @@ $(OBJ)/syscalls.c: tools/mksyscalls.py sys/sys/syscall.h $(SYSSRCS) $(OBJ)/kopts
 	python3 tools/mksyscalls.py sys/sys/syscall.h $@ $(SYSSRCS)
 
 $(OBJ)/syscalls.c.o: $(OBJ)/syscalls.c | $(OBJ)/include/machine
+	@echo "  CC  $<"; $(CC) $(KCFLAGS) -c $< -o $@
+
+$(OBJ)/linux_syscalls.c: tools/genlinux.py sys/sys/linux_syscall.h sys/kern/sys_linux.c
+	@mkdir -p $(OBJ)
+	python3 tools/genlinux.py sys/sys/linux_syscall.h $@ sys/kern/sys_linux.c
+
+$(OBJ)/linux_syscalls.c.o: $(OBJ)/linux_syscalls.c | $(OBJ)/include/machine
 	@echo "  CC  $<"; $(CC) $(KCFLAGS) -c $< -o $@
 
 # the profile's root tree, packed by tools/build-userland.sh
