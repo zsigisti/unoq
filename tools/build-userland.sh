@@ -127,6 +127,16 @@ extra_swaptest() {
 extra_flocktest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/flocktest tests/flock/flocktest.c
 }
+# linuxulator: a freestanding Linux-ABI test (raw svc #0, no libc).
+# clang's aarch64-linux-gnu target emits a SYSV ELF with no OpenBSD
+# marker, so exec tags it PS_LINUX and the linux_sysent table applies.
+extra_linux() {
+	mkdir -p obj/build
+	clang --target=aarch64-linux-gnu -nostdlib -static -ffreestanding \
+	    -fno-stack-protector -O2 -c tests/linux/linuxtest.c \
+	    -o obj/build/linuxtest.o || return 1
+	ld.lld -static -o $R/usr/bin/linuxtest obj/build/linuxtest.o
+}
 # raw /dev/rvdX I/O: unaligned writes and end-of-partition reads (tests/disk)
 extra_rawtest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/rawtest tests/disk/rawtest.c

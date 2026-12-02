@@ -51,6 +51,119 @@ int	linux_nolinux(struct proc *p, uint64_t *args, register_t *retval)
 	return ENOSYS;
 }
 
+/*
+ * BSD errno -> Linux (asm-generic) errno.  The two numberings agree for
+ * the low common cases but diverge from EAGAIN on; syscall() applies
+ * this before negating the result into x0 for PS_LINUX processes.
+ * BSD-only errors with no Linux counterpart map to the closest Linux
+ * errno rather than leaking a meaningless number.
+ */
+int
+linux_errno(int e)
+{
+	/* Linux asm-generic errno.h values; identity where they agree */
+	static const int16_t map[] = {
+		[1] = 1,	/* EPERM */
+		[2] = 2,	/* ENOENT */
+		[3] = 3,	/* ESRCH */
+		[4] = 4,	/* EINTR */
+		[5] = 5,	/* EIO */
+		[6] = 6,	/* ENXIO */
+		[7] = 7,	/* E2BIG */
+		[8] = 8,	/* ENOEXEC */
+		[9] = 9,	/* EBADF */
+		[10] = 10,	/* ECHILD */
+		[11] = 35,	/* EDEADLK */
+		[12] = 12,	/* ENOMEM */
+		[13] = 13,	/* EACCES */
+		[14] = 14,	/* EFAULT */
+		[15] = 15,	/* ENOTBLK */
+		[16] = 16,	/* EBUSY */
+		[17] = 17,	/* EEXIST */
+		[18] = 18,	/* EXDEV */
+		[19] = 19,	/* ENODEV */
+		[20] = 20,	/* ENOTDIR */
+		[21] = 21,	/* EISDIR */
+		[22] = 22,	/* EINVAL */
+		[23] = 23,	/* ENFILE */
+		[24] = 24,	/* EMFILE */
+		[25] = 25,	/* ENOTTY */
+		[26] = 26,	/* ETXTBSY */
+		[27] = 27,	/* EFBIG */
+		[28] = 28,	/* ENOSPC */
+		[29] = 29,	/* ESPIPE */
+		[30] = 30,	/* EROFS */
+		[31] = 31,	/* EMLINK */
+		[32] = 32,	/* EPIPE */
+		[33] = 33,	/* EDOM */
+		[34] = 34,	/* ERANGE */
+		[35] = 11,	/* EAGAIN */
+		[36] = 115,	/* EINPROGRESS */
+		[37] = 114,	/* EALREADY */
+		[38] = 88,	/* ENOTSOCK */
+		[39] = 89,	/* EDESTADDRREQ */
+		[40] = 90,	/* EMSGSIZE */
+		[41] = 91,	/* EPROTOTYPE */
+		[42] = 92,	/* ENOPROTOOPT */
+		[43] = 93,	/* EPROTONOSUPPORT */
+		[44] = 94,	/* ESOCKTNOSUPPORT */
+		[45] = 95,	/* EOPNOTSUPP */
+		[46] = 96,	/* EPFNOSUPPORT */
+		[47] = 97,	/* EAFNOSUPPORT */
+		[48] = 98,	/* EADDRINUSE */
+		[49] = 99,	/* EADDRNOTAVAIL */
+		[50] = 100,	/* ENETDOWN */
+		[51] = 101,	/* ENETUNREACH */
+		[52] = 102,	/* ENETRESET */
+		[53] = 103,	/* ECONNABORTED */
+		[54] = 104,	/* ECONNRESET */
+		[55] = 105,	/* ENOBUFS */
+		[56] = 106,	/* EISCONN */
+		[57] = 107,	/* ENOTCONN */
+		[58] = 108,	/* ESHUTDOWN */
+		[59] = 109,	/* ETOOMANYREFS */
+		[60] = 110,	/* ETIMEDOUT */
+		[61] = 111,	/* ECONNREFUSED */
+		[62] = 40,	/* ELOOP */
+		[63] = 36,	/* ENAMETOOLONG */
+		[64] = 112,	/* EHOSTDOWN */
+		[65] = 113,	/* EHOSTUNREACH */
+		[66] = 39,	/* ENOTEMPTY */
+		[67] = 11,	/* EPROCLIM: no Linux errno, EAGAIN */
+		[68] = 11,	/* EUSERS: no Linux errno, EAGAIN */
+		[69] = 122,	/* EDQUOT */
+		[70] = 116,	/* ESTALE */
+		[71] = 66,	/* EREMOTE */
+		[72] = 5,	/* EBADRPC: no Linux errno, EIO */
+		[73] = 5,	/* ERPCMISMATCH */
+		[74] = 5,	/* EPROGUNAVAIL */
+		[75] = 5,	/* EPROGMISMATCH */
+		[76] = 5,	/* EPROCUNAVAIL */
+		[77] = 37,	/* ENOLCK */
+		[78] = 38,	/* ENOSYS */
+		[79] = 22,	/* EFTYPE: no Linux errno, EINVAL */
+		[80] = 1,	/* EAUTH: no Linux errno, EPERM */
+		[81] = 1,	/* ENEEDAUTH */
+		[82] = 13,	/* EIPSEC: EACCES */
+		[83] = 61,	/* ENOATTR -> ENODATA */
+		[84] = 84,	/* EILSEQ */
+		[85] = 123,	/* ENOMEDIUM */
+		[86] = 124,	/* EMEDIUMTYPE */
+		[87] = 75,	/* EOVERFLOW */
+		[88] = 125,	/* ECANCELED */
+		[89] = 43,	/* EIDRM */
+		[90] = 42,	/* ENOMSG */
+		[91] = 95,	/* ENOTSUP */
+		[92] = 74,	/* EBADMSG */
+		[93] = 131,	/* ENOTRECOVERABLE */
+		[94] = 130,	/* EOWNERDEAD */
+		[95] = 71,	/* EPROTO */
+	};
+	if (e >= 1 && e <= ELAST)
+		return map[e];
+	return e;
+}
+
 /* native handlers we forward to (same register-argument ABI) */
 #define BSD(n)	extern sy_call_t sys_##n;
 
@@ -387,8 +500,12 @@ linux_getdents64(SYSARGS)
 		}
 		outlen = op - obuf;
 	}
-	if (outlen)
-		err = copyout(obuf, (void *)args[1], outlen);
+	if (outlen) {
+		if ((err = copyout(obuf, (void *)args[1], outlen)) != 0)
+			goto out2;
+	}
+	retval[0] = outlen;
+out2:
 out:
 	free(kbuf, M_TEMP, ksize);
 	free(obuf, M_TEMP, ksize);
@@ -432,11 +549,11 @@ linux_mprotect(SYSARGS)
 int
 linux_brk(SYSARGS)
 {
-	int err = sys_obreak(p, args, retval);
-
-	/* brk(2) returns the new break, or the unchanged one on error */
+	/* Linux brk(2) reports the current break; on failure the break is
+	 * simply unchanged, which is what vm_dend already holds */
+	(void)sys_obreak(p, args, retval);
 	retval[0] = p->p_vmspace->vm_dend;
-	return err;
+	return 0;
 }
 
 /* ---------------- process ---------------- */
@@ -483,7 +600,9 @@ linux_set_tid_address(SYSARGS)
 int
 linux_gettid(SYSARGS)
 {
-	retval[0] = p->p_tid;
+	/* no kernel threads: the tid of a single-threaded process is its
+	 * pid, matching Linux */
+	retval[0] = p->p_p->ps_pid;
 	return 0;
 }
 
@@ -520,6 +639,7 @@ linux_getrandom(SYSARGS)
 			return err;
 		done += n;
 	}
+	retval[0] = len;
 	return 0;
 }
 
