@@ -697,11 +697,16 @@ sdhc_attach_common(struct sdhc *s)
 	{
 		uint32_t caps = rd4(s, SDHC_CAPABILITIES);
 		uint32_t cc = rd4(s, SDHC_CLOCK_CTL);
+		uint32_t hc = rd4(s, SDHC_HOST_CTL);
+		uint16_t hc2 = rd2(s, SDHC_HOST_CTL2);
 		uint32_t base = (caps >> 8) & 0xff;	/* MHz */
 		uint32_t div = (cc >> 8) & 0xff;
 		printf("%s: caps %#x clock_ctl %#x base %uMHz/%uMHz "
 		    "div %u -> %uMHz\n", s->name, caps, cc,
 		    base * 2, base, div, div ? base * 1000 / (2 * div) : 0);
+		printf("%s: host_ctl %#x (bw %u dma %u hispd %u) hc2 %#x "
+		    "ver %u\n", s->name, hc, hc & 3, (hc >> 3) & 3,
+		    (hc >> 2) & 1, hc2, rd2(s, SDHC_HOST_VERSION) & 0xff);
 		printf("%s: extcsd 168-219:", s->name);
 		for (int i = 168; i <= 219; i++)
 			printf(" %02x", ext[i]);
