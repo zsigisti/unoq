@@ -81,6 +81,7 @@
 
 #include <net/if.h>
 #include <net/if_var.h>
+#include <net/netprof.h>
 
 #include <netinet/in.h>
 #include <netinet/in_var.h>
@@ -215,6 +216,8 @@ udp_input(struct mbuf **mp, int *offp, int proto, int af, struct netstack *ns)
 #endif /* IPSEC */
 
 	udpstat_inc(udps_ipackets);
+	netprof_inc(np_udp_in_pkts);
+	netprof_add(np_udp_in_bytes, m->m_pkthdr.len);
 
 	uh = ip6_exthdr_get(mp, iphlen, sizeof(struct udphdr));
 	if (uh == NULL) {
@@ -948,6 +951,9 @@ udp_output(struct inpcb *inp, struct mbuf *m, struct mbuf *addr,
 	int len = m->m_pkthdr.len;
 	struct in_addr laddr;
 	int error = 0;
+
+	netprof_inc(np_udp_out_calls);
+	netprof_add(np_udp_out_bytes, m->m_pkthdr.len);
 
 #ifdef INET6
 	if (ISSET(inp->inp_flags, INP_IPV6))

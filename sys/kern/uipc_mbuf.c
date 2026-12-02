@@ -85,6 +85,7 @@
 #include <sys/socket.h>
 #include <net/if.h>
 #include <net/if_var.h>
+#include <net/netprof.h>
 
 #include <uvm/uvm_extern.h>
 
@@ -100,6 +101,9 @@
 /* mbuf stats */
 COUNTERS_BOOT_MEMORY(mbstat_boot, mbs_ncounters);
 struct cpumem *mbstat = COUNTERS_BOOT_INITIALIZER(mbstat_boot);
+/* netprof packet-path profiling counters */
+COUNTERS_BOOT_MEMORY(netprof_boot, np_nctrs);
+struct cpumem *netprofcounters = COUNTERS_BOOT_INITIALIZER(netprof_boot);
 /* mbuf pools */
 struct	pool mbpool;
 struct	pool mtagpool;
@@ -217,6 +221,7 @@ mbcpuinit(void)
 	int i;
 
 	mbstat = counters_alloc_ncpus(mbstat, mbs_ncounters);
+	netprofcounters = counters_alloc_ncpus(netprofcounters, np_nctrs);
 
 	pool_cache_init(&mbpool);
 	pool_cache_init(&mtagpool);
@@ -259,6 +264,7 @@ m_get(int nowait, int type)
 		return (NULL);
 
 	mbstat_inc(type);
+	netprof_inc(np_m_get);
 
 	m->m_type = type;
 	m->m_next = NULL;
@@ -285,6 +291,7 @@ m_gethdr(int nowait, int type)
 		return (NULL);
 
 	mbstat_inc(type);
+	netprof_inc(np_m_gethdr);
 
 	m->m_type = type;
 
@@ -405,6 +412,7 @@ m_clget(struct mbuf *m, int how, u_int pktlen)
 		m_freem(m0);
 		return (NULL);
 	}
+	netprof_inc(np_m_clget);
 
 	MEXTADD(m, buf, pp->pr_size, M_EXTWR, MEXTFREE_POOL, pp);
 	return (m);
@@ -537,6 +545,7 @@ m_freem(struct mbuf *m)
 	if (m == NULL)
 		return (NULL);
 
+	netprof_inc(np_m_freem);
 	n = m->m_nextpkt;
 
 	do
@@ -663,6 +672,9 @@ m_copym(struct mbuf *m0, int off, int len, int wait)
 		panic("m_copym0: off %d, len %d", off, len);
 	if (off == 0 && m0->m_flags & M_PKTHDR)
 		copyhdr = 1;
+	netprof_inc(np_m_copym);
+	if (len != M_COPYALL)
+		netprof_add(np_m_copym_b, len);
 	if ((m = m_getptr(m0, off, &off)) == NULL)
 		panic("m_copym0: short mbuf chain");
 	np = &top;
@@ -729,6 +741,8 @@ m_copydata(struct mbuf *m, int off, int len, void *p)
 		panic("m_copydata: off %d < 0", off);
 	if (len < 0)
 		panic("m_copydata: len %d < 0", len);
+	netprof_inc(np_m_copydata);
+	netprof_add(np_m_copydata_b, len);
 	if ((m = m_getptr(m, off, &off)) == NULL)
 		panic("m_copydata: short mbuf chain");
 	while (len > 0) {

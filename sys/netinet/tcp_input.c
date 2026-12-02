@@ -81,6 +81,7 @@
 
 #include <net/if.h>
 #include <net/if_var.h>
+#include <net/netprof.h>
 #include <net/route.h>
 
 #include <netinet/if_ether.h>
@@ -360,9 +361,11 @@ tcp_input_mlist(struct mbuf_list *ml, int af)
 	struct socket *so = NULL;
 	struct mbuf *m;
 
+	netprof_inc(np_tcp_in_mlist_runs);
 	while ((m = ml_dequeue(ml)) != NULL) {
 		int off, nxt;
 
+		netprof_inc(np_tcp_in_mlist_pkts);
 		off = (long)m->m_pkthdr.ph_cookie;
 		m->m_pkthdr.ph_cookie = NULL;
 		nxt = tcp_input_solocked(&m, &off, IPPROTO_TCP, af, &so);
@@ -414,6 +417,8 @@ tcp_input_solocked(struct mbuf **mp, int *offp, int proto, int af,
 #endif
 
 	tcpstat_inc(tcps_rcvtotal);
+	netprof_inc(np_tcp_in_pkts);
+	netprof_add(np_tcp_in_bytes, m->m_pkthdr.len);
 
 	opti.ts_present = 0;
 	opti.maxseg = 0;
@@ -1033,6 +1038,8 @@ findpcb:
 			/* Packet has most recent segment, no urgent exists. */
 			tp->rcv_up = tp->rcv_nxt;
 			tcpstat_pkt(tcps_rcvpack, tcps_rcvbyte, tlen);
+			netprof_inc(np_tcp_in_data);
+			netprof_add(np_tcp_in_data_b, tlen);
 
 			TCP_SETUP_ACK(tp, tiflags, m);
 			/*
@@ -1954,6 +1961,8 @@ dodata:							/* XXX */
 			tp->rcv_nxt += tlen;
 			tiflags = th->th_flags & TH_FIN;
 			tcpstat_pkt(tcps_rcvpack, tcps_rcvbyte, tlen);
+			netprof_inc(np_tcp_in_data);
+			netprof_add(np_tcp_in_data_b, tlen);
 			if (so->so_rcv.sb_state & SS_CANTRCVMORE)
 				m_freem(m);
 			else {
