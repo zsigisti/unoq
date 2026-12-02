@@ -74,6 +74,30 @@ sdhc_msm_attach(struct device *self, struct fdt_attach_args *fa)
 	sdhc_parse_opts(s);
 	printf("Qualcomm SDHCI\n");
 
+	/* debug: which DT properties describe speed/voltage */
+	{
+		static const char *const props[] = {
+		    "max-frequency", "vmmc-supply", "vqmmc-supply",
+		    "no-1-8-v", "cap-mmc-highspeed", "mmc-ddr-1_8v",
+		    "mmc-ddr-1_2v", "mmc-hs200-1_8v", "mmc-hs200-1_2v",
+		    "mmc-hs400-1_8v", "mmc-hs400-1_2v", "no-mmc-hs400",
+		    "supports-hs200", "bus-width", "cap-sd-highspeed",
+		    "sd-uhs-*", "voltage-ranges", "keep-power-in-suspend",
+		    NULL
+		};
+		char *data;
+		for (int i = 0; props[i]; i++) {
+			int len = fdt_node_property(fdt_node(fa->fa_node),
+			    (char *)props[i], &data);
+			if (len < 0)
+				continue;
+			printf("sdhc0: dt %s (%d bytes):", props[i], len);
+			for (int j = 0; j < len && j < 32; j++)
+				printf(" %02x", (uint8_t)data[j]);
+			printf("\n");
+		}
+	}
+
 	if (!s->opt_pio) {
 		int len = OF_getpropintarray(fa->fa_node, "iommus", iommu,
 		    sizeof(iommu));
