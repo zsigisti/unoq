@@ -689,6 +689,24 @@ anx_flash_try(uint16_t fa, int v)
 	anx_buf_dump(tag);
 }
 
+/* quick op: set R_FLASH_RW_CTRL, poll FLASH_DONE 50 ms, return sta;
+ * then print the first 8 bytes of the 0x60 window */
+static int
+anx_quick_op(uint8_t ctrl, const char *tag)
+{
+	char line[120];
+	int st, n;
+
+	(void)anx_wr(ANX_RX_P0, FLASH_RW_CTRL, ctrl);
+	st = anx_sta_wait(50);
+	n = snprintf(line, sizeof(line), "anxprobe: %s sta %#x buf:", tag, st);
+	for (int i = 0; i < 8 && n < 100; i++)
+		n += snprintf(line + n, sizeof(line) - n, " %02x",
+		    anx_rd(ANX_RX_P0, 0x60 + i) & 0xff);
+	printf("%s\n", line);
+	return st;
+}
+
 static void
 anx7625_probe(void)
 {
@@ -701,18 +719,79 @@ anx7625_probe(void)
 			    anx_rd(ANX_RX_P0, r + i) & 0xff);
 		printf("%s\n", line);
 	}
+	/* the OCM-side register file lives on the same slave past 0x3f
+	 * (R_I2C_0/1 0x80/81, OCM_DEBUG_REG_8 0x88): dump it too, a
+	 * clock/power gate for the flash engine may hide there */
+	for (int r = 0x40; r < 0x90; r += 8) {
+		char line[140];
+		int n = snprintf(line, sizeof(line), "anxprobe: %02x:", r);
+		for (int i = 0; i < 8; i++)
+			n += snprintf(line + n, sizeof(line) - n, " %02x",
+			    anx_rd(ANX_RX_P0, r + i) & 0xff);
+		printf("%s\n", line);
+	}
 
-	/* I2C sweep: every 7-bit address that ACKs a reg-0 read */
-	{
+	/* I2C sweep: every 7-bit address that ACKs a reg-0 read,
+	 * two passes so one NACK doesn't hide an address */
+	for (int pass = 0; pass < 2; pass++) {
 		char line[256];
-		int n = snprintf(line, sizeof(line), "anxprobe: i2c ack:");
+		int n = snprintf(line, sizeof(line), "anxprobe: i2c ack%d:", pass);
 		for (int a = 0x08; a < 0x78 && n < 240; a++) {
 			int x = qci2c_readreg(a, 0);
+			if (x < 0)
+				x = qci2c_readreg(a, 0);	/* one retry */
 			if (x >= 0)
 				n += snprintf(line + n, sizeof(line) - n,
 				    " %02x=%02x", a, x);
 		}
 		printf("%s\n", line);
+	}
+
+	/* do register writes to the flash engine actually stick?
+	 * (0x33 readback already proved yes; check addr/len too) */
+	(void)anx_wr(ANX_RX_P0, 0x0f, 0x12);
+	(void)anx_wr(ANX_RX_P0, 0x10, 0x34);
+	(void)anx_wr(ANX_RX_P0, FLASH_LEN_H_REG, 0x56);
+	(void)anx_wr(ANX_RX_P0, FLASH_LEN_L_REG, 0x78);
+	printf("anxprobe: wr-verify 0f %02x 10 %02x 31 %02x 32 %02x\n",
+	    anx_rd(ANX_RX_P0, 0x0f) & 0xff, anx_rd(ANX_RX_P0, 0x10) & 0xff,
+	    anx_rd(ANX_RX_P0, FLASH_LEN_H_REG) & 0xff,
+	    anx_rd(ANX_RX_P0, FLASH_LEN_L_REG) & 0xff);
+
+	/* boot-window race: the mask ROM drives the flash engine
+	 * itself at reset; if the engine is only alive in that window
+	 * an RDID issued right after reset release will answer.
+	 * The I2C slave may NACK while the mask ROM is busy. */
+	{
+		static const int dly[] = { 500, 1000, 2000, 4000, 8000,
+		    16000, 32000, 64000 };
+		for (unsigned i = 0; i < nitems(dly); i++) {
+			qctlmm_gpio_out(ANX_GPIO_RESET_N, 0);
+			delay(20000);
+			qctlmm_gpio_out(ANX_GPIO_RESET_N, 1);
+			delay(dly[i]);
+			anx_last = -1;
+			char tag[48];
+			snprintf(tag, sizeof(tag), "bootwin +%dus rdid", dly[i]);
+			(void)anx_quick_op(RW_RDID_READ_EN, tag);
+		}
+	}
+	/* did the mask ROM's own boot ever set FLASH_DONE? kick a
+	 * boot retry and watch 0x05 for 2 s, every ms */
+	(void)anx_wr(ANX_RX_P0, R_BOOT_RETRY, 0x00);
+	{
+		int last = -2;
+		for (int i = 0; i < 2000; i++) {
+			int s = anx_rd(ANX_RX_P0, FLASH_LOAD_STA);
+			if (s != last) {
+				printf("anxprobe: bootretry sta -> %#x at %dms\n",
+				    s, i);
+				last = s;
+			}
+			if (s >= 0 && (s & 0x80))
+				break;
+			delay(1000);
+		}
 	}
 
 	/* flash read variants at offset 0 and the HDCP key offset */
@@ -822,23 +901,33 @@ anx7625_probe(void)
 	 * mean the load actually started. */
 	static const struct { uint16_t a, l; } ram[] = {
 	    { 0x0000, 0x0400 }, { 0x0000, 0x1000 }, { 0x0000, 0x2000 },
-	    { 0x02a0, 0x0400 }, { 0xa002, 0x0400 },
+	    { 0x02a0, 0x0400 }, { 0xa002, 0x0400 }, { 0x02a0, 0x8000 },
+	    { 0x0000, 0xffff },
 	};
 	for (unsigned i = 0; i < nitems(ram); i++) {
+		int seen = -1, nack = 0;
 		anx_wr(ANX_RX_P0, R_RAM_ADDR_H, ram[i].a >> 8);
 		anx_wr(ANX_RX_P0, R_RAM_ADDR_H + 1, ram[i].a & 0xff);
 		anx_wr(ANX_RX_P0, R_RAM_LEN_H, ram[i].l >> 8);
 		anx_wr(ANX_RX_P0, R_RAM_LEN_H + 1, ram[i].l & 0xff);
 		anx_wr(ANX_RX_P0, FLASH_LOAD_STA, 0x01);	/* LOAD_START */
-		st = -1;
-		for (int k = 0; k < 500; k++) {
+		for (int k = 0; k < 2000; k++) {
 			st = anx_rd(ANX_RX_P0, FLASH_LOAD_STA);
-			if (st >= 0 && (st & 0x70))	/* done/crc/load bits */
-				break;
+			if (st < 0) {
+				nack++;
+			} else {
+				if (st != seen) {
+					printf("anxprobe:   ramload sta -> %#x"
+					    " at %dms\n", st, k);
+					seen = st;
+				}
+				if (st & 0x78)	/* done/crc/load/busy bits */
+					break;
+			}
 			delay(1000);
 		}
-		printf("anxprobe: ramload a %#x len %#x sta %#x ver %02x%02x\n",
-		    ram[i].a, ram[i].l, st,
+		printf("anxprobe: ramload a %#x len %#x final sta %#x "
+		    "nack %d ver %02x%02x\n", ram[i].a, ram[i].l, seen, nack,
 		    anx_rd(ANX_RX_P0, OCM_FW_VERSION) & 0xff,
 		    anx_rd(ANX_RX_P0, OCM_FW_REVERSION) & 0xff);
 	}
