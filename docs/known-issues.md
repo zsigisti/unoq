@@ -90,10 +90,20 @@ first within each section.
   the chip's boot ROM never loads its OCM — most likely a blank or
   unprogrammable internal flash (firmware is NDA, not in the kernel
   tree); remaining suspects are a dead 27 MHz crystal or an
-  undocumented power/clock condition. The crossbar may still be
-  drivable without OCM via TCPC_SWITCH_0/1 (0xB4/0xB5 on I2C 0x58) —
-  being tested. USB2 (HS NCM ~29/42 MiB/s) unaffected: D+/D- do not
-  pass through the ANX crossbar.
+  undocumented power/clock condition. USB2 (HS NCM ~29/42 MiB/s)
+  unaffected: D+/D- do not pass through the ANX crossbar.
+  TCPC_SWITCH sweep 2026-12-02 (branch DEVIN-usbss, kernel
+  a675528-dirty): bypass attempt — drove all 144 combos of the
+  crossbar registers TCPC_SWITCH_0/1 (0xB4/0xB5 on the TCPC slave
+  0x58) with the `anxswitch` boot flag while the DWC3 SS PHY was up
+  (`usbss`), one combo per ~260 ms timeout, watching GDBGLTSSM (SS
+  stayed in RX_DET: ltssm 0x41090440 for all 144) and the DSTS speed
+  field (never SuperSpeed; link fell back to high speed as usual).
+  Readback of 0xB4/0xB5 was 0x00 after every write — the registers are
+  write-only or owned by the absent OCM, so the writes cannot even be
+  confirmed to have landed. No combo produced SuperSpeed: the crossbar
+  cannot be steered from the host without the OCM firmware. SS stays
+  blocked.
 - Windows 11 (Tiny11 in QEMU, board passed through, 2026-11-21): UsbNcm
   and the COM port bind with no driver install (Microsoft OS descriptor,
   compatible ID WINNCM); ping, 20 MiB TCP each way with matching hashes.
