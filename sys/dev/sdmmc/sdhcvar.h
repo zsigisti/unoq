@@ -9,11 +9,15 @@ struct sdhc {
 	char		name[16];
 	vaddr_t		base;
 
-	/* boot options (emmc=rw,pio,verify) */
+	/* boot options (emmc=rw,pio,verify,hs200,ddr52) */
 	int		writable;
 	int		opt_pio;	/* never try DMA */
 	int		opt_verify;	/* read back every DMA write */
 	int		opt_failcheck;	/* test: make the self-check fail */
+	int		opt_mode;	/* 0 none, 1 HS, 2 DDR52, 3 HS200 */
+	int		sdcc;		/* 1 or 2: which Qualcomm SDCC */
+	uint32_t	dll_cfg;	/* DT qcom,dll-config (0: none) */
+	uint32_t	ddr_cfg;	/* DT qcom,ddr-config (0: none) */
 
 	/* DMA state */
 	int		dma;		/* transfers use DMA now */

@@ -74,6 +74,25 @@ sdhc_msm_attach(struct device *self, struct fdt_attach_args *fa)
 	sdhc_parse_opts(s);
 	printf("Qualcomm SDHCI\n");
 
+	/* which SDCC this is (Linux dts: sdhc_1=SDCC1 0x4744000, sdhc_2=SDCC2) */
+	if (reg.addr == 0x4744000)
+		s->sdcc = 1;
+	else if (reg.addr == 0x4784000)
+		s->sdcc = 2;
+	s->dll_cfg = OF_getpropint(fa->fa_node, "qcom,dll-config", 0);
+	s->ddr_cfg = OF_getpropint(fa->fa_node, "qcom,ddr-config", 0);
+	{
+		struct fdt_reg r;
+		for (int i = 0; i < 4 &&
+		    fdt_get_reg(fdt_node(fa->fa_node), i, &r) == 0; i++)
+			printf("sdhc0: reg%d %#llx+%#llx\n", i,
+			    (unsigned long long)r.addr,
+			    (unsigned long long)r.size);
+		printf("sdhc0: sdcc%d dll %#x ddr %#x sdclk %uHz\n",
+		    s->sdcc, s->dll_cfg, s->ddr_cfg,
+		    s->sdcc ? qcgcc_sdcc_cur(s->sdcc) : 0);
+	}
+
 	/* debug: which DT properties describe speed/voltage */
 	{
 		static const char *const props[] = {

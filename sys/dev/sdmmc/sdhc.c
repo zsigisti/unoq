@@ -27,6 +27,7 @@
 #include <machine/cpufunc.h>
 #include <machine/pmap.h>
 #include <uvm/uvm_page.h>
+#include <dev/qcom/qcom.h>
 #include <dev/sdmmc/sdhcreg.h>
 #include <dev/sdmmc/sdhcvar.h>
 
@@ -69,6 +70,8 @@ sdhc_parse_opts(struct sdhc *s)
 	s->opt_pio = opt_has(m, "pio");
 	s->opt_verify = opt_has(m, "verify");
 	s->opt_failcheck = opt_has(m, "failcheck");
+	s->opt_mode = opt_has(m, "hs200") ? 3 :
+	    opt_has(m, "ddr52") ? 2 : opt_has(m, "hs") ? 1 : 0;
 }
 
 static int
@@ -660,6 +663,163 @@ sdhc_ioctl(struct disk *dk, u_long cmd, void *data, int fflag,
 	return ENOTTY;
 }
 
+/* ---- boot-time timing-mode switch (emmc=hs200,ddr52,hs) ---- */
+
+/* EXT_CSD write: CMD6 access 3 (write byte), set 1 (normal). */
+static int
+extcsd_wr(struct sdhc *s, uint8_t index, uint8_t value)
+{
+	return sdhc_cmd(s, MMC_SWITCH,
+	    (3u << 24) | ((uint32_t)index << 16) | ((uint32_t)value << 8) | 1,
+	    CMD_RESP_48_BUSY | CMD_CRC | CMD_INDEX, NULL);
+}
+
+/*
+ * Firmware left the card in transfer state but possibly in a slow
+ * timing mode and with a conservative clock.  emmc=hs200/ ddr52/hs
+ * tries to move to the faster mode, following the Linux mmc core
+ * sequence: CMD6 for the card side, host control bits and the MSM
+ * PHY (DLL/DDR) config, then the SDCC apps clock.  The result is
+ * verified by re-reading EXT_CSD (CRC-protected); on any mismatch or
+ * command error everything is put back and the old mode kept.
+ */
+static void
+try_timing(struct sdhc *s, uint8_t *ext0)
+{
+	static const char *const names[] = { "legacy", "hs", "ddr52",
+	    "hs200" };
+	static const uint32_t wants[] = { 0, 52000000, 104000000,
+	    200000000 };
+	static const uint16_t uhs[] = { 0, 0, HC2_UHS_DDR50,
+	    HC2_UHS_SDR104 };
+	uint8_t ext2[512];
+	uint32_t old_dll = 0, old_ddr = 0, old_vs = 0;
+	uint8_t hc1 = rd1(s, SDHC_HOST_CTL);
+	uint16_t hc2 = rd2(s, SDHC_HOST_CTL2);
+	int mode = s->opt_mode, changed = 0, err = 0, ndiff = 0, i;
+
+	/* card must advertise the mode (EXT_CSD CARD_TYPE, byte 196) */
+	if (mode == 3 && !(ext0[196] & 0x30)) {
+		printf("%s: card has no HS200 (card_type %#x)\n", s->name,
+		    ext0[196]);
+		return;
+	}
+	if (mode == 2 && !(ext0[196] & 0x0c)) {
+		printf("%s: card has no DDR52 (card_type %#x)\n", s->name,
+		    ext0[196]);
+		return;
+	}
+
+	printf("%s: trying timing mode %s (was hs_timing %u bw %u)\n",
+	    s->name, names[mode], ext0[185], ext0[183]);
+
+	/* card side, still at the old clock */
+	if (mode == 3) {
+		if (ext0[183] != 2 &&		/* 8-bit SDR */
+		    (err = extcsd_wr(s, 183, 2)) != 0)
+			goto out;
+		changed |= 1;
+		if ((err = extcsd_wr(s, 185, 2)) != 0)	/* HS200 */
+			goto out;
+		changed |= 2;
+	} else if (mode == 2) {
+		if (ext0[183] != 6 &&		/* 8-bit DDR */
+		    (err = extcsd_wr(s, 183, 6)) != 0)
+			goto out;
+		changed |= 1;
+	} else {
+		if ((err = extcsd_wr(s, 185, 1)) != 0)	/* HS */
+			goto out;
+		changed |= 2;
+	}
+
+	/* host side: 8-bit bus, high-speed, UHS encoding for the mode */
+	wr1(s, SDHC_HOST_CTL, (hc1 & ~(HC_BUS_WIDTH_MASK | HC_HISPD)) |
+	    2 | HC_HISPD);
+	wr2(s, SDHC_HOST_CTL2, (hc2 & ~HC2_UHS_MASK) | uhs[mode]);
+
+	/* MSM PHY: DLL/DDR config from DT, clocks kept on during xfer */
+	if (s->dll_cfg || s->ddr_cfg) {
+		old_dll = rd4(s, s->base + MSM_CORE_DLL_CONFIG);
+		old_ddr = rd4(s, s->base + MSM_CORE_DDR_CONFIG);
+		old_vs = rd4(s, s->base + MSM_CORE_VENDOR_SPEC);
+		if (s->dll_cfg)
+			wr4(s, s->base + MSM_CORE_DLL_CONFIG, s->dll_cfg);
+		if (s->ddr_cfg)
+			wr4(s, s->base + MSM_CORE_DDR_CONFIG, s->ddr_cfg);
+		wr4(s, s->base + MSM_CORE_VENDOR_SPEC,
+		    old_vs & ~MSM_CLK_PWRSAVE);
+		if (mode == 3) {
+			/* DLL on for >100 MHz core (HS200), per sdhci-msm */
+			uint32_t d = rd4(s, s->base + MSM_CORE_DLL_CONFIG);
+			d |= MSM_DLL_RST;
+			wr4(s, s->base + MSM_CORE_DLL_CONFIG, d);
+			d |= MSM_DLL_PDN;
+			wr4(s, s->base + MSM_CORE_DLL_CONFIG, d);
+			d &= ~MSM_DLL_RST;
+			wr4(s, s->base + MSM_CORE_DLL_CONFIG, d);
+			d &= ~MSM_DLL_PDN;
+			wr4(s, s->base + MSM_CORE_DLL_CONFIG, d);
+			d |= MSM_DLL_EN;
+			wr4(s, s->base + MSM_CORE_DLL_CONFIG, d);
+		}
+	}
+
+	/* SDCLK: MSM ignores the SDHCI divider; rate comes from GCC */
+	if (s->sdcc && wants[mode]) {
+		uint32_t got = qcgcc_sdcc_rate(s->sdcc, wants[mode]);
+		printf("%s: sdcc%d clock -> %uHz (want %uHz)\n", s->name,
+		    s->sdcc, got, wants[mode]);
+	}
+
+	/* verify: EXT_CSD again, everything but width/timing must match */
+	memset(ext2, 0, sizeof(ext2));
+	if ((err = pio_cmd(s, MMC_SEND_EXT_CSD, 0, ext2, 1, 0)) != 0) {
+		printf("%s: EXT_CSD re-read failed (%d)\n", s->name, err);
+		recover(s);
+		goto out;
+	}
+	for (i = 0; i < 512; i++) {
+		if (i == 183 || i == 185)
+			continue;
+		if (ext2[i] != ext0[i]) {
+			if (!ndiff)
+				printf("%s: extcsd[%d] %#x != %#x\n", s->name,
+				    i, ext2[i], ext0[i]);
+			ndiff++;
+		}
+	}
+	if (ndiff) {
+		printf("%s: %d EXT_CSD bytes differ, reverting\n",
+		    s->name, ndiff);
+		err = EIO;
+		goto out;
+	}
+	printf("%s: timing mode %s active (hs_timing %u bw %u)\n",
+	    s->name, names[mode], ext2[185], ext2[183]);
+	return;
+
+out:
+	if (err == 0)
+		err = EIO;
+	/* undo in reverse order: clock, host regs, card */
+	if (s->sdcc)
+		qcgcc_sdcc_restore(s->sdcc);
+	if (s->dll_cfg || s->ddr_cfg) {
+		wr4(s, s->base + MSM_CORE_DLL_CONFIG, old_dll);
+		wr4(s, s->base + MSM_CORE_DDR_CONFIG, old_ddr);
+		wr4(s, s->base + MSM_CORE_VENDOR_SPEC, old_vs);
+	}
+	wr2(s, SDHC_HOST_CTL2, hc2);
+	wr1(s, SDHC_HOST_CTL, hc1);
+	if (changed & 2)
+		extcsd_wr(s, 185, ext0[185]);
+	if (changed & 1)
+		extcsd_wr(s, 183, ext0[183]);
+	printf("%s: timing switch failed (%d), old mode restored\n",
+	    s->name, err);
+}
+
 /*
  * Common attach: polling setup, EXT_CSD capacity (PIO), DMA bring-up
  * and self-check, disk.  The front end has set base, name, the options
@@ -715,6 +875,8 @@ sdhc_attach_common(struct sdhc *s)
 		    ext[51], ext[62], ext[63], ext[64], ext[165], ext[226],
 		    ext[255]);
 	}
+	if (s->opt_mode)
+		try_timing(s, ext);
 	free(ext, M_TEMP, 512);
 
 	if (s->opt_pio)

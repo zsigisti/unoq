@@ -29,6 +29,8 @@
 #define  HC_DMA_MASK		(3 << 3)
 #define  HC_DMA_ADMA32		(2 << 3)	/* v4 mode: ADMA2, any width */
 #define  HC_DMA_ADMA64		(3 << 3)
+#define  HC_BUS_WIDTH_MASK	3	/* 0=1bit 1=4bit 2=8bit */
+#define  HC_HISPD		(1 << 2)
 #define SDHC_POWER_CTL		0x29
 #define SDHC_CLOCK_CTL		0x2c
 #define  CLK_INT_EN		(1 << 0)
@@ -57,6 +59,9 @@
 #define SDHC_HOST_CTL2		0x3e
 #define  HC2_V4			(1 << 12)
 #define  HC2_64BIT_ADDR		(1 << 13)
+#define  HC2_UHS_MASK		7	/* bits 2:0 */
+#define  HC2_UHS_SDR104		3	/* also used for eMMC HS200/HS400 */
+#define  HC2_UHS_DDR50		4	/* also used for eMMC DDR52 */
 #define SDHC_CAPABILITIES	0x40
 #define  CAP_ADMA2		(1U << 19)
 #define  CAP_64BIT		(1U << 28)
@@ -64,6 +69,21 @@
 #define SDHC_ADMA_ADDR_LO	0x58
 #define SDHC_ADMA_ADDR_HI	0x5c
 #define SDHC_HOST_VERSION	0xfe	/* low byte: 0 = 1.00, 1 = 2.00, ... */
+
+/* sdhci-msm-v5 vendor registers in the hc space */
+#define MSM_CORE_VENDOR_SPEC	0x20c
+#define MSM_CORE_DLL_CONFIG	0x200
+#define MSM_CORE_DLL_CONFIG_2	0x254
+#define MSM_CORE_DLL_CONFIG_3	0x258
+#define MSM_CORE_DDR_CONFIG	0x25c
+#define  MSM_CLK_PWRSAVE	(1 << 1)
+#define  MSM_DLL_RST		(1 << 30)
+#define  MSM_DLL_PDN		(1 << 29)
+#define  MSM_DLL_EN		(1 << 16)
+#define  MSM_DLL_LOCK		(1 << 7)
+
+#define MMC_SWITCH		6
+#define MMC_SEND_STATUS		13
 
 /* ADMA2 descriptor attribute bits */
 #define ADMA2_VALID		(1 << 0)
