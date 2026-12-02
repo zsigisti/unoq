@@ -1821,6 +1821,8 @@ dwc3_attach(struct device *self, struct fdt_attach_args *fa)
 	cn_register(&acm_cons);
 	printf("dwc3: CDC-ACM console ready (irq %d), plug the USB-C cable "
 	    "into a PC\n", sc->irq);
+	if (sc->ss_phy && cmdline_get("anxswitch"))
+		anxsweep_start();
 	return 0;
 }
 
