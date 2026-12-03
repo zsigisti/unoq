@@ -1028,6 +1028,356 @@ anx7625_probe(void)
 	    anx_rd(ANX_RX_P0, OCM_FW_REVERSION) & 0xff);
 }
 
+/*
+ * "anxflashw" / "anxflasherase" / "anxflashprog" / "anxflashboot":
+ * board-exp-C.  The write side of the 0x3f flash engine, which board-exp-B
+ * never exercised beyond a 32x0xFF program (dead, sta stayed 0).  These
+ * flags implement the full MI-2 sequence:
+ *
+ *   deep-PD release (0xAB) -> WRITE_ENABLE (GI 0x06) -> status38 WEL check
+ *   program: 32-byte chunks into 0x11-0x30, addr 0x0f/0x10, len-1 in
+ *     0x31/0x32, R_FLASH_RW_CTRL(0x33) FLASH_WRITE(bit0); poll 0x05.7
+ *   erase:   FLASH_ERASE_TYPE(0x37) 0x20 sector / 0x52 block32k,
+ *     R_FLASH_RW_CTRL FLASH_ERASE_EN(bit5); poll 0x05.7 (block ~2 s)
+ *
+ * GPIO_CTRL_1(0x48) bit3 FLASH_WP gates the SPI flash WP pin
+ * (0=protected, 1=unprotected) and read 0 on this board - the probe
+ * sets it before any write attempt.
+ *
+ * Ordering note: for GENERAL_INSTRUCTION the type byte (0x36) is written
+ * BEFORE R_FLASH_RW_CTRL (0x33), matching the OCM's own sequence
+ * (type reg then ctrl |= enable) seen in the Liberty disassembly.
+ */
+#define GPIO_CTRL_1	0x48
+#define  FLASH_WP_BIT	0x08	/* 1 = WP pin released */
+
+extern const uint8_t anx7625_ocm_blob[];
+extern const unsigned anx7625_ocm_blob_len;
+
+#define ANX_OCM_FLASH_BASE	0x1000	/* ANX7518 OCM region offset;
+				 * ANX7625 mask-ROM offset unverified */
+
+/* snapshot of the registers that tell whether an op really ran */
+static void
+anx_fwstat(const char *tag, int st)
+{
+	printf("%s: sta05 %#x stat38 %#x(wip%d wel%d) ctrl33 %#x "
+	    "gpio48 %#x\n", tag, st & 0xff,
+	    anx_rd(ANX_RX_P0, STATUS_REGISTER) & 0xff,
+	    (anx_rd(ANX_RX_P0, STATUS_REGISTER) >> 0) & 1,
+	    (anx_rd(ANX_RX_P0, STATUS_REGISTER) >> 1) & 1,
+	    anx_rd(ANX_RX_P0, R_FLASH_RW_CTRL) & 0xff,
+	    anx_rd(ANX_RX_P0, GPIO_CTRL_1) & 0xff);
+}
+
+/* one single-byte SPI instruction via GENERAL_INSTRUCTION_EN */
+static int
+anx_flash_gi(uint8_t cmd, const char *tag)
+{
+	(void)anx_wr(ANX_RX_P0, GENERAL_INSTR_TYPE, cmd);
+	delay(1000);
+	{
+		int c = anx_rd(ANX_RX_P0, R_FLASH_RW_CTRL);
+		(void)anx_wr(ANX_RX_P0, R_FLASH_RW_CTRL,
+		    (c < 0 ? 0 : c) | RW_GENERAL_INSTR);
+	}
+	int st = anx_sta_wait(500);
+	anx_fwstat(tag, st);
+	return st;
+}
+
+/* set flash addr regs; hi->0x0f/lo->0x10 is the Linux-proven order */
+static void
+anx_flash_addr(uint32_t fa)
+{
+	(void)anx_wr(ANX_RX_P0, 0x0f, (fa >> 8) & 0xff);
+	(void)anx_wr(ANX_RX_P0, FLASH_ADDR_L_REG, fa & 0xff);
+}
+
+/* program one chunk of <=32 bytes at fa; page-safe: never crosses a
+ * 256-byte NOR page boundary.  Returns FLASH_DONE status or -1. */
+static int
+anx_flash_program(uint32_t fa, const uint8_t *buf, int n, const char *tag)
+{
+	char t[64];
+
+	if (n > 32)
+		n = 32;
+	if (((fa & 0xff) + n) > 0x100)
+		n = 0x100 - (fa & 0xff);
+	snprintf(t, sizeof(t), "%s prog %05x/%d", tag, fa, n);
+	for (int i = 0; i < 32; i++)
+		(void)anx_wr(ANX_RX_P0, FLASH_WRITE_BUF + i,
+		    i < n ? buf[i] : 0xff);
+	anx_flash_addr(fa);
+	(void)anx_wr(ANX_RX_P0, FLASH_LEN_H_REG, 0);
+	(void)anx_wr(ANX_RX_P0, FLASH_LEN_L_REG, n - 1);
+	(void)anx_wr(ANX_RX_P0, R_FLASH_RW_CTRL, RW_FLASH_WRITE);
+	int st = anx_sta_wait(2000);
+	if (st < 0 || !(st & 0x80)) {
+		anx_fwstat(t, st);
+		return -1;
+	}
+	printf("%s: done sta %#x stat38 %#x\n", t, st & 0xff,
+	    anx_rd(ANX_RX_P0, STATUS_REGISTER) & 0xff);
+	return st;
+}
+
+/* sector (0x20) / block32k (0x52) / block64k (0xd8) erase at fa */
+static int
+anx_flash_erase(uint32_t fa, uint8_t etype, int wait_ms, const char *tag)
+{
+	char t[64];
+	int c, st;
+
+	snprintf(t, sizeof(t), "%s erase %05x t%02x", tag, fa, etype);
+	anx_flash_addr(fa);
+	(void)anx_wr(ANX_RX_P0, FLASH_LEN_H_REG, 0);
+	(void)anx_wr(ANX_RX_P0, FLASH_LEN_L_REG, 0);
+	(void)anx_wr(ANX_RX_P0, FLASH_ERASE_TYPE, etype);
+	c = anx_rd(ANX_RX_P0, R_FLASH_RW_CTRL);
+	(void)anx_wr(ANX_RX_P0, R_FLASH_RW_CTRL,
+	    (c < 0 ? 0 : c) | RW_FLASH_ERASE_EN);
+	/* poll FLASH_DONE ourselves: block erases take ~2 s */
+	for (int i = 0; i < wait_ms; i++) {
+		st = anx_rd(ANX_RX_P0, FLASH_LOAD_STA);
+		if (st >= 0 && (st & 0x80))
+			break;
+		delay(1000);
+	}
+	anx_fwstat(t, st);
+	return st;
+}
+
+/* WRITE_ENABLE; returns status38 so caller can check WEL(bit1) */
+static int
+anx_flash_write_enable(const char *tag)
+{
+	(void)anx_flash_gi(GI_WRITE_ENABLE, tag);
+	delay(2000);
+	return anx_rd(ANX_RX_P0, STATUS_REGISTER) & 0xff;
+}
+
+/* the whole probe: wake flash, unlock WP, WEN, then a 0xFF program at
+ * 0x0000 (identity on NOR - cannot corrupt anything).  If FLASH_DONE
+ * ever sets or stat38 WEL/WIP moves, the engine is alive. */
+static void
+anx7625_flashw_probe(void)
+{
+	int g48, st;
+
+	printf("anxflashw: gpio48(before) %#x\n",
+	    anx_rd(ANX_RX_P0, GPIO_CTRL_1) & 0xff);
+	g48 = anx_rd(ANX_RX_P0, GPIO_CTRL_1);
+	(void)anx_wr(ANX_RX_P0, GPIO_CTRL_1,
+	    (g48 < 0 ? 0 : g48) | FLASH_WP_BIT);
+	printf("anxflashw: gpio48(after) %#x\n",
+	    anx_rd(ANX_RX_P0, GPIO_CTRL_1) & 0xff);
+	/* wake the SPI flash out of deep power-down first */
+	(void)anx_flash_gi(GI_DEEP_PD_REL, "anxflashw: dpd-rel");
+	delay(5000);
+	st = anx_flash_write_enable("anxflashw: wen");
+	printf("anxflashw: after WEN stat38 %#x (wip %d wel %d)\n", st,
+	    st & 1, (st >> 1) & 1);
+	/* 0xFF program: both ctrl encodings, both addr byte orders */
+	for (int v = 0; v < 2; v++) {
+		uint32_t fa = 0x0000;
+		if (v) {		/* reversed addr order, spec v0.5 */
+			(void)anx_wr(ANX_RX_P0, 0x0f, fa & 0xff);
+			(void)anx_wr(ANX_RX_P0, FLASH_ADDR_L_REG, fa >> 8);
+		}
+		for (int i = 0; i < 32; i++)
+			(void)anx_wr(ANX_RX_P0, FLASH_WRITE_BUF + i, 0xff);
+		(void)anx_wr(ANX_RX_P0, FLASH_LEN_H_REG, 0);
+		(void)anx_wr(ANX_RX_P0, FLASH_LEN_L_REG, 31);
+		(void)anx_wr(ANX_RX_P0, R_FLASH_RW_CTRL, RW_FLASH_WRITE);
+		int s = anx_sta_wait(2000);
+		anx_fwstat(v ? "anxflashw: ffprog rev-addr" :
+		    "anxflashw: ffprog", s);
+		(void)anx_wr(ANX_RX_P0, R_FLASH_RW_CTRL,
+		    RW_GENERAL_INSTR | RW_FLASH_WRITE);
+		s = anx_sta_wait(2000);
+		anx_fwstat(v ? "anxflashw: ffprog+gi rev" :
+		    "anxflashw: ffprog+gi", s);
+		if (!v)
+			anx_flash_addr(fa);	/* restore order */
+	}
+	(void)anx_wr(ANX_RX_P0, R_FLASH_RW_CTRL, 0);
+	printf("anxflashw: probe done\n");
+}
+
+/* destructive: sector-erase the 13 sectors covering 0x1000-0xE000
+ * (the candidate OCM region) then stop.  Only run after anxflashw
+ * shows the engine alive. */
+static void
+anx7625_flasherase(void)
+{
+	int st;
+
+	st = anx_flash_write_enable("anxflasherase: wen");
+	printf("anxflasherase: stat38 %#x wel %d - aborting if 0\n", st,
+	    (st >> 1) & 1);
+	if (!(st & 0x02)) {
+		printf("anxflasherase: WEL not set, engine dead - NOT erasing\n");
+		return;
+	}
+	for (uint32_t a = ANX_OCM_FLASH_BASE; a < 0xe000; a += 0x1000) {
+		st = anx_flash_erase(a, 0x20, 3000, "anxflasherase: sector");
+		if (!(st >= 0 && (st & 0x80))) {
+			printf("anxflasherase: sector %#x FAILED sta %#x - stop\n",
+			    a, st);
+			return;
+		}
+		/* WEL clears after each op; re-arm for the next sector */
+		st = anx_flash_write_enable("anxflasherase: wen2");
+		printf("anxflasherase: re-wen stat38 %#x wel %d\n", st,
+		    (st >> 1) & 1);
+		if (!(st & 0x02)) {
+			printf("anxflasherase: WEL lost - stop\n");
+			return;
+		}
+	}
+	printf("anxflasherase: all sectors done\n");
+}
+
+/* program the embedded Liberty_ocm.bin at ANX_OCM_FLASH_BASE.
+ * Erases each sector first, then streams 32-byte pages. */
+static void
+anx7625_flashprog(void)
+{
+	uint32_t fa = ANX_OCM_FLASH_BASE;
+	unsigned done = 0;
+	int st;
+
+	printf("anxflashprog: %u bytes at %#x\n", anx7625_ocm_blob_len, fa);
+	/* refuse to touch flash unless WRITE_ENABLE really reached it */
+	st = anx_flash_write_enable("anxflashprog: wen0");
+	printf("anxflashprog: stat38 %#x wel %d\n", st, (st >> 1) & 1);
+	if (!(st & 0x02)) {
+		printf("anxflashprog: WEL not set - engine dead, abort\n");
+		return;
+	}
+	for (uint32_t a = ANX_OCM_FLASH_BASE;
+	    a < ANX_OCM_FLASH_BASE + anx7625_ocm_blob_len; a += 0x1000) {
+		st = anx_flash_erase(a, 0x20, 3000, "anxflashprog: sector");
+		if (!(st >= 0 && (st & 0x80))) {
+			printf("anxflashprog: erase %#x failed sta %#x - abort\n",
+			    a, st);
+			return;
+		}
+		st = anx_flash_write_enable("anxflashprog: wen-e");
+		if (!(st & 0x02)) {
+			printf("anxflashprog: WEL lost after erase %#x\n", a);
+			return;
+		}
+	}
+	printf("anxflashprog: erase pass done, programming\n");
+	while (done < anx7625_ocm_blob_len) {
+		unsigned room = 0x100 - (fa & 0xff);
+		int n = anx7625_ocm_blob_len - done;
+		if (n > 32)
+			n = 32;
+		if ((unsigned)n > room)
+			n = room;
+		st = anx_flash_program(fa, anx7625_ocm_blob + done, n,
+		    "anxflashprog");
+		if (st < 0) {
+			/* maybe WEL was consumed: re-arm once and retry */
+			st = anx_flash_write_enable("anxflashprog: wen-r");
+			if (st & 0x02) {
+				st = anx_flash_program(fa,
+				    anx7625_ocm_blob + done, n, "anxflashprog:retry");
+			}
+		}
+		if (st < 0) {
+			printf("anxflashprog: program %#x failed - abort\n",
+			    fa);
+			return;
+		}
+		fa += n;
+		done += n;
+		if ((done & 0x7ff) == 0 || done >= anx7625_ocm_blob_len)
+			printf("anxflashprog: %u/%u\n", done,
+			    anx7625_ocm_blob_len);
+	}
+	printf("anxflashprog: DONE, final stat38 %#x\n",
+	    anx_rd(ANX_RX_P0, STATUS_REGISTER) & 0xff);
+}
+
+/* kick the boot and watch for the OCM: mask-ROM boot (boot-retry +
+ * reset), then R_RAM_CTRL LOAD_START from the programmed offset.
+ * Reports FLASH_LOAD_STA transitions, version regs and DWC3 LTSSM. */
+static void
+anx7625_flashboot(void)
+{
+	vaddr_t dwc3 = 0;
+	struct fdt_reg dreg;
+	int t;
+
+	t = fdt_find_compatible("snps,dwc3");
+	if (t > 0 && fdt_get_reg(fdt_node(t), 0, &dreg) == 0)
+		dwc3 = pmap_mapdev(dreg.addr, dreg.size);
+
+	/* 1. mask ROM boot: boot-retry kick, 10 s watch */
+	(void)anx_wr(ANX_RX_P0, R_BOOT_RETRY, 0x00);
+	{
+		int last = -2;
+		for (int i = 0; i < 10000; i++) {
+			int s = anx_rd(ANX_RX_P0, FLASH_LOAD_STA);
+			if (s != last) {
+				printf("anxflashboot: sta -> %#x at %dms\n",
+				    s, i);
+				last = s;
+			}
+			if (s >= 0 && (s & 0x80))
+				break;
+			delay(1000);
+		}
+	}
+	printf("anxflashboot: after retry sta %#x ver %02x%02x\n",
+	    anx_rd(ANX_RX_P0, FLASH_LOAD_STA),
+	    anx_rd(ANX_RX_P0, OCM_FW_VERSION) & 0xff,
+	    anx_rd(ANX_RX_P0, OCM_FW_REVERSION) & 0xff);
+
+	/* 2. ramload from the programmed offset, if mask boot failed */
+	if (!((anx_rd(ANX_RX_P0, FLASH_LOAD_STA) & 0xff) & 0x80)) {
+		int last = -2, seen = 0;
+		(void)anx_wr(ANX_RX_P0, R_RAM_ADDR_H,
+		    ANX_OCM_FLASH_BASE >> 8);
+		(void)anx_wr(ANX_RX_P0, R_RAM_ADDR_H + 1,
+		    ANX_OCM_FLASH_BASE & 0xff);
+		(void)anx_wr(ANX_RX_P0, R_RAM_LEN_H,
+		    anx7625_ocm_blob_len >> 8);
+		(void)anx_wr(ANX_RX_P0, R_RAM_LEN_H + 1,
+		    anx7625_ocm_blob_len & 0xff);
+		(void)anx_wr(ANX_RX_P0, FLASH_LOAD_STA, 0x01);
+		for (int i = 0; i < 10000; i++) {
+			int s = anx_rd(ANX_RX_P0, FLASH_LOAD_STA);
+			if (s >= 0) {
+				if (s != last) {
+					printf("anxflashboot: ramload sta "
+					    "-> %#x at %dms\n", s, i);
+					last = s;
+					seen = 1;
+				}
+				if (s & 0x78)
+					break;
+			}
+			delay(1000);
+		}
+		if (!seen)
+			printf("anxflashboot: ramload slave silent 10 s\n");
+	}
+	printf("anxflashboot: final sta %#x ver %02x%02x "
+	    "tcpc %02x%02x ltssm %#x dsts %#x\n",
+	    anx_rd(ANX_RX_P0, FLASH_LOAD_STA),
+	    anx_rd(ANX_RX_P0, OCM_FW_VERSION) & 0xff,
+	    anx_rd(ANX_RX_P0, OCM_FW_REVERSION) & 0xff,
+	    anx_rd(ANX_TCPC, 0) & 0xff, anx_rd(ANX_TCPC, 1) & 0xff,
+	    dwc3 ? mmio_read32(dwc3 + DWC3_GDBGLTSSM) : 0,
+	    dwc3 ? mmio_read32(dwc3 + DWC3_DSTS) : 0);
+}
+
 static int
 qci2c_attach(struct device *self, struct fdt_attach_args *fa)
 {
@@ -1131,6 +1481,14 @@ qci2c_attach(struct device *self, struct fdt_attach_args *fa)
 	}
 	if (cmdline_get("anxprobe"))
 		anx7625_probe();
+	if (cmdline_get("anxflashw"))
+		anx7625_flashw_probe();
+	if (cmdline_get("anxflasherase"))
+		anx7625_flasherase();
+	if (cmdline_get("anxflashprog"))
+		anx7625_flashprog();
+	if (cmdline_get("anxflashboot"))
+		anx7625_flashboot();
 	qci2c_ready = 1;
 	return 0;
 }
