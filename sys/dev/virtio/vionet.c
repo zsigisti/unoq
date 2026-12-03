@@ -17,6 +17,7 @@
 #include <sys/mbuf.h>
 #include <sys/socket.h>
 #include <sys/sockio.h>
+#include <sys/timeout.h>
 #include <machine/cpufunc.h>
 #include <machine/pmap.h>
 #include <machine/intr.h>
@@ -62,7 +63,7 @@
 #define F_NET_MAC	5		/* feature bits */
 #define F_NET_STATUS	16
 
-#define QSIZE		128
+#define QSIZE		256
 #define BUFSZ		2048
 #define HDRLEN		12		/* virtio_net_hdr, VERSION_1 */
 
@@ -88,7 +89,12 @@ struct vring_used {
 	uint16_t avail_event;
 };
 
-/* one virtqueue: desc @0, avail @2048, used @4096 in two pages */
+/* one virtqueue in a 16 KiB ring page block: desc @0 (QSIZE*16 bytes),
+ * avail @RING_AVAIL, used @RING_USED; both get a 4 KiB slot */
+#define RING_AVAIL	(QSIZE * 16)
+#define RING_USED	(RING_AVAIL + 4096)
+#define RING_SIZE	16384
+
 struct vq {
 	int			 idx;
 	paddr_t			 ring_pa;
@@ -108,6 +114,7 @@ struct vionet_softc {
 	vaddr_t		 sc_base;
 	struct vq	 sc_rxq, sc_txq;
 	struct mutex	 sc_rxmtx;
+	struct timeout	 sc_rxto;
 	unsigned long	 sc_rxdrop;
 };
 
@@ -129,19 +136,19 @@ vq_setup(struct vionet_softc *sc, struct vq *q, int idx)
 	uint8_t *ring;
 
 	q->idx = idx;
-	q->ring_pa = uvm_pages_alloc(1, UVM_ZERO);		/* 8 KiB */
-	q->buf_pa = uvm_pages_alloc(6, UVM_ZERO);		/* 256 KiB */
+	q->ring_pa = uvm_pages_alloc(2, UVM_ZERO);		/* 16 KiB */
+	q->buf_pa = uvm_pages_alloc(7, UVM_ZERO);		/* 512 KiB */
 	if (q->ring_pa == 0 || q->buf_pa == 0)
 		return ENOMEM;
 	ring = (uint8_t *)PHYS_TO_DMAP(q->ring_pa);
 	q->desc = (struct vring_desc *)ring;
-	q->avail = (struct vring_avail *)(ring + 2048);
-	q->used = (struct vring_used *)(ring + 4096);
+	q->avail = (struct vring_avail *)(ring + RING_AVAIL);
+	q->used = (struct vring_used *)(ring + RING_USED);
 	q->buf = (uint8_t *)PHYS_TO_DMAP(q->buf_pa);
 	for (int i = 0; i < QSIZE; i++)
 		q->desc[i] = (struct vring_desc){ q->buf_pa + i * BUFSZ, BUFSZ,
 		    idx == 0 ? VRING_DESC_F_WRITE : 0, 0 };
-	dcache_wb_poc((vaddr_t)ring, 8192);
+	dcache_wb_poc((vaddr_t)ring, RING_SIZE);
 
 	wr(sc, VIRTIO_QUEUE_SEL, idx);
 	if (rd(sc, VIRTIO_QUEUE_NUM_MAX) < QSIZE)
@@ -149,15 +156,17 @@ vq_setup(struct vionet_softc *sc, struct vq *q, int idx)
 	wr(sc, VIRTIO_QUEUE_NUM, QSIZE);
 	wr(sc, VIRTIO_QUEUE_DESC_LO, (uint32_t)q->ring_pa);
 	wr(sc, VIRTIO_QUEUE_DESC_HI, (uint32_t)(q->ring_pa >> 32));
-	wr(sc, VIRTIO_QUEUE_AVAIL_LO, (uint32_t)(q->ring_pa + 2048));
-	wr(sc, VIRTIO_QUEUE_AVAIL_HI, (uint32_t)((q->ring_pa + 2048) >> 32));
-	wr(sc, VIRTIO_QUEUE_USED_LO, (uint32_t)(q->ring_pa + 4096));
-	wr(sc, VIRTIO_QUEUE_USED_HI, (uint32_t)((q->ring_pa + 4096) >> 32));
+	wr(sc, VIRTIO_QUEUE_AVAIL_LO, (uint32_t)(q->ring_pa + RING_AVAIL));
+	wr(sc, VIRTIO_QUEUE_AVAIL_HI,
+	    (uint32_t)((q->ring_pa + RING_AVAIL) >> 32));
+	wr(sc, VIRTIO_QUEUE_USED_LO, (uint32_t)(q->ring_pa + RING_USED));
+	wr(sc, VIRTIO_QUEUE_USED_HI,
+	    (uint32_t)((q->ring_pa + RING_USED) >> 32));
 	wr(sc, VIRTIO_QUEUE_READY, 1);
 	return 0;
 }
 
-/* post descriptor i to the device (made visible by the caller's notify) */
+/* post descriptor i to the device (made visible by the caller's flush) */
 static void
 vq_post(struct vq *q, int i)
 {
@@ -166,7 +175,12 @@ vq_post(struct vq *q, int i)
 	dmb_sy();
 	q->avail->idx = q->avail_next;
 	q->inflight++;
-	/* the device reads the avail ring behind our back */
+}
+
+/* make the avail ring visible to the device */
+static void
+vq_avail_flush(struct vq *q)
+{
 	dcache_wb_poc((vaddr_t)q->avail, sizeof(*q->avail));
 }
 
@@ -176,7 +190,7 @@ vionet_rxeof(struct vionet_softc *sc)
 	struct ifnet *ifp = &sc->sc_ac.ac_if;
 	struct vq *q = &sc->sc_rxq;
 	struct mbuf_list ml = MBUF_LIST_INITIALIZER();
-	int posted = 0;
+	unsigned int posted = 0;
 
 	mtx_enter(&sc->sc_rxmtx);
 	for (;;) {
@@ -212,6 +226,7 @@ vionet_rxeof(struct vionet_softc *sc)
 		}
 	}
 	mtx_leave(&sc->sc_rxmtx);
+	vq_avail_flush(q);
 	if (posted) {
 		dsb_sy();
 		wr(sc, VIRTIO_QUEUE_NOTIFY, 0);
@@ -220,11 +235,27 @@ vionet_rxeof(struct vionet_softc *sc)
 		if_input(ifp, &ml);
 }
 
-/* finished transmit descriptors back to the free pool; start routine only */
+/* once a tick: drain whatever the interrupt left behind.  Runs in
+ * the softclock thread (giant lock held), so it may take the rx mutex
+ * and queue to softnet just like the interrupt handler does. */
 static void
+vionet_rxtmo(void *arg)
+{
+	struct vionet_softc *sc = arg;
+	struct ifnet *ifp = &sc->sc_ac.ac_if;
+
+	timeout_add(&sc->sc_rxto, 1);
+	if (ifp->if_flags & IFF_RUNNING)
+		vionet_rxeof(sc);
+}
+
+/* finished transmit descriptors back to the free pool; start routine
+ * only.  Returns how many completions were consumed. */
+static unsigned int
 vionet_txeof(struct vionet_softc *sc)
 {
 	struct vq *q = &sc->sc_txq;
+	unsigned int n = 0;
 
 	for (;;) {
 		dcache_inv_poc((vaddr_t)&q->used->idx, 8);
@@ -232,7 +263,9 @@ vionet_txeof(struct vionet_softc *sc)
 			break;
 		q->used_seen++;
 		q->inflight--;
+		n++;
 	}
+	return n;
 }
 
 static void
@@ -244,12 +277,17 @@ vionet_start(struct ifqueue *ifq)
 	struct mbuf *m;
 	int sent = 0;
 
-	vionet_txeof(sc);
+	unsigned int done = vionet_txeof(sc);
 	for (;;) {
 		int slot;
 		uint8_t *b;
 
 		if (q->inflight >= QSIZE) {
+			unsigned int d = vionet_txeof(sc);
+			done += d;
+			/* completions raced in: room again, keep sending */
+			if (d)
+				continue;
 			ifq_set_oactive(ifq);
 			break;
 		}
@@ -278,6 +316,9 @@ vionet_start(struct ifqueue *ifq)
 		vq_post(q, slot);
 		sent = 1;
 	}
+	/* one writeback covers all posted avail indices */
+	if (sent || done)
+		vq_avail_flush(q);
 	if (sent) {
 		dsb_sy();
 		wr(sc, VIRTIO_QUEUE_NOTIFY, 1);
@@ -351,6 +392,7 @@ vionet_attach(struct device *self, struct fdt_attach_args *fa)
 	}
 	sc->sc_base = base;
 	mtx_init(&sc->sc_rxmtx, IPL_NET);
+	timeout_set_proc(&sc->sc_rxto, vionet_rxtmo, sc);
 
 	wr(sc, VIRTIO_STATUS, 0);
 	wr(sc, VIRTIO_STATUS, ST_ACK);
@@ -360,6 +402,8 @@ vionet_attach(struct device *self, struct fdt_attach_args *fa)
 	wr(sc, VIRTIO_DEV_FEATURES_SEL, 1);
 	feat_hi = rd(sc, VIRTIO_DEV_FEATURES);
 	wr(sc, VIRTIO_DRV_FEATURES_SEL, 0);
+	/* EVENT_IDX stays off: we don't do irq coalescing, and the tick
+	 * poll below covers any completion an interrupt misses. */
 	wr(sc, VIRTIO_DRV_FEATURES, feat_lo & (1U << F_NET_MAC));
 	wr(sc, VIRTIO_DRV_FEATURES_SEL, 1);
 	wr(sc, VIRTIO_DRV_FEATURES, feat_hi & 1);	/* VERSION_1 */
@@ -368,6 +412,12 @@ vionet_attach(struct device *self, struct fdt_attach_args *fa)
 		printf("vionet: features rejected\n");
 		return -1;
 	}
+	printf("vio%d: features lo %#x hi %#x q0max %u q1max %u\n",
+	    self->dv_unit, feat_lo, feat_hi,
+	    ({ wr(sc, VIRTIO_QUEUE_SEL, 0);
+	       rd(sc, VIRTIO_QUEUE_NUM_MAX); }),
+	    ({ wr(sc, VIRTIO_QUEUE_SEL, 1);
+	       rd(sc, VIRTIO_QUEUE_NUM_MAX); }));
 	if (vq_setup(sc, &sc->sc_rxq, 0) || vq_setup(sc, &sc->sc_txq, 1)) {
 		printf("vionet: queue setup failed\n");
 		return -1;
@@ -384,6 +434,7 @@ vionet_attach(struct device *self, struct fdt_attach_args *fa)
 	/* every receive buffer to the device */
 	for (int i = 0; i < QSIZE; i++)
 		vq_post(&sc->sc_rxq, i);
+	vq_avail_flush(&sc->sc_rxq);
 	wr(sc, VIRTIO_STATUS, ST_ACK | ST_DRIVER | ST_FEATURES_OK |
 	    ST_DRIVER_OK);
 	dsb_sy();
@@ -412,6 +463,7 @@ vionet_attach(struct device *self, struct fdt_attach_args *fa)
 		printf("vionet: no interrupt\n");
 		return -1;
 	}
+	timeout_add(&sc->sc_rxto, 1);
 	printf("%s at %#llx: virtio network device, address %s\n",
 	    ifp->if_xname, (unsigned long long)reg.addr,
 	    ether_sprintf(sc->sc_ac.ac_enaddr));
