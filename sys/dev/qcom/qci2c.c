@@ -1051,11 +1051,22 @@ anx7625_probe(void)
 #define GPIO_CTRL_1	0x48
 #define  FLASH_WP_BIT	0x08	/* 1 = WP pin released */
 
-extern const uint8_t anx7625_ocm_blob[];
-extern const unsigned anx7625_ocm_blob_len;
+extern const uint8_t anx7625_ocm_main[];
+extern const unsigned anx7625_ocm_main_len;
+extern const uint8_t anx7625_ocm_secure[];
+extern const unsigned anx7625_ocm_secure_len;
 
-#define ANX_OCM_FLASH_BASE	0x1000	/* ANX7518 OCM region offset;
-				 * ANX7625 mask-ROM offset unverified */
+/* MI-2 recovered/Flash.h: main OCM 0x1000-0x8fff, secure OCM
+ * 0xa000-0xcfff.  This is the mask-ROM boot offset the vendor
+ * burnhex flow programs. */
+#define ANX_OCM_FLASH_BASE	0x1000
+#define ANX_OCM_SECURE_BASE	0xa000
+
+/* regs the MI-2 flash flow uses that board-exp-C didn't have yet */
+#define R_DSC_CTRL_0	0x40	/* bit7 READ_STATUS_EN gates 0x38 reads */
+#define  DSC_READ_STATUS_EN	0x80
+#define OCM_RESET_REG	0x88	/* 0x40 = reset main OCM (vendor) */
+#define SECURE_OCM_RESET_REG 0x80	/* on TX_P0 (0x70): 0 = reset */
 
 /* snapshot of the registers that tell whether an op really ran */
 static void
@@ -1128,16 +1139,15 @@ static int
 anx_flash_erase(uint32_t fa, uint8_t etype, int wait_ms, const char *tag)
 {
 	char t[64];
-	int c, st;
+	int st;
 
 	snprintf(t, sizeof(t), "%s erase %05x t%02x", tag, fa, etype);
 	anx_flash_addr(fa);
 	(void)anx_wr(ANX_RX_P0, FLASH_LEN_H_REG, 0);
 	(void)anx_wr(ANX_RX_P0, FLASH_LEN_L_REG, 0);
 	(void)anx_wr(ANX_RX_P0, FLASH_ERASE_TYPE, etype);
-	c = anx_rd(ANX_RX_P0, R_FLASH_RW_CTRL);
-	(void)anx_wr(ANX_RX_P0, R_FLASH_RW_CTRL,
-	    (c < 0 ? 0 : c) | RW_FLASH_ERASE_EN);
+	/* vendor erase_enable(): ctrl := FLASH_ERASE_EN exactly */
+	(void)anx_wr(ANX_RX_P0, R_FLASH_RW_CTRL, RW_FLASH_ERASE_EN);
 	/* poll FLASH_DONE ourselves: block erases take ~2 s */
 	for (int i = 0; i < wait_ms; i++) {
 		st = anx_rd(ANX_RX_P0, FLASH_LOAD_STA);
@@ -1158,6 +1168,47 @@ anx_flash_write_enable(const char *tag)
 	return anx_rd(ANX_RX_P0, STATUS_REGISTER) & 0xff;
 }
 
+/*
+ * Vendor flash_basic_config + flash_write_protection_disable
+ * (recovered/Flash.c), the bits board-exp-C's probe lacked:
+ *
+ *  - XTAL_FRQ_SEL = 27 MHz: the flash engine ran on the 19.2 MHz
+ *    default in every earlier test; the crystal is 27 MHz.
+ *  - R_DSC_CTRL_0 bit7 READ_STATUS_EN: gates STATUS_REGISTER(0x38)
+ *    reads - without it stat38 always reads 0x00, so WEL/WIP were
+ *    never actually observable.
+ *  - OCM resets (0x7e88=0x40, 0x70:0x80=0): the vendor resets both
+ *    OCms before touching flash so a half-alive OCM can't interfere.
+ *  - GPIO_CTRL_1 FLASH_WP=1 AND status-register write of 0x00
+ *    (clears SRP0 + BP4-BP0 hardware protection), exactly the
+ *    vendor's protection-disable sequence.
+ */
+static void
+anx_flash_hw_prep(void)
+{
+	int g48, d40, st;
+
+	(void)anx_wr(ANX_RX_P0, XTAL_FRQ_SEL, XTAL_FRQ_27M);
+	d40 = anx_rd(ANX_RX_P0, R_DSC_CTRL_0);
+	(void)anx_wr(ANX_RX_P0, R_DSC_CTRL_0,
+	    (d40 < 0 ? 0 : d40) | DSC_READ_STATUS_EN);
+	(void)anx_wr(ANX_RX_P0, OCM_RESET_REG, 0x40);
+	(void)anx_wr(ANX_TX_P0, SECURE_OCM_RESET_REG, 0x00);
+	delay(10000);
+	g48 = anx_rd(ANX_RX_P0, GPIO_CTRL_1);
+	(void)anx_wr(ANX_RX_P0, GPIO_CTRL_1,
+	    (g48 < 0 ? 0 : g48) | FLASH_WP_BIT);
+	/* status register := 0x00 (vendor flash_write_status_register) */
+	(void)anx_flash_gi(GI_WRITE_ENABLE, "prep: wen");
+	(void)anx_wr(ANX_RX_P0, STATUS_REG_IN, 0x00);
+	(void)anx_wr(ANX_RX_P0, R_FLASH_RW_CTRL, RW_WRITE_STATUS_EN);
+	st = anx_sta_wait(500);
+	printf("prep: unprotect sta %#x stat38 %#x dsc40 %#x gpio48 %#x\n",
+	    st & 0xff, anx_rd(ANX_RX_P0, STATUS_REGISTER) & 0xff,
+	    anx_rd(ANX_RX_P0, R_DSC_CTRL_0) & 0xff,
+	    anx_rd(ANX_RX_P0, GPIO_CTRL_1) & 0xff);
+}
+
 /* the whole probe: wake flash, unlock WP, WEN, then a 0xFF program at
  * 0x0000 (identity on NOR - cannot corrupt anything).  If FLASH_DONE
  * ever sets or stat38 WEL/WIP moves, the engine is alive. */
@@ -1166,6 +1217,7 @@ anx7625_flashw_probe(void)
 {
 	int g48, st;
 
+	anx_flash_hw_prep();
 	printf("anxflashw: gpio48(before) %#x\n",
 	    anx_rd(ANX_RX_P0, GPIO_CTRL_1) & 0xff);
 	g48 = anx_rd(ANX_RX_P0, GPIO_CTRL_1);
@@ -1240,16 +1292,68 @@ anx7625_flasherase(void)
 	printf("anxflasherase: all sectors done\n");
 }
 
-/* program the embedded Liberty_ocm.bin at ANX_OCM_FLASH_BASE.
- * Erases each sector first, then streams 32-byte pages. */
-static void
-anx7625_flashprog(void)
+/* erase the 4K sectors covering [base, base+len), then stream the
+ * image in 32-byte chunks.  Aborts on the first failed op. */
+static int
+anx_flash_program_image(uint32_t base, const uint8_t *img, unsigned len,
+    const char *tag)
 {
-	uint32_t fa = ANX_OCM_FLASH_BASE;
+	uint32_t fa = base;
 	unsigned done = 0;
 	int st;
 
-	printf("anxflashprog: %u bytes at %#x\n", anx7625_ocm_blob_len, fa);
+	printf("%s: %u bytes at %#x\n", tag, len, base);
+	for (uint32_t a = base; a < base + len; a += 0x1000) {
+		st = anx_flash_erase(a, 0x20, 5000, tag);
+		if (!(st >= 0 && (st & 0x80))) {
+			printf("%s: erase %#x failed sta %#x - abort\n",
+			    tag, a, st);
+			return -1;
+		}
+		st = anx_flash_write_enable(tag);
+		printf("%s: post-erase stat38 %#x wel %d\n", tag, st,
+		    (st >> 1) & 1);
+	}
+	printf("%s: erase pass done, programming\n", tag);
+	while (done < len) {
+		unsigned room = 0x100 - (fa & 0xff);
+		int n = len - done;
+		if (n > 32)
+			n = 32;
+		if ((unsigned)n > room)
+			n = room;
+		st = anx_flash_program(fa, img + done, n, tag);
+		if (st < 0) {
+			/* maybe WEL was consumed: re-arm once and retry */
+			st = anx_flash_write_enable(tag);
+			if (st & 0x02) {
+				st = anx_flash_program(fa, img + done, n,
+				    "prog:retry");
+			}
+		}
+		if (st < 0) {
+			printf("%s: program %#x failed - abort\n", tag, fa);
+			return -1;
+		}
+		fa += n;
+		done += n;
+		if ((done & 0x3fff) == 0 || done >= len)
+			printf("%s: %u/%u\n", tag, done, len);
+	}
+	printf("%s: image done, final stat38 %#x\n", tag,
+	    anx_rd(ANX_RX_P0, STATUS_REGISTER) & 0xff);
+	return 0;
+}
+
+/* program the recovered MI-2 OCM images: main at 0x1000 (the
+ * mask-ROM boot offset, 0x8000 bytes) and secure at 0xa000
+ * (0x3000 bytes), exactly the vendor burnhex layout. */
+static void
+anx7625_flashprog(void)
+{
+	int st;
+
+	anx_flash_hw_prep();
 	/* refuse to touch flash unless WRITE_ENABLE really reached it */
 	st = anx_flash_write_enable("anxflashprog: wen0");
 	printf("anxflashprog: stat38 %#x wel %d\n", st, (st >> 1) & 1);
@@ -1257,51 +1361,13 @@ anx7625_flashprog(void)
 		printf("anxflashprog: WEL not set - engine dead, abort\n");
 		return;
 	}
-	for (uint32_t a = ANX_OCM_FLASH_BASE;
-	    a < ANX_OCM_FLASH_BASE + anx7625_ocm_blob_len; a += 0x1000) {
-		st = anx_flash_erase(a, 0x20, 3000, "anxflashprog: sector");
-		if (!(st >= 0 && (st & 0x80))) {
-			printf("anxflashprog: erase %#x failed sta %#x - abort\n",
-			    a, st);
-			return;
-		}
-		st = anx_flash_write_enable("anxflashprog: wen-e");
-		if (!(st & 0x02)) {
-			printf("anxflashprog: WEL lost after erase %#x\n", a);
-			return;
-		}
-	}
-	printf("anxflashprog: erase pass done, programming\n");
-	while (done < anx7625_ocm_blob_len) {
-		unsigned room = 0x100 - (fa & 0xff);
-		int n = anx7625_ocm_blob_len - done;
-		if (n > 32)
-			n = 32;
-		if ((unsigned)n > room)
-			n = room;
-		st = anx_flash_program(fa, anx7625_ocm_blob + done, n,
-		    "anxflashprog");
-		if (st < 0) {
-			/* maybe WEL was consumed: re-arm once and retry */
-			st = anx_flash_write_enable("anxflashprog: wen-r");
-			if (st & 0x02) {
-				st = anx_flash_program(fa,
-				    anx7625_ocm_blob + done, n, "anxflashprog:retry");
-			}
-		}
-		if (st < 0) {
-			printf("anxflashprog: program %#x failed - abort\n",
-			    fa);
-			return;
-		}
-		fa += n;
-		done += n;
-		if ((done & 0x7ff) == 0 || done >= anx7625_ocm_blob_len)
-			printf("anxflashprog: %u/%u\n", done,
-			    anx7625_ocm_blob_len);
-	}
-	printf("anxflashprog: DONE, final stat38 %#x\n",
-	    anx_rd(ANX_RX_P0, STATUS_REGISTER) & 0xff);
+	if (anx_flash_program_image(ANX_OCM_FLASH_BASE, anx7625_ocm_main,
+	    anx7625_ocm_main_len, "anxflashprog:main") < 0)
+		return;
+	if (anx_flash_program_image(ANX_OCM_SECURE_BASE, anx7625_ocm_secure,
+	    anx7625_ocm_secure_len, "anxflashprog:secure") < 0)
+		return;
+	printf("anxflashprog: ALL DONE\n");
 }
 
 /* kick the boot and watch for the OCM: mask-ROM boot (boot-retry +
@@ -1318,7 +1384,7 @@ anx7625_flashboot(void)
 	if (t > 0 && fdt_get_reg(fdt_node(t), 0, &dreg) == 0)
 		dwc3 = pmap_mapdev(dreg.addr, dreg.size);
 
-	/* 1. mask ROM boot: boot-retry kick, 10 s watch */
+	/* 1. mask ROM boot, cheap kick first: boot-retry, 10 s watch */
 	(void)anx_wr(ANX_RX_P0, R_BOOT_RETRY, 0x00);
 	{
 		int last = -2;
@@ -1339,7 +1405,17 @@ anx7625_flashboot(void)
 	    anx_rd(ANX_RX_P0, OCM_FW_VERSION) & 0xff,
 	    anx_rd(ANX_RX_P0, OCM_FW_REVERSION) & 0xff);
 
-	/* 2. ramload from the programmed offset, if mask boot failed */
+	/* 2. real mask-ROM boot: full GPIO power cycle at 27 MHz.
+	 * This is the moment the mask ROM scans flash for the OCM
+	 * image we just programmed at 0x1000. */
+	if (!((anx_rd(ANX_RX_P0, FLASH_LOAD_STA) & 0xff) & 0x80)) {
+		int ld = anx7625_power_try(XTAL_FRQ_27M, 10000, 0);
+		printf("anxflashboot: after power-cycle sta %#x ver %02x%02x\n",
+		    ld, anx_rd(ANX_RX_P0, OCM_FW_VERSION) & 0xff,
+		    anx_rd(ANX_RX_P0, OCM_FW_REVERSION) & 0xff);
+	}
+
+	/* 3. ramload from the programmed offset, if mask boot failed */
 	if (!((anx_rd(ANX_RX_P0, FLASH_LOAD_STA) & 0xff) & 0x80)) {
 		int last = -2, seen = 0;
 		(void)anx_wr(ANX_RX_P0, R_RAM_ADDR_H,
@@ -1347,9 +1423,9 @@ anx7625_flashboot(void)
 		(void)anx_wr(ANX_RX_P0, R_RAM_ADDR_H + 1,
 		    ANX_OCM_FLASH_BASE & 0xff);
 		(void)anx_wr(ANX_RX_P0, R_RAM_LEN_H,
-		    anx7625_ocm_blob_len >> 8);
+		    anx7625_ocm_main_len >> 8);
 		(void)anx_wr(ANX_RX_P0, R_RAM_LEN_H + 1,
-		    anx7625_ocm_blob_len & 0xff);
+		    anx7625_ocm_main_len & 0xff);
 		(void)anx_wr(ANX_RX_P0, FLASH_LOAD_STA, 0x01);
 		for (int i = 0; i < 10000; i++) {
 			int s = anx_rd(ANX_RX_P0, FLASH_LOAD_STA);
