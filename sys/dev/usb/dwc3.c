@@ -407,6 +407,16 @@ static inline void le32enc(uint8_t *p, uint32_t v)
 }
 static int	usbdebug;	/* "usbdebug" on the command line */
 
+/* ncmdebug: cheap counters, dumped once a second while traffic flows */
+static uint64_t	p_rxbytes, p_txbytes;	/* payload bytes (NCM blocks) */
+static uint64_t	p_rxframes, p_txframes;	/* Ethernet frames */
+static uint64_t	p_rxtrb, p_txtrb;		/* completed TRBs */
+static uint64_t	p_depcmd, p_depcmdpoll;
+static uint64_t	p_rxdone, p_rxntb, p_evtout, p_evtin;
+static unsigned	p_rxmaxrun, p_txq_hwm;
+static uint64_t	p_rxgap_max;		/* max ticks between rx drains */
+static uint64_t	p_last_rx_tick;
+
 static inline uint32_t rd(struct dwc3 *sc, uint32_t r) { return mmio_read32(sc->base + r); }
 static inline void wr(struct dwc3 *sc, uint32_t r, uint32_t v) { mmio_write32(sc->base + r, v); }
 
@@ -427,12 +437,14 @@ depcmd(struct dwc3 *sc, int ep, uint32_t cmd, uint32_t p0, uint32_t p1,
 {
 	uint32_t v;
 
+	p_depcmd++;
 	wr(sc, DEPCMDPAR0(ep), p0);
 	wr(sc, DEPCMDPAR1(ep), p1);
 	wr(sc, DEPCMDPAR2(ep), p2);
 	wr(sc, DEPCMD(ep), cmd | CMD_CMDACT);
 	for (int i = 0; i < 100000; i++) {
 		v = rd(sc, DEPCMD(ep));
+		p_depcmdpoll++;
 		if (!(v & CMD_CMDACT)) {
 			if (CMD_STATUS(v))
 				return -(int)CMD_STATUS(v);
@@ -1034,7 +1046,15 @@ static void
 net_rx_done(struct dwc3 *sc)
 {
 	unsigned n = 0;
+	uint64_t now = ticks, last = p_last_rx_tick;
 
+	if (last) {
+		uint64_t gap = now - last;
+		if (gap > p_rxgap_max)
+			p_rxgap_max = gap;
+	}
+	p_last_rx_tick = now;
+	p_rxdone++;
 	while (n < RXRING) {
 		struct trb *t = &sc->rx_ring[sc->rx_next];
 		if (*(volatile uint32_t *)&t->ctrl & TRB_HWO)
@@ -1043,6 +1063,8 @@ net_rx_done(struct dwc3 *sc)
 		uint8_t *buf = sc->net_rx + sc->rx_next * NTB_OUT_MAX;
 		uint32_t got = NTB_OUT_MAX -
 		    (*(volatile uint32_t *)&t->size & 0xffffff);
+		p_rxtrb++;
+		p_rxbytes += got;
 		if (got) {
 			dcache_inv_poc((vaddr_t)buf, got);
 			net_rx_ntb(buf, got);
@@ -1051,6 +1073,8 @@ net_rx_done(struct dwc3 *sc)
 		sc->rx_next = (sc->rx_next + 1) % RXRING;
 		n++;
 	}
+	if (n > p_rxmaxrun)
+		p_rxmaxrun = n;
 	if (n)
 		ring_kick(sc, EP_NET_OUT, NULL, &sc->rx_started);
 }
@@ -1066,6 +1090,7 @@ tx_slot(struct dwc3 *sc, uint8_t *buf, uint32_t len, int freebuf)
 	t->bpl = (uint32_t)pa;
 	t->bph = (uint32_t)(pa >> 32);
 	t->size = len;
+	p_txbytes += len;
 	dmb_sy();
 	*(volatile uint32_t *)&t->ctrl = TRBCTL_NORMAL | TRB_HWO | TRB_IOC;
 	sc->tx_slot_buf[i] = (int8_t)freebuf;
@@ -1153,6 +1178,7 @@ net_tx_done(struct dwc3 *sc)
 			break;
 		if (sc->tx_slot_buf[sc->tx_tail] >= 0)
 			sc->tx_buf_busy &= ~(1U << sc->tx_slot_buf[sc->tx_tail]);
+		p_txtrb++;
 		sc->tx_tail = (sc->tx_tail + 1) % TXRING;
 		sc->tx_inflight--;
 	}
@@ -1221,6 +1247,7 @@ net_rx_ntb(const uint8_t *b, uint32_t got)
 			ntb_bad(b, got, "no NTH16");
 			return;
 		}
+		p_rxntb++;
 		uint32_t blen = le16dec(b + 8);
 		if (blen == 0 || blen > got)	/* 0: runs to the end */
 			blen = got;
@@ -1249,8 +1276,10 @@ net_rx_ntb(const uint8_t *b, uint32_t got)
 					ntb_bad(b, got, "datagram bounds");
 					return;
 				}
-				if (ecm_input)
+				if (ecm_input) {
 					ecm_input(b + at, fl);
+					p_rxframes++;
+				}
 			}
 			ndp = le16dec(b + ndp + 6);
 		}
@@ -1314,6 +1343,10 @@ ecm_output(const void *frame, size_t len)
 		sc->net_txq[sc->net_txq_tail].len = (uint16_t)len;
 		memcpy(sc->net_txq[sc->net_txq_tail].data, frame, len);
 		sc->net_txq_tail = n;
+		p_txframes++;
+		unsigned h = (n + NET_TXQ - sc->net_txq_head) % NET_TXQ;
+		if (h > p_txq_hwm)
+			p_txq_hwm = h;
 		net_kick_tx(sc);
 	}
 	spin_unlock(&sc->lock);
@@ -1325,10 +1358,13 @@ static unsigned	nev_rx, nev_tx;
 static void
 data_event(struct dwc3 *sc, int ep, int evt)
 {
-	if (ep == EP_NET_OUT)
+	if (ep == EP_NET_OUT) {
 		nev_rx++;
-	else if (ep == EP_NET_IN)
+		p_evtout++;
+	} else if (ep == EP_NET_IN) {
 		nev_tx++;
+		p_evtin++;
+	}
 	if ((ep == EP_NET_OUT || ep == EP_NET_IN) &&
 	    (evt == DEPEVT_XFERINPROGRESS || evt == DEPEVT_XFERCOMPLETE)) {
 		if (evt == DEPEVT_XFERCOMPLETE) {	/* not expected: no LST */
@@ -1550,11 +1586,60 @@ ring_dump(struct dwc3 *sc)
 		msgbuf_putc(*c);
 }
 
+/* "ncmdebug": per-second delta of the dwc3 counters, to the msgbuf */
+static void
+perf_dump(struct dwc3 *sc)
+{
+	static int ncmdebug = -1;
+	static uint64_t l_nintr, l_nev, l_rxtrb, l_txtrb, l_rxbytes,
+	    l_txbytes, l_rxframes, l_txframes, l_depcmd, l_depcmdpoll,
+	    l_rxdone, l_rxntb, l_evtout, l_evtin;
+	uint64_t nintr_ = nintr, nevents_ = nevents;
+	char line[320];
+	void msgbuf_putc(int);
+
+	if (ncmdebug < 0)
+		ncmdebug = cmdline_get("ncmdebug") != NULL;
+	if (!ncmdebug)
+		return;
+	/* only while the link is moving */
+	if (p_rxtrb == l_rxtrb && p_txtrb == l_txtrb &&
+	    nintr_ == l_nintr && p_rxdone == l_rxdone)
+		return;
+	snprintf(line, sizeof(line),
+	    "ncmdbg: irq %llu ev %llu | rxdone %llu trb %llu B %llu "
+	    "ntb %llu fr %llu maxrun %u gap %llu | tx trb %llu B %llu "
+	    "fr %llu q %u | evt o %llu i %llu | depc %llu poll %llu\n",
+	    nintr_ - l_nintr, nevents_ - l_nev,
+	    p_rxdone - l_rxdone, p_rxtrb - l_rxtrb,
+	    p_rxbytes - l_rxbytes, p_rxntb - l_rxntb,
+	    p_rxframes - l_rxframes, p_rxmaxrun, p_rxgap_max,
+	    p_txtrb - l_txtrb, p_txbytes - l_txbytes,
+	    p_txframes - l_txframes, p_txq_hwm,
+	    p_evtout - l_evtout, p_evtin - l_evtin,
+	    p_depcmd - l_depcmd, p_depcmdpoll - l_depcmdpoll);
+	l_nintr = nintr_; l_nev = nevents_;
+	l_rxtrb = p_rxtrb; l_txtrb = p_txtrb;
+	l_rxbytes = p_rxbytes; l_txbytes = p_txbytes;
+	l_rxframes = p_rxframes; l_txframes = p_txframes;
+	l_depcmd = p_depcmd; l_depcmdpoll = p_depcmdpoll;
+	l_rxdone = p_rxdone; l_rxntb = p_rxntb;
+	l_evtout = p_evtout; l_evtin = p_evtin;
+	p_rxmaxrun = 0;
+	p_rxgap_max = 0;
+	p_txq_hwm = 0;
+	for (char *c = line; *c; c++)	/* log only: keep the console quiet */
+		msgbuf_putc(*c);
+}
+
 void
 dwc3_tick(void)
 {
 	struct dwc3 *sc = sc0;
 	static int ringdebug = -1;
+
+	if (sc && ticks % hz == 0)
+		perf_dump(sc);
 
 	if (ringdebug < 0)
 		ringdebug = cmdline_get("ringdebug") != NULL;
