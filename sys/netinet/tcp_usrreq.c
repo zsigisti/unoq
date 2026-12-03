@@ -104,11 +104,11 @@
  */
 
 #ifndef TCP_SENDSPACE
-#define	TCP_SENDSPACE	1024*16
+#define	TCP_SENDSPACE	256*1024
 #endif
 u_int	tcp_sendspace = TCP_SENDSPACE;		/* [I] */
 #ifndef TCP_RECVSPACE
-#define	TCP_RECVSPACE	1024*16
+#define	TCP_RECVSPACE	256*1024
 #endif
 u_int	tcp_recvspace = TCP_RECVSPACE;		/* [I] */
 u_int	tcp_autorcvbuf_inc = 16 * 1024;		/* [I] */
