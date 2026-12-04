@@ -12,14 +12,19 @@
 #include <sys/conf.h>
 #include <sys/lock.h>
 #include <sys/hash.h>
+#include <uvm/uvm_page.h>
 
 #define NBUFHASH	1024		/* power of two */
 #define MAXBUFS		2048		/* cap on cached buffers */
+#define BUFMEM_FRAC	8		/* cache data <= 1/8 of RAM */
+#define BUFFREE_FRAC	16		/* only grow while > 1/16 of RAM is free */
 
 static LIST_HEAD(, buf)	 bufhash[NBUFHASH];
 static LIST_HEAD(, buf)	 bufinval;	/* invalid buffers: no bucket */
 static TAILQ_HEAD(, buf) freelist = TAILQ_HEAD_INITIALIZER(freelist);
 static int		 nbufs, ndirty;
+static size_t		 bufbytes;	/* b_bufsize summed over all buffers */
+extern int		 physmem;
 static struct spinlock	 biolock;	/* b_flags vs. interrupt completion */
 
 /*
@@ -64,8 +69,10 @@ bsetsize(struct buf *bp, size_t size)
 {
 	if (bp->b_bufsize < size) {
 		free(bp->b_data, M_DEVBUF, bp->b_bufsize);
+		bufbytes -= bp->b_bufsize;
 		bp->b_data = malloc(size, M_DEVBUF, M_WAITOK);
 		bp->b_bufsize = size;
+		bufbytes += size;
 	}
 	bp->b_bcount = size;
 }
@@ -78,12 +85,18 @@ getnewbuf(size_t size)
 
 	for (;;) {
 		/*
-		 * Reuse a released buffer whenever there is one: its b_data
-		 * page stays allocated, so allocating a fresh buf per I/O
-		 * (as long as nbufs < MAXBUFS) leaks a page per transfer —
-		 * enough to OOM the kernel during heavy swap I/O.
+		 * Grow the cache while it is under its share of RAM and
+		 * memory is not tight; past that, recycle the LRU buffer.
+		 * MAXBUFS alone allowed 2048 bufs of up to 64 KiB (128 MiB
+		 * at FFS bsize), which ran low-memory machines out of
+		 * pages during swap I/O.  With nothing on the free list a
+		 * new buffer is made regardless, as before.
 		 */
-		if (TAILQ_EMPTY(&freelist)) {
+		size_t budget = (size_t)physmem * PAGE_SIZE / BUFMEM_FRAC;
+		int grow = nbufs < MAXBUFS && bufbytes + size <= budget &&
+		    uvm_page_nfree() > (size_t)physmem / BUFFREE_FRAC;
+
+		if (grow || TAILQ_EMPTY(&freelist)) {
 			bp = malloc(sizeof(*bp), M_DEVBUF, M_WAITOK | M_ZERO);
 			nbufs++;
 			bp->b_flags = B_BUSY | B_INVAL;
