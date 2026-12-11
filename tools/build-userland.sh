@@ -127,6 +127,10 @@ extra_kqtest() {
 extra_swaptest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/swaptest tests/swap/swaptest.c
 }
+# lock-free syscalls under SMP: stress checks + bench (tests/glock)
+extra_glocktest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/glocktest tests/glock/glocktest.c -lpthread
+}
 # flock(2): lock semantics and blocking wake (tests/flock)
 extra_flocktest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/flocktest tests/flock/flocktest.c
