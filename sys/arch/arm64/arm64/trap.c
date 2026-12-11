@@ -102,9 +102,11 @@ trap_el0_sync(struct trapframe *tf)
 	case EC_DABT_EL0:
 	case EC_IABT_EL0: {
 		int bad;
+		curproc->p_glsite = P_GLSITE_FAULT;
 		KERNEL_LOCK();
 		bad = uvm_fault_trap(tf, 1);
 		KERNEL_UNLOCK();
+		curproc->p_glsite = 0;
 		if (bad)
 			trapsignal_fault(tf, 11 /* SIGSEGV */, 0);
 		break;
