@@ -256,14 +256,37 @@ glockstat_sysctl(struct proc *p, void *uold, size_t *oldlenp, void *unew,
 	return err;
 }
 
+/*
+ * The giant lock must not be taken in interrupt context: it is
+ * recursive per CPU, so a handler interrupting this CPU's holder would
+ * "get" it in the middle of the holder's update, and a holder on
+ * another CPU may be spinning for a mutex the handler's CPU holds.
+ * Report it (once, plus a count in kern.1000) rather than panic, so a
+ * board-only path shows up in the log instead of a reset.
+ */
+static void
+gls_intr_check(void *pc)
+{
+	static int reported;
+
+	if (__atomic_exchange_n(&reported, 1, __ATOMIC_RELAXED) == 0)
+		printf("glock: KERNEL_LOCK in interrupt context on cpu%d "
+		    "from %p\n", cpu_number(), pc);
+}
+
 void
 KERNEL_LOCK(void)
 {
 	int me = cpu_number();
 	uint64_t t;
+	int inintr = curcpu()->ci_idepth != 0;
 
+	if (inintr)
+		gls_intr_check(__builtin_return_address(0));
 	if (biglock_owner == me) {
 		biglock_depth++;
+		if (inintr && gls.gs_intr++ == 0)
+			gls.gs_intr_pc = (uint64_t)__builtin_return_address(0);
 		return;
 	}
 	if (__atomic_exchange_n(&biglock, 1, __ATOMIC_ACQUIRE)) {
@@ -285,6 +308,8 @@ KERNEL_LOCK(void)
 	biglock_gen++;
 	gls.gs_acquire++;
 	gls_t0 = t;
+	if (inintr && gls.gs_intr++ == 0)
+		gls.gs_intr_pc = (uint64_t)__builtin_return_address(0);
 }
 
 void

@@ -49,6 +49,8 @@ struct glockstat {
 	uint64_t	gs_hold_max;
 	uint64_t	gs_sys_locked;	/* syscalls run under the giant lock */
 	uint64_t	gs_sys_unlocked; /* syscalls run without it */
+	uint64_t	gs_intr;	/* taken in interrupt context: a bug */
+	uint64_t	gs_intr_pc;	/* caller of the first such KERNEL_LOCK */
 	uint64_t	gs_hist[GLS_NHIST];
 	struct glockstat_top gs_top[GLS_NTOP];
 };
