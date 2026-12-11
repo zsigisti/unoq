@@ -1,5 +1,8 @@
 /*
- * swaptest: needs a small-memory boot (QEMU -m 96M).  Makes a swap file,
+ * swaptest [MB] [swap-path]: needs a small-memory boot.  In QEMU:
+ * QEMU_EXTRA="-m 256M" tools/qemu-run.sh with "swaptest 300 /dev/vd0c"
+ * (the root there is tmpfs, so the default /swapfile would live in RAM;
+ * the UEFI firmware won't start below ~128M).  Makes a swap file,
  * swapctl(SWAP_ON)s it, fills more anonymous memory than RAM holds, then
  * checks every page, forks (COW over swapped pages), checks again, and
  * reads swapctl statistics.  Prints PASS/FAIL lines and a total.
@@ -66,6 +69,12 @@ main(int argc, char **argv)
 		close(fd);
 	}
 	CHECK("SWAP_ON", swapctl(SWAP_ON, path, 0) == 0, "swapon");
+	if (nfail) {
+		/* without swap the fill below just runs the box out of RAM */
+		printf("swaptest: %d passed, %d failed (no swap, stopped)\n",
+		    npass, nfail);
+		return 1;
+	}
 	CHECK("SWAP_ON twice -> EBUSY",
 	    swapctl(SWAP_ON, path, 0) == -1 && errno == EBUSY, "got");
 
