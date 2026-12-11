@@ -8,6 +8,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/ktrace.h>
+#include <sys/glockstat.h>
 #include <machine/cpu.h>
 #include <machine/frame.h>
 
@@ -46,7 +47,9 @@ syscall(struct trapframe *tf)
 	for (int i = 0; i < 8 - shift; i++)
 		args[i] = tf->tf_x[i + shift];
 
+	p->p_glsite = linux ? P_GLSITE_LINUX : (int)MIN(code, 0x7ffffffe) + 1;
 	KERNEL_LOCK();
+	glockstat_syscall_locked();
 	if (p->p_ucred != p->p_p->ps_ucred)
 		refreshcreds(p);	/* another thread changed them */
 	if (linux) {
@@ -67,6 +70,7 @@ syscall(struct trapframe *tf)
 			    code < (uint64_t)linux_nsysent ?
 			    linux_syscallnames[code] : "?");
 		KERNEL_UNLOCK();
+		p->p_glsite = 0;
 		switch (err) {
 		case 0:
 			tf->tf_x[0] = rval[0];
@@ -99,6 +103,7 @@ syscall(struct trapframe *tf)
 	if (KTRPOINT(p, KTR_SYSRET))
 		ktrsysret(p, code, err, rval);
 	KERNEL_UNLOCK();
+	p->p_glsite = 0;
 
 	switch (err) {
 	case 0:

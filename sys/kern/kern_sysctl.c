@@ -4,6 +4,7 @@
 #include <sys/msgbuf.h>
 #include <sys/malloc.h>
 #include <sys/time.h>
+#include <sys/glockstat.h>
 #include <machine/cpu.h>
 #include <uvm/uvm_page.h>
 #include <dev/ofw/openfirm.h>
@@ -145,6 +146,10 @@ sys_sysctl(SYSARGS)
 			int sysctl_sysvipc(int *, u_int, void *, size_t *);
 			err = sysctl_sysvipc(mib + 1, namelen - 1, uold,
 			    &oldlen);
+			break;
+		}
+		if (mib[1] == KERN_GLOCKSTAT) {
+			err = glockstat_sysctl(p, uold, &oldlen, unew, newlen);
 			break;
 		}
 		if (mib[1] == 55 /* KERN_PROC_ARGS */) {
