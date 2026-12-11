@@ -191,8 +191,9 @@ static void
 cow_check(void)
 {
 	long pg = sysconf(_SC_PAGESIZE);
-	int bad = 0;
+	int bad = 0, why = 0;
 
+	/* the sentinel is negative: no clock reading can equal it */
 	for (int i = 0; i < 200 && !bad; i++) {
 		struct timespec *ts = mmap(NULL, pg, PROT_READ | PROT_WRITE,
 		    MAP_ANON | MAP_PRIVATE, -1, 0);
@@ -200,23 +201,26 @@ cow_check(void)
 			bad = 1;
 			break;
 		}
-		ts->tv_sec = 42;
+		ts->tv_sec = -42;
 		ts->tv_nsec = 42;
 		pid_t c = fork();
 		if (c == 0) {
-			if (clock_gettime(CLOCK_MONOTONIC, ts) != 0 ||
-			    ts->tv_sec == 42)
+			if (clock_gettime(CLOCK_MONOTONIC, ts) != 0)
 				_exit(1);
-			_exit(0);
+			_exit(ts->tv_sec < 0 ? 2 : 0);
 		}
-		int st;
-		waitpid(c, &st, 0);
-		if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 ||
-		    ts->tv_sec != 42 || ts->tv_nsec != 42)
-			bad = 1;
+		int st = 0;
+		if (c < 0 || waitpid(c, &st, 0) != c)
+			why = 3;
+		else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
+			why = 10 + WEXITSTATUS(st);
+		else if (ts->tv_sec != -42 || ts->tv_nsec != 42)
+			why = 4;
+		bad = why != 0;
 		munmap(ts, pg);
 	}
-	CHECK("cow-copyout", !bad, "child's clock_gettime reached the parent");
+	CHECK("cow-copyout", !bad, "reason %d (3 fork/wait, 11 child call "
+	    "failed, 12 child saw no write, 4 parent's copy changed)", why);
 }
 
 /* ---- stress: another thread changes the credentials ---- */
