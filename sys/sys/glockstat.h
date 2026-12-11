@@ -13,6 +13,7 @@
 #include <sys/types.h>
 
 #define KERN_GLOCKSTAT		1000
+#define KERN_SYSCALL_NOLOCK	1001	/* int: 1 lock-free syscalls on, 0 off */
 #define GLOCKSTAT_VERSION	1
 
 #define GLS_NHIST	32	/* hold time: bucket i = [2^i, 2^(i+1)) ticks */
@@ -56,5 +57,7 @@ struct glockstat {
 struct proc;
 int	glockstat_sysctl(struct proc *, void *, size_t *, void *, size_t);
 void	glockstat_syscall_locked(void);
+void	glockstat_syscall_unlocked(void);
+extern int syscall_nolock_on;
 #endif
 #endif

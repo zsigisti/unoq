@@ -152,6 +152,27 @@ sys_sysctl(SYSARGS)
 			err = glockstat_sysctl(p, uold, &oldlen, unew, newlen);
 			break;
 		}
+		if (mib[1] == KERN_SYSCALL_NOLOCK) {
+			int v = 0;
+			if (unew != NULL && newlen > 0) {
+				if (newlen != sizeof(v)) {
+					err = EINVAL;
+					break;
+				}
+				if ((err = suser(p)) != 0 ||
+				    (err = copyin(unew, &v, sizeof(v))) != 0)
+					break;
+				if (v != 0 && v != 1) {
+					err = EINVAL;
+					break;
+				}
+			}
+			err = out_int(uold, &oldlen, syscall_nolock_on);
+			if (err == 0 && unew != NULL && newlen > 0)
+				__atomic_store_n(&syscall_nolock_on, v,
+				    __ATOMIC_RELAXED);
+			break;
+		}
 		if (mib[1] == 55 /* KERN_PROC_ARGS */) {
 			err = sysctl_proc_args(mib + 1, namelen - 1, uold, &oldlen);
 			break;
