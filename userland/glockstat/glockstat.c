@@ -74,7 +74,7 @@ main(int argc, char **argv)
 	if (quiet) {
 		printf("glock: %.1fs acq %llu contended %llu (%.1f%%) "
 		    "held %.1f%% max %.0fus spin %.0fus max %.0fus "
-		    "sys locked %llu unlocked %llu\n", span,
+		    "sys locked %llu unlocked %llu intr %llu\n", span,
 		    (unsigned long long)s.gs_acquire,
 		    (unsigned long long)s.gs_contended,
 		    s.gs_acquire ? 100.0 * s.gs_contended / s.gs_acquire : 0,
@@ -82,7 +82,8 @@ main(int argc, char **argv)
 		    us(&s, s.gs_hold_max), us(&s, s.gs_spin),
 		    us(&s, s.gs_spin_max),
 		    (unsigned long long)s.gs_sys_locked,
-		    (unsigned long long)s.gs_sys_unlocked);
+		    (unsigned long long)s.gs_sys_unlocked,
+		    (unsigned long long)s.gs_intr);
 		return 0;
 	}
 	printf("giant lock over %.2f s (%u cpus, counter %llu Hz)\n", span,
@@ -100,6 +101,10 @@ main(int argc, char **argv)
 	printf("  syscalls       %llu under the lock, %llu without\n",
 	    (unsigned long long)s.gs_sys_locked,
 	    (unsigned long long)s.gs_sys_unlocked);
+	if (s.gs_intr)
+		printf("  IN INTERRUPT   %llu times, first from %#llx (a bug)\n",
+		    (unsigned long long)s.gs_intr,
+		    (unsigned long long)s.gs_intr_pc);
 	printf("longest holders (one per syscall/kind, threads separately):\n");
 	printf("  %10s %8s  %-20s %-16s %s\n", "max us", "count", "site",
 	    "process", "tid");
