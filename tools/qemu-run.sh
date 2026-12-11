@@ -13,10 +13,22 @@ if [ "$NET" = user ]; then
 	for f in $(echo "$HOSTFWD" | tr ',' ' '); do fwd="$fwd,hostfwd=$f"; done
 	netargs="-netdev user,id=n0$fwd -device virtio-net-device,netdev=n0"
 fi
-( sleep ${QEMU_INPUT_DELAY:-6}; cat "$input"; sleep "$secs" ) | timeout "$secs" \
+# Input goes in once the shell prompt shows up (a fixed delay lost the
+# input whenever boot ran long); QEMU_INPUT_DELAY=<s> forces the old
+# fixed delay, QEMU_BOOT_MAX caps the wait (default 90 s).
+log=$(mktemp /tmp/qemu-run.XXXXXX); trap 'rm -f $log' EXIT
+( if [ -n "$QEMU_INPUT_DELAY" ]; then sleep "$QEMU_INPUT_DELAY"
+  else
+	w=0
+	until grep -q ':~# ' $log 2>/dev/null || [ $w -ge ${QEMU_BOOT_MAX:-90} ]
+	do sleep 1; w=$((w + 1)); done
+	sleep 1
+  fi
+  cat "$input"; sleep "$secs" ) | timeout "$secs" \
   qemu-system-aarch64 -M virt,gic-version=3,acpi=off -cpu cortex-a53 -smp 4 \
   -m 2G -bios /usr/share/edk2/aarch64/QEMU_EFI.fd -nographic -no-reboot \
   -drive format=raw,file=fat:$O/esp,readonly=on -serial mon:stdio \
   -global virtio-mmio.force-legacy=false \
   -drive if=none,id=d0,format=raw,file=obj/disk.img \
-  -device virtio-blk-device,drive=d0 $netargs $QEMU_EXTRA 2>&1 | tr -d '\r'
+  -device virtio-blk-device,drive=d0 $netargs $QEMU_EXTRA 2>&1 |
+  stdbuf -o0 tr -d '\r' | tee $log
