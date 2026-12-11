@@ -151,14 +151,22 @@ struct trb {
 #define SS_BULK_MPS	1024
 #define SS_BURST	16	/* packets per burst (bMaxBurst + 1) */
 /*
- * NCM transfer block sizes.  To the host: big blocks, several full frames
- * per transfer.  From the host: small, because Linux's cdc_ncm holds
- * outgoing frames until a block fills or its timer runs out, and in a
- * board->host stream those frames are the ACKs (16 KiB halved that
- * direction's throughput).
+ * NCM transfer block sizes.  To the host: 16 KiB, several full frames per
+ * transfer.  From the host: 8 KiB of at most 5 frames.  Linux's cdc_ncm
+ * pads a full block to dwNtbOutMaxSize, so 4 KiB carried only two
+ * 1514-byte frames per 4096 bus bytes; 8 KiB carries five.  It also
+ * holds outgoing frames until wNtbOutMaxDatagrams of them (default 40)
+ * or its timer: in a board->host stream those are the ACKs, and the
+ * bigger block alone cost that direction 2-3 MiB/s.  The cap of 5 sends
+ * them on sooner.  Measured on the board 2026-12-11 (100 MiB nc, MiB/s
+ * host->board / board->host): 4 KiB 26.5 / 37-39, 8 KiB 32.2 / 35.5-36,
+ * 8 KiB + cap 5 32.3-33.6 / 37-39.5, 16 KiB + cap 10 30.6-31 / 37.6-39.
+ * Sizes that are not a multiple of 512 were slower (7764: 29.5): each
+ * block then ends in a short packet.
  */
 #define NTB_MAX		16384	/* to the host (dwNtbInMaxSize) */
-#define NTB_OUT_MAX	4096	/* from the host (dwNtbOutMaxSize) */
+#define NTB_OUT_MAX	8192	/* from the host (dwNtbOutMaxSize) */
+#define NTB_OUT_DGRAMS	5	/* frames per block from the host */
 /*
  * The network endpoints run TRB rings (as Linux's dwc3 gadget does): the
  * controller always has buffers queued and moves straight on to the next
@@ -169,7 +177,7 @@ struct trb {
 #define RXRING		16
 #define TXRING		16	/* TRB slots */
 #define NTXBUF		4
-#define RXBUF_ORDER	4	/* RXRING * NTB_OUT_MAX = 2^4 pages */
+#define RXBUF_ORDER	5	/* RXRING * NTB_OUT_MAX = 2^5 pages */
 #define TXBUF_ORDER	4	/* NTXBUF * NTB_MAX = 2^4 pages */
 #define MS_VENDOR_CODE	0x5a	/* bRequest for the Microsoft OS descriptor */
 
@@ -302,14 +310,15 @@ static const uint8_t bos_desc[22] = {
 static const char *const strings[] = { NULL, OSNAME, "UNO Q console",
     "0001", "020000554E01" };
 
-/* NCM transfer block limits: NTB16 only, NTB_MAX each way, datagrams
- * 4-byte aligned, no limit on datagrams per block */
+/* NCM transfer block limits: NTB16 only, NTB_MAX in, NTB_OUT_MAX out,
+ * datagrams 4-byte aligned, at most NTB_OUT_DGRAMS per block from the
+ * host (none for ours) */
 static const uint8_t ntb_params[28] = {
 	28, 0, 0x01, 0x00,			/* length, formats: NTB16 */
 	NTB_MAX & 0xff, NTB_MAX >> 8, 0, 0,	/* dwNtbInMaxSize */
 	4, 0, 0, 0, 4, 0, 0, 0,			/* in divisor, rem, align */
 	NTB_OUT_MAX & 0xff, NTB_OUT_MAX >> 8, 0, 0, /* dwNtbOutMaxSize */
-	4, 0, 0, 0, 4, 0, 0, 0,			/* out divisor, rem, align, max */
+	4, 0, 0, 0, 4, 0, NTB_OUT_DGRAMS, 0,	/* out divisor, rem, align, max */
 };
 
 /* Microsoft OS 1.0 descriptors */
