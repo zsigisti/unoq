@@ -197,6 +197,21 @@ glockstat_syscall_locked(void)
 	gls.gs_sys_locked++;
 }
 
+/*
+ * Syscalls that ran without the giant lock: per CPU, a cache line
+ * each, so the lock-free path shares no written memory between CPUs.
+ */
+static struct {
+	uint64_t	n;
+} __attribute__((aligned(64))) gls_unlocked[MAXCPUS];
+static uint64_t	gls_unlocked_base[MAXCPUS];	/* at the last reset */
+
+void
+glockstat_syscall_unlocked(void)
+{
+	gls_unlocked[cpu_number()].n++;		/* interrupts can't touch it */
+}
+
 /* kern.1000: read the statistics; a write (root) resets them */
 int
 glockstat_sysctl(struct proc *p, void *uold, size_t *oldlenp, void *unew,
@@ -211,6 +226,8 @@ glockstat_sysctl(struct proc *p, void *uold, size_t *oldlenp, void *unew,
 		if ((err = suser(p)) != 0)
 			return err;
 		memset(&gls, 0, sizeof(gls));
+		for (int i = 0; i < MAXCPUS; i++)
+			gls_unlocked_base[i] = gls_unlocked[i].n;
 		gls.gs_since = gls_now();
 		gls_top_full = 0;
 		gls_top_min = 0;
@@ -230,6 +247,9 @@ glockstat_sysctl(struct proc *p, void *uold, size_t *oldlenp, void *unew,
 	s->gs_ncpu = ncpus;
 	s->gs_freq = f;
 	s->gs_now = gls_now();
+	for (int i = 0; i < MAXCPUS; i++)	/* racy reads, fine for a count */
+		s->gs_sys_unlocked += __atomic_load_n(&gls_unlocked[i].n,
+		    __ATOMIC_RELAXED) - gls_unlocked_base[i];
 	err = copyout(s, uold, sizeof(*s));
 	free(s, M_TEMP, sizeof(*s));
 	*oldlenp = sizeof(*s);
