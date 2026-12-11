@@ -60,6 +60,10 @@ extra_hassh64() {
 extra_emmcctl() {
 	tools/xcc -O2 -Wall -I sys/dev/sdmmc -o $R/usr/sbin/emmcctl userland/emmcctl/emmcctl.c
 }
+# kernel memory accounting report (kern.memstat, docs/leak-audit.md)
+extra_kmemstat() {
+	tools/xcc -O2 -Wall -o $R/usr/sbin/kmemstat userland/kmemstat/kmemstat.c
+}
 # GNU mtools (contrib/mtools-*, from the signed GNU tarball): the EFI
 # partition; board.sh upgrades go through it
 extra_mtools() {

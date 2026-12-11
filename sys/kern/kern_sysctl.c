@@ -4,6 +4,7 @@
 #include <sys/msgbuf.h>
 #include <sys/malloc.h>
 #include <sys/time.h>
+#include <sys/memstat.h>
 #include <machine/cpu.h>
 #include <uvm/uvm_page.h>
 #include <dev/ofw/openfirm.h>
@@ -149,6 +150,16 @@ sys_sysctl(SYSARGS)
 		}
 		if (mib[1] == 55 /* KERN_PROC_ARGS */) {
 			err = sysctl_proc_args(mib + 1, namelen - 1, uold, &oldlen);
+			break;
+		}
+		if (mib[1] == KERN_UNOQ_MEMSTAT) {
+			/* text report for kmemstat(8); mib[2]: MEMSTAT_ flags */
+			size_t kl = 256 * 1024, n;
+			char *kb = malloc(kl, M_TEMP, M_WAITOK);
+
+			n = memstat_report(kb, kl, namelen > 2 ? mib[2] : 0);
+			err = out_data(uold, &oldlen, kb, n + 1);
+			free(kb, M_TEMP, kl);
 			break;
 		}
 		switch (mib[1]) {
