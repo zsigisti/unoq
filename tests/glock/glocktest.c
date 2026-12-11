@@ -464,9 +464,14 @@ bench(int nthr)
 	struct glockstat a, b;
 	int have = glockstat(&a) == 0;
 
+	int mib[2] = { CTL_KERN, KERN_SYSCALL_NOLOCK }, on = -1;
+	size_t len = sizeof(on);
+
 	if (!have)
 		printf("(no kern.%d: kernel without giant-lock statistics)\n",
 		    KERN_GLOCKSTAT);
+	if (sysctl(mib, 2, &on, &len, NULL, 0) == 0)
+		printf("lock-free syscalls: %s\n", on ? "on" : "off");
 	printf("%-16s %4s %12s %12s %10s %8s %10s\n", "syscall", "thr",
 	    "calls/s", "unlocked", "contended", "cont%", "maxspin_us");
 	for (bkind = 0; bkind < B_N; bkind++) {

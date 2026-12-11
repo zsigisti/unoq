@@ -1,7 +1,8 @@
 /*
  * glockstat: print the kernel's giant-lock statistics (sysctl kern.1000,
  * see sys/sys/glockstat.h).  -r resets them first (root), -q prints one
- * summary line, -h adds the hold-time histogram.
+ * summary line, -h adds the hold-time histogram.  -n 0|1 turns the
+ * lock-free syscalls off or on (kern.1001, root) and prints the setting.
  */
 #include <sys/types.h>
 #include <sys/sysctl.h>
@@ -34,21 +35,39 @@ fetch(struct glockstat *s, int reset)
 		    s->gs_version, len);
 }
 
+static int
+nolock(int set)
+{
+	int mib[2] = { CTL_KERN, KERN_SYSCALL_NOLOCK };
+	int v;
+	size_t len = sizeof(v);
+
+	if (sysctl(mib, 2, &v, &len, set >= 0 ? &set : NULL,
+	    set >= 0 ? sizeof(set) : 0) == -1)
+		err(1, "sysctl kern.%d", KERN_SYSCALL_NOLOCK);
+	return set >= 0 ? set : v;
+}
+
 int
 main(int argc, char **argv)
 {
 	struct glockstat s;
-	int c, reset = 0, quiet = 0, hist = 0;
+	int c, reset = 0, quiet = 0, hist = 0, set = -2;
 
-	while ((c = getopt(argc, argv, "hqr")) != -1) {
+	while ((c = getopt(argc, argv, "hn:qr")) != -1) {
 		switch (c) {
 		case 'h': hist = 1; break;
+		case 'n': set = atoi(optarg) != 0; break;
 		case 'q': quiet = 1; break;
 		case 'r': reset = 1; break;
 		default:
-			fprintf(stderr, "usage: glockstat [-hqr]\n");
+			fprintf(stderr, "usage: glockstat [-hqr] [-n 0|1]\n");
 			return 1;
 		}
+	}
+	if (set != -2) {
+		printf("lock-free syscalls: %s\n", nolock(set) ? "on" : "off");
+		return 0;
 	}
 	fetch(&s, reset);
 	double span = us(&s, s.gs_now - s.gs_since) / 1e6;
