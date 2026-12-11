@@ -350,6 +350,12 @@ try_chain(EFI_HANDLE image)
 	root->Close(root);
 	st = ((load_image_t)BS->LoadImage)(0, image, li->FilePath,
 	    (void *)buf, size, &child);
+	/*
+	 * LoadImage made its own copy.  The buffer is LoaderData, which the
+	 * kernel keeps reserved for good (BI_MEM_KERNEL), so a try boot
+	 * would otherwise lose TRY_MAX of RAM.
+	 */
+	BS->FreePages(buf, TRY_MAX / PAGE_SIZE);
 	if (EFI_ERROR(st)) {
 		puts16("efiboot: try: LoadImage failed, booting the known-good kernel\n");
 		return;
