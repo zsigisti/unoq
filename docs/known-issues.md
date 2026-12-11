@@ -67,6 +67,31 @@ first within each section.
   endpoints run 16-TRB rings in an uncached page (4400be6): 100 MiB with
   matching hashes, host->board 28.9 MiB/s, board->host 42 MiB/s. The
   rings must stay uncached; four TRBs share a cache line (see dwc3.c).
+- Blocks from the host are 8 KiB with at most 5 frames since
+  2026-12-11 (were 4 KiB, no cap). Linux pads a full block to
+  dwNtbOutMaxSize, so 4 KiB carried two 1514-byte frames per 4096 bus
+  bytes (ncmdebug: 38 MB/s of blocks, 27 MB/s of frames). A bigger block
+  alone cost board->host 2-3 MiB/s, because cdc_ncm then collects up to
+  40 ACKs per block; wNtbOutMaxDatagrams = 5 removes that. Board, Linux
+  host, 100 MiB nc, hashes match (`tests/net/ncm-bench.sh`), A/B
+  interleaved on one boot session: 4 KiB 26.4-26.7 in / 36.9-38.9 out,
+  8 KiB 32.0-32.4 / 35.5-36.0, 8 KiB + cap 5 32.3-33.6 / 37.2-39.5,
+  16 KiB + cap 10 30.6-31.0 / 37.6-39.2. Windows with the new limits is
+  not re-tested.
+- The "NCM collapse" (0.4-1.5 MiB/s and three hangs, seen 2026-12-03 on
+  DEVIN kernels) does not reproduce on master (81a35b0 kernel), tested
+  2026-12-11 on laptop53: direct 10.0.0.x link and duo-netd LAN routing,
+  the old usb-bench `nc -l | hassh64` method, after a host-side
+  re-enumeration, and 100 MiB each way at once (35 MiB/s combined), no
+  hang. DEVIN's own 74e7167 says its uncached NCM data buffers
+  (049b335/1cccee3) hung the kernel under NCM load; they never reached
+  master. The slow d6c46a2 run stays unexplained (its
+  build tree is gone, so whether it used another checkout's headers
+  through absolute obj/ symlinks can't be checked). Host gotchas
+  that look like a dead link: ufw drops the board's inbound connections
+  (and duo-netd's DHCP relay replies) unless allowed, and
+  NetworkManager drops a manual address unless the interface is
+  unmanaged.
 - SuperSpeed: QMP USB3 PHY, GENI I2C and dwc3 SS are in, opt-in with
   the `usbss` boot option. The link stays in RX_DET and falls back to
   high speed after 15 s. The ANX7625's on-chip firmware is not loaded, so nothing
