@@ -68,25 +68,83 @@ uvm_lookup(struct vmspace *vm, vaddr_t va)
 	return NULL;
 }
 
-/* Drop the frames of [s, e) from the pmap. */
+/*
+ * Frames taken out of a pmap wait here until the TLB no longer holds
+ * them; only then are they unreferenced (and possibly reused).  One
+ * ASID flush covers a big batch; a few pages get a flush each.
+ */
+#define REL_BATCH	64
+#define REL_FLUSH_VA	8	/* up to this many: per-page TLB flushes */
+
+struct relbatch {
+	int	n;
+	int	sigcode;		/* the shared sigcode page: never unref */
+	paddr_t	pa[REL_BATCH];
+	vaddr_t	va[REL_BATCH];
+};
+
+static void
+rel_flush(pmap_t pm, struct relbatch *b)
+{
+	if (b->n == 0)
+		return;
+	dsb_ish();
+	if (b->n > REL_FLUSH_VA)
+		pmap_tlb_flush_asid(pm);
+	else
+		for (int i = 0; i < b->n; i++)
+			pmap_tlb_flush_va(pm, b->va[i]);
+	if (!b->sigcode)
+		for (int i = 0; i < b->n; i++)
+			uvm_page_unref(b->pa[i]);
+	b->n = 0;
+}
+
+/*
+ * Drop the frames of [s, e) from the pmap, an L3 table at a time.  Swap
+ * slots are released, resident frames unreferenced after the TLB flush.
+ */
 static void
 release_range(struct vmspace *vm, struct vm_map_entry *ent, vaddr_t s,
     vaddr_t e)
 {
-	for (vaddr_t va = s; va < e; va += PAGE_SIZE) {
-		paddr_t pa;
-		uint64_t *raw = pmap_pte_raw(vm->vm_pmap, va);
-		if (raw && IS_SWP(*raw)) {
-			uvm_swap_free(SWP_SLOT(*raw));
-			*raw = 0;
+	pmap_t pm = vm->vm_pmap;
+	struct relbatch b;
+
+	b.n = 0;
+	b.sigcode = (ent->e_flags & ME_SIGCODE) != 0;
+	for (vaddr_t va = s; va < e;) {
+		vaddr_t next = (va | L2_OFFSET) + 1;
+		uint64_t *t;
+
+		if (next > e || next == 0)
+			next = e;
+		if ((t = pmap_l3_table(pm, va, 0)) == NULL) {
+			va = next;
 			continue;
 		}
-		if (!pmap_extract(vm->vm_pmap, va, &pa))
-			continue;
-		pmap_remove(vm->vm_pmap, va, va + PAGE_SIZE);
-		if (!(ent->e_flags & ME_SIGCODE))
-			uvm_page_unref(trunc_page(pa));
+		for (; va < next; va += PAGE_SIZE) {
+			uint64_t *p = &t[(va >> L3_SHIFT) & Ln_ADDR_MASK];
+			uint64_t v = *p;
+
+			if (v == 0)
+				continue;
+			if (IS_SWP(v)) {
+				uvm_swap_free(SWP_SLOT(v));
+				*p = 0;
+				continue;
+			}
+			if ((v & ATTR_DESCR_MASK) != L3_PAGE)
+				continue;
+			*p = 0;
+			pm->pm_resident--;
+			b.pa[b.n] = v & ATTR_ADDR_MASK;
+			b.va[b.n++] = va;
+			if (b.n == REL_BATCH)
+				rel_flush(pm, &b);
+		}
 	}
+	rel_flush(pm, &b);
 }
 
 /* Split so that an entry boundary exists at va. */
@@ -371,6 +429,64 @@ uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
 	return 0;
 }
 
+/*
+ * fork: the child gets every page of a private entry.  Resident pages
+ * are shared; writable ones become read-only + COW on both sides (the
+ * parent's entries are rewritten in place).  Swapped-out pages share the
+ * slot.  A table (512 pages) at a time, with one flush of the parent's
+ * TLB per table that changed: per page this was two table walks and a
+ * broadcast TLB invalidate (0.8 us a page, 79 ms for 384 MiB).
+ */
+static void
+fork_private(pmap_t opm, pmap_t npm, struct vm_map_entry *e)
+{
+	int writable = (e->e_prot & PROT_WRITE) != 0;
+
+	for (vaddr_t va = e->e_start; va < e->e_end;) {
+		vaddr_t next = (va | L2_OFFSET) + 1;
+		uint64_t *ot, *nt = NULL;
+		int changed = 0;
+
+		if (next > e->e_end || next == 0)
+			next = e->e_end;
+		if ((ot = pmap_l3_table(opm, va, 0)) == NULL) {
+			va = next;
+			continue;
+		}
+		for (; va < next; va += PAGE_SIZE) {
+			unsigned i = (va >> L3_SHIFT) & Ln_ADDR_MASK;
+			uint64_t v = ot[i];
+
+			if (v == 0)
+				continue;
+			if (IS_SWP(v)) {
+				/* the child shares the swap slot */
+				uvm_swap_ref(SWP_SLOT(v));
+			} else if ((v & ATTR_DESCR_MASK) == L3_PAGE) {
+				uvm_page_ref(v & ATTR_ADDR_MASK);
+				if (writable && (v & ATTR_AP_MASK) != ATTR_AP_URO) {
+					v = (v & ~ATTR_AP_MASK) | ATTR_AP_URO |
+					    ATTR_SW_COW;
+					ot[i] = v;
+					changed = 1;
+				} else if (writable && !(v & ATTR_SW_COW)) {
+					/* already read-only: only the mark */
+					v |= ATTR_SW_COW;
+					ot[i] = v;
+				}
+				npm->pm_resident++;
+			} else
+				continue;
+			if (nt == NULL)
+				nt = pmap_l3_table(npm, va, 1);
+			nt[i] = v;
+		}
+		dsb_ish();
+		if (changed)
+			pmap_tlb_flush_asid(opm);
+	}
+}
+
 struct vmspace *
 uvmspace_fork(struct vmspace *old)
 {
@@ -408,26 +524,7 @@ uvmspace_fork(struct vmspace *old)
 			}
 			continue;
 		}
-		for (vaddr_t va = e->e_start; va < e->e_end; va += PAGE_SIZE) {
-			uint64_t *pte = pmap_pte_raw(old->vm_pmap, va);
-			if (pte && IS_SWP(*pte)) {
-				/* the child shares the swap slot */
-				uvm_swap_ref(SWP_SLOT(*pte));
-				pmap_set_swap(vm->vm_pmap, va, *pte);
-				continue;
-			}
-			if (pte == NULL || !(*pte & 1))
-				continue;
-			paddr_t pa = *pte & ATTR_ADDR_MASK;
-			uvm_page_ref(pa);
-			if (e->e_prot & PROT_WRITE) {
-				pmap_enter(old->vm_pmap, va, pa, e->e_prot,
-				    PMAP_COW);
-				pmap_enter(vm->vm_pmap, va, pa, e->e_prot,
-				    PMAP_COW);
-			} else
-				pmap_enter(vm->vm_pmap, va, pa, e->e_prot, 0);
-		}
+		fork_private(old->vm_pmap, vm->vm_pmap, e);
 	}
 	shmfork(old, vm);	/* wave1-ipc */
 	return vm;
