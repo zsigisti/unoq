@@ -12,7 +12,15 @@
 
 #define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
 
-struct timespec	boottime_ts;		/* realtime at uptime 0 */
+/*
+ * Realtime at uptime 0.  boottime_nsec is the authority: one 64-bit
+ * word, so clock_gettime() running without the giant lock (and any
+ * other lock-free reader) can never see half of an update.  Writers
+ * are serialized (boot, or the giant lock) and keep boottime_ts, the
+ * struct older code reads, in step.
+ */
+static int64_t	boottime_nsec;
+struct timespec	boottime_ts;
 void		(*clock_set_hook)(time_t);	/* RTC told about settimeofday */
 static uint64_t	next_alarm;		/* tick of the earliest ITIMER_REAL */
 static int	alarm_chan;
@@ -31,16 +39,28 @@ kt_nanouptime(struct timespec *ts)
 	ts->tv_nsec = ns % 1000000000ULL;
 }
 
+int64_t
+nsecboottime(void)
+{
+	return __atomic_load_n(&boottime_nsec, __ATOMIC_RELAXED);
+}
+
+/* writers: the RTC at boot, settimeofday under the giant lock */
+static void
+boottime_set(int64_t ns)
+{
+	__atomic_store_n(&boottime_nsec, ns, __ATOMIC_RELAXED);
+	boottime_ts.tv_sec = ns / 1000000000LL;
+	boottime_ts.tv_nsec = ns % 1000000000LL;
+}
+
 static void
 kt_nanotime(struct timespec *ts)
 {
-	kt_nanouptime(ts);
-	ts->tv_sec += boottime_ts.tv_sec;
-	ts->tv_nsec += boottime_ts.tv_nsec;
-	if (ts->tv_nsec >= 1000000000) {
-		ts->tv_nsec -= 1000000000;
-		ts->tv_sec++;
-	}
+	int64_t ns = (int64_t)nsecuptime() + nsecboottime();
+
+	ts->tv_sec = ns / 1000000000LL;
+	ts->tv_nsec = ns % 1000000000LL;
 }
 
 /* Clock interrupt (every CPU). */
@@ -187,18 +207,17 @@ sys_clock_getres(SYSARGS)
 static int
 kt_settime(struct proc *p, const struct timespec *ts)
 {
-	struct timespec up;
 	int err;
 
+	KASSERT(KERNEL_LOCKED());
 	if ((err = suser(p)) != 0)
 		return err;
-	kt_nanouptime(&up);
-	boottime_ts.tv_sec = ts->tv_sec - up.tv_sec;
-	boottime_ts.tv_nsec = ts->tv_nsec - up.tv_nsec;
-	if (boottime_ts.tv_nsec < 0) {
-		boottime_ts.tv_nsec += 1000000000;
-		boottime_ts.tv_sec--;
-	}
+	/* before 1970 or past the year 2255 does not fit boottime_nsec */
+	if (ts->tv_sec < 0 || ts->tv_sec > 9000000000LL ||
+	    ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000)
+		return EINVAL;
+	boottime_set(ts->tv_sec * 1000000000LL + ts->tv_nsec -
+	    (int64_t)nsecuptime());
 	if (clock_set_hook)	/* a read-only RTC keeps its offset */
 		clock_set_hook(ts->tv_sec);
 	return 0;
@@ -441,6 +460,5 @@ clock_set_boottime(time_t now)
 	struct timespec up;
 
 	kt_nanouptime(&up);
-	boottime_ts.tv_sec = now - up.tv_sec;
-	boottime_ts.tv_nsec = 0;
+	boottime_set((now - up.tv_sec) * 1000000000LL);
 }

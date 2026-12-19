@@ -18,6 +18,7 @@ struct cpu_info {
 	vaddr_t		ci_boot_stack;
 	volatile int	ci_running;
 	struct pmap	*ci_curpm;	/* user pmap in TTBR0, or NULL */
+	int		ci_idepth;	/* inside intr_dispatch (lock checks) */
 };
 #define CPUF_PRESENT	0x1
 #define CPUF_RUNNING	0x2

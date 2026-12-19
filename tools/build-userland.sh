@@ -57,6 +57,10 @@ extra_vi() {
 extra_hassh64() {
 	tools/xcc -O3 -Wall -o $R/usr/bin/hassh64 userland/hassh64/hassh64.c
 }
+# giant-lock statistics (sysctl kern.1000); base has no sysctl(8)
+extra_glockstat() {
+	tools/xcc -O2 -Wall -o $R/usr/sbin/glockstat userland/glockstat/glockstat.c
+}
 extra_emmcctl() {
 	tools/xcc -O2 -Wall -I sys/dev/sdmmc -o $R/usr/sbin/emmcctl userland/emmcctl/emmcctl.c
 }
@@ -122,6 +126,10 @@ extra_kqtest() {
 # swap: needs a low-memory boot, see tests/swap/swaptest.c
 extra_swaptest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/swaptest tests/swap/swaptest.c
+}
+# lock-free syscalls under SMP: stress checks + bench (tests/glock)
+extra_glocktest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/glocktest tests/glock/glocktest.c -lpthread
 }
 # flock(2): lock semantics and blocking wake (tests/flock)
 extra_flocktest() {

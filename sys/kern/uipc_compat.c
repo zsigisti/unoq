@@ -180,13 +180,10 @@ kt_nanouptime(struct timespec *ts)
 static void
 kt_nanotime(struct timespec *ts)
 {
-	kt_nanouptime(ts);
-	ts->tv_sec += boottime_ts.tv_sec;
-	ts->tv_nsec += boottime_ts.tv_nsec;
-	if (ts->tv_nsec >= 1000000000) {
-		ts->tv_nsec -= 1000000000;
-		ts->tv_sec++;
-	}
+	int64_t ns = (int64_t)nsecuptime() + nsecboottime();
+
+	ts->tv_sec = ns / 1000000000LL;
+	ts->tv_nsec = ns % 1000000000LL;
 }
 
 void
