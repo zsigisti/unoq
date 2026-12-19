@@ -72,6 +72,10 @@ sdhc_parse_opts(struct sdhc *s)
 	s->opt_pio = opt_has(m, "pio");
 	s->opt_verify = opt_has(m, "verify");
 	s->opt_failcheck = opt_has(m, "failcheck");
+	/* bus speed: best the card and host manage (default), or a cap */
+	s->opt_speed = opt_has(m, "keep") ? SPEED_KEEP :
+	    opt_has(m, "ddr52") ? SPEED_DDR52 :
+	    opt_has(m, "hs200") ? SPEED_HS200 : SPEED_HS400;
 }
 
 static int
@@ -206,8 +210,8 @@ wait_idle(struct sdhc *s)
 
 /* Start a command; stale status bits are cleared first. */
 static int
-issue(struct sdhc *s, int cmd, uint32_t arg, uint16_t cflags, uint16_t tm,
-    int nblk)
+issue_bs(struct sdhc *s, int cmd, uint32_t arg, uint16_t cflags, uint16_t tm,
+    int nblk, int bsz)
 {
 	int err;
 
@@ -216,13 +220,42 @@ issue(struct sdhc *s, int cmd, uint32_t arg, uint16_t cflags, uint16_t tm,
 	wr2(s, SDHC_NINTR_STATUS, 0xffff);
 	wr2(s, SDHC_EINTR_STATUS, 0xffff);
 	if (nblk) {
-		wr2(s, SDHC_BLOCK_SIZE, 512);
+		wr2(s, SDHC_BLOCK_SIZE, bsz);
 		wr2(s, SDHC_BLOCK_COUNT, nblk);
 	}
 	wr4(s, SDHC_ARGUMENT, arg);
 	wr2(s, SDHC_TRANSFER_MODE, tm);
 	wr2(s, SDHC_COMMAND, (cmd << 8) | cflags);
 	return 0;
+}
+
+static int
+issue(struct sdhc *s, int cmd, uint32_t arg, uint16_t cflags, uint16_t tm,
+    int nblk)
+{
+	return issue_bs(s, cmd, arg, cflags, tm, nblk, 512);
+}
+
+/*
+ * One block of `len' bytes (a multiple of 4, at most 512) read by PIO,
+ * errors not reported: bus-speed setup (EXT_CSD, the CMD21 tuning
+ * block), where failing is expected and handled by the caller.
+ */
+int
+sdhc_read_block(struct sdhc *s, int cmd, uint32_t arg, void *buf, int len)
+{
+	uint32_t *p = buf;
+	int err;
+
+	if ((err = issue_bs(s, cmd, arg, CMD_DATA | CMD_CRC | CMD_INDEX |
+	    CMD_RESP_48, TM_READ, 1, len)) != 0)
+		return err;
+	if ((err = wait_status(s, NI_CMD_COMPLETE, "command", 1)) != 0 ||
+	    (err = wait_status(s, NI_BUF_RD_READY, "buffer", 1)) != 0)
+		return err;
+	for (int w = 0; w < len / 4; w++)
+		*p++ = rd4(s, SDHC_DATA);
+	return wait_status(s, NI_XFER_COMPLETE, "transfer", 1);
 }
 
 /* A command without data (front-end card init, recovery). */
@@ -770,6 +803,14 @@ sdhc_attach_common(struct sdhc *s)
 	printf("%s: eMMC, rev %d, %u MiB, %s\n", s->name, ext[192],
 	    secs / 2048, s->writable ? "read-write" :
 	    "read-only (emmc=rw to allow writes)");
+
+	printf("%s: bus %s, %d-bit%s, card types %#x\n", s->name,
+	    ext[185] == 0 ? "legacy" : ext[185] == 1 ? "high speed" :
+	    ext[185] == 2 ? "HS200" : "HS400",
+	    ext[183] == 0 ? 1 : (ext[183] & 3) == 1 ? 4 : 8,
+	    ext[183] >= 5 ? " DDR" : "", ext[196]);
+	if (s->bus_speed && s->opt_speed != SPEED_KEEP)
+		s->bus_speed(s, ext);
 	free(ext, M_TEMP, 512);
 
 	if (s->opt_pio)

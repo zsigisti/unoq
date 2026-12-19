@@ -72,9 +72,15 @@ sdhc_msm_attach(struct device *self, struct fdt_attach_args *fa)
 	s->smmu_cb = -1;
 	s->diag = msm_diag;
 	s->fdt_node = fa->fa_node;	/* interrupt 0 = hc_irq */
+	s->bus_speed = sdhc_msm_bus_speed;
 	sdhc_parse_opts(s);
 	printf("Qualcomm SDHCI\n");
 
+	/* which SDCC this is (Linux dts: sdhc_1=SDCC1 0x4744000, sdhc_2=SDCC2) */
+	if (reg.addr == 0x4744000)
+		s->sdcc = 1;
+	else if (reg.addr == 0x4784000)
+		s->sdcc = 2;
 	if (!s->opt_pio) {
 		int len = OF_getpropintarray(fa->fa_node, "iommus", iommu,
 		    sizeof(iommu));

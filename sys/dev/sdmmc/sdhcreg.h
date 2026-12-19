@@ -57,6 +57,10 @@
 #define SDHC_HOST_CTL2		0x3e
 #define  HC2_V4			(1 << 12)
 #define  HC2_64BIT_ADDR		(1 << 13)
+#define  HC2_UHS_MASK		7	/* bits 2:0 */
+#define  HC2_UHS_SDR104		3	/* also used for eMMC HS200/HS400 */
+#define  HC2_UHS_DDR50		4	/* also used for eMMC DDR52 */
+#define  HC2_VDD_180		(1 << 3)	/* 1.8 V signalling */
 #define SDHC_CAPABILITIES	0x40
 #define  CAP_ADMA2		(1U << 19)
 #define  CAP_64BIT		(1U << 28)
@@ -64,6 +68,9 @@
 #define SDHC_ADMA_ADDR_LO	0x58
 #define SDHC_ADMA_ADDR_HI	0x5c
 #define SDHC_HOST_VERSION	0xfe	/* low byte: 0 = 1.00, 1 = 2.00, ... */
+
+#define MMC_SWITCH		6
+#define MMC_SEND_STATUS		13
 
 /* ADMA2 descriptor attribute bits */
 #define ADMA2_VALID		(1 << 0)
