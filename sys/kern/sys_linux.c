@@ -34,6 +34,8 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <sys/malloc.h>
+#include <sys/signal.h>
+#include <sys/poll.h>
 #include <sys/linux_syscall.h>
 #include <machine/cpu.h>
 #include <uvm/uvm_extern.h>
@@ -895,8 +897,170 @@ linux_tgkill(SYSARGS)
 	return sys_thrkill(p, a, retval);
 }
 
-/* rt_sig* : would need the Linux ucontext/sigset layout and signal
- * frame; not implemented. */
+int	sys_sigprocmask(struct proc *, uint64_t *, register_t *);
+
+/* Linux sigset (64 bits, bit n-1 = Linux signal n) <-> native mask.
+ * Signals without a native equivalent (RT, STKFLT, PWR) are dropped. */
+static sigset_t
+linux_to_native_set(uint64_t ls)
+{
+	sigset_t m = 0;
+
+	for (int s = 1; s < 32; s++) {
+		int n = linux_sig(s);
+		if ((ls & (1ULL << (s - 1))) && n > 0)
+			m |= sigmask(n);
+	}
+	return m;
+}
+
+static uint64_t
+native_to_linux_set(sigset_t m)
+{
+	uint64_t ls = 0;
+
+	for (int s = 1; s < 32; s++) {
+		int n = linux_sig(s);
+		if (n > 0 && (m & sigmask(n)))
+			ls |= 1ULL << (s - 1);
+	}
+	return ls;
+}
+
+/* rt_sigprocmask(how, set, oset, sigsetsize): Linux how 0/1/2 =
+ * BLOCK/UNBLOCK/SETMASK, native 1/2/3; masks are 64-bit and in memory */
+int
+linux_rt_sigprocmask(SYSARGS)
+{
+	sigset_t old = p->p_sigmask;
+	uint64_t ls;
+	int err;
+
+	if (args[3] != 8)
+		return EINVAL;
+	if (args[1]) {
+		uint64_t a[2];
+		register_t rv[2];
+
+		if ((err = copyin((void *)args[1], &ls, sizeof(ls))) != 0)
+			return err;
+		if (args[0] > 2)
+			return EINVAL;
+		a[0] = args[0] + 1;	/* SIG_BLOCK 1, UNBLOCK 2, SETMASK 3 */
+		a[1] = linux_to_native_set(ls);
+		if ((err = sys_sigprocmask(p, a, rv)) != 0)
+			return err;
+	}
+	if (args[2]) {
+		ls = native_to_linux_set(old);
+		return copyout(&ls, (void *)args[2], sizeof(ls));
+	}
+	return 0;
+}
+
+/*
+ * rt_sigaction(sig, act, oact, sigsetsize).  The arm64 kernel layout is
+ * { handler, flags, restorer, mask }.  SIG_DFL and SIG_IGN work fully;
+ * a real handler is refused with ENOSYS: delivering it would need a
+ * Linux signal frame and rt_sigreturn, which don't exist yet (it would
+ * get an OpenBSD frame).  Rust's std, for one, copes with that.
+ */
+struct linux_sigaction {
+	uint64_t	handler;
+	uint64_t	flags;
+	uint64_t	restorer;
+	uint64_t	mask;
+};
+#define LSA_NOCLDSTOP	0x00000001
+#define LSA_NOCLDWAIT	0x00000002
+#define LSA_SIGINFO	0x00000004
+#define LSA_ONSTACK	0x08000000
+#define LSA_RESTART	0x10000000
+#define LSA_NODEFER	0x40000000
+#define LSA_RESETHAND	0x80000000
+
+static const struct { uint64_t l; int n; } lsa_flags[] = {
+	{ LSA_NOCLDSTOP, SA_NOCLDSTOP }, { LSA_NOCLDWAIT, SA_NOCLDWAIT },
+	{ LSA_SIGINFO, SA_SIGINFO }, { LSA_ONSTACK, SA_ONSTACK },
+	{ LSA_RESTART, SA_RESTART }, { LSA_NODEFER, SA_NODEFER },
+	{ LSA_RESETHAND, SA_RESETHAND },
+};
+
+int
+linux_rt_sigaction(SYSARGS)
+{
+	int sig = linux_sig((int)args[0]);
+	struct linux_sigaction lsa;
+	struct sigaction nsa, osa;
+	int err;
+
+	if (args[3] != 8)
+		return EINVAL;
+	if (sig <= 0)
+		return EINVAL;
+	if (args[1]) {
+		if ((err = copyin((void *)args[1], &lsa, sizeof(lsa))) != 0)
+			return err;
+		if (lsa.handler > 1)
+			return ENOSYS;		/* needs a Linux signal frame */
+	}
+	if ((err = setsigaction(p, sig, NULL, &osa)) != 0)
+		return err;
+	if (args[1]) {
+		memset(&nsa, 0, sizeof(nsa));
+		nsa.sa_handler = lsa.handler ? SIG_IGN : SIG_DFL;
+		nsa.sa_mask = linux_to_native_set(lsa.mask);
+		for (size_t i = 0; i < nitems(lsa_flags); i++)
+			if (lsa.flags & lsa_flags[i].l)
+				nsa.sa_flags |= lsa_flags[i].n;
+		if ((err = setsigaction(p, sig, &nsa, NULL)) != 0)
+			return err;
+	}
+	if (args[2]) {
+		memset(&lsa, 0, sizeof(lsa));
+		/* only DFL/IGN can be installed from the Linux side; a
+		 * native handler can't be, so it never shows up here */
+		lsa.handler = osa.sa_handler == SIG_IGN ? 1 : 0;
+		lsa.mask = native_to_linux_set(osa.sa_mask);
+		for (size_t i = 0; i < nitems(lsa_flags); i++)
+			if (osa.sa_flags & lsa_flags[i].n)
+				lsa.flags |= lsa_flags[i].l;
+		return copyout(&lsa, (void *)args[2], sizeof(lsa));
+	}
+	return 0;
+}
+
+/* ppoll(fds, nfds, timeout, sigmask, sigsetsize): struct pollfd and the
+ * basic POLL* bits are the same on both; the mask is a Linux sigset */
+int
+linux_ppoll(SYSARGS)
+{
+	struct timespec ts;
+	uint64_t deadline = 0, ls;
+	sigset_t mask;
+	int nowait = 0, err;
+
+	if (args[2]) {
+		if ((err = copyin((void *)args[2], &ts, sizeof(ts))) != 0)
+			return err;
+		if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000)
+			return EINVAL;
+		if (ts.tv_sec == 0 && ts.tv_nsec == 0)
+			nowait = 1;
+		else
+			deadline = nsecuptime() + ts.tv_sec * 1000000000ULL +
+			    ts.tv_nsec;
+	}
+	if (args[3]) {
+		if (args[4] != 8)
+			return EINVAL;
+		if ((err = copyin((void *)args[3], &ls, sizeof(ls))) != 0)
+			return err;
+		mask = linux_to_native_set(ls);
+	}
+	return dopoll(p, (void *)args[0], (u_int)args[1], deadline, nowait,
+	    args[3] ? &mask : NULL, retval);
+}
 
 /* ---------------- futex ---------------- */
 
@@ -1257,3 +1421,20 @@ SOCKFWD(recvmsg)
 SOCKFWD(sendmmsg)
 SOCKFWD(recvmmsg)
 SOCKFWD(shutdown)
+
+/* sched_getaffinity(pid, len, mask): every thread may run on every CPU
+ * (there is no affinity); returns the bytes written, as Linux does */
+int
+linux_sched_getaffinity(SYSARGS)
+{
+	uint64_t m = ncpus >= 64 ? ~0ULL : (1ULL << ncpus) - 1;
+	size_t len = (size_t)args[1];
+
+	if (len < sizeof(m) || (len & (sizeof(long) - 1)))
+		return EINVAL;
+	if (args[0] != 0 && (pid_t)args[0] != p->p_p->ps_pid &&
+	    prfind((pid_t)args[0]) == NULL)
+		return ESRCH;
+	retval[0] = sizeof(m);
+	return copyout(&m, (void *)args[2], sizeof(m));
+}

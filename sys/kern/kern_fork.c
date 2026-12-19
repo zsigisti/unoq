@@ -91,7 +91,8 @@ fork1(struct proc *p1, int flags, pid_t *pidp)
 	p2->p_stat = SIDL;
 	p2->p_sigmask = p1->p_sigmask;
 	p2->p_sigstk = p1->p_sigstk;
-	p2->p_tcb = p1->p_tcb;
+	/* the live register: Linux binaries set it without __set_tcb */
+	p2->p_tcb = p1 == curproc ? READ_SPECIALREG(tpidr_el0) : p1->p_tcb;
 	memcpy(p2->p_name, p1->p_name, sizeof(p2->p_name));
 	cpu_fork(p1, p2, child_return, NULL);
 

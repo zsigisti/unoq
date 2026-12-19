@@ -9,6 +9,7 @@
 #include <sys/buf.h>
 #include <machine/cpu.h>
 #include <uvm/uvm_page.h>
+#include <uvm/uvm_extern.h>
 #include <dev/ofw/openfirm.h>
 
 #define SYSARGS	struct proc *p, uint64_t *args, register_t *retval

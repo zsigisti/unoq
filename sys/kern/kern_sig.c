@@ -537,8 +537,7 @@ userret(struct trapframe *tf)
 	struct process *pr = p->p_p;
 	int sig;
 
-	if (curcpu()->ci_want_resched)
-		yield();
+	sched_userret(p);	/* wake-up boost ends; preemption */
 	if (pr->ps_single != NULL || (pr->ps_flags & PS_STOPPED) ||
 	    (sigpending_of(p) & ~p->p_sigmask)) {
 		KERNEL_LOCK();
@@ -567,16 +566,18 @@ userret(struct trapframe *tf)
 
 /* ---------------- syscalls ---------------- */
 
+/*
+ * sigaction with kernel pointers: osa (if not NULL) gets the current
+ * action, nsa (if not NULL) becomes the new one.  Also used by the
+ * Linux rt_sigaction (sys_linux.c).
+ */
 int
-sys_sigaction(struct proc *p, uint64_t *args, register_t *retval)
+setsigaction(struct proc *p, int sig, const struct sigaction *nsa,
+    struct sigaction *osa)
 {
-	int sig = (int)args[0];
-	const struct sigaction *nsa = (const void *)args[1];
-	struct sigaction *osa = (void *)args[2];
 	struct sigacts *ps = p->p_p->ps_sigacts;
 	struct sigaction sa;
 	sigset_t bit;
-	int err;
 
 	if (sig <= 0 || sig >= NSIG)
 		return EINVAL;
@@ -599,13 +600,11 @@ sys_sigaction(struct proc *p, uint64_t *args, register_t *retval)
 			if (ps->ps_flags & SAS_NOCLDWAIT)
 				sa.sa_flags |= SA_NOCLDWAIT;
 		}
-		if ((err = copyout(&sa, osa, sizeof(sa))))
-			return err;
+		*osa = sa;
 	}
 	if (nsa == NULL)
 		return 0;
-	if ((err = copyin(nsa, &sa, sizeof(sa))))
-		return err;
+	sa = *nsa;
 	if ((sig == SIGKILL || sig == SIGSTOP) && sa.sa_handler != SIG_DFL)
 		return EINVAL;
 
@@ -642,6 +641,27 @@ sys_sigaction(struct proc *p, uint64_t *args, register_t *retval)
 			ps->ps_sigcatch |= bit;
 	}
 	return 0;
+}
+
+int
+sys_sigaction(struct proc *p, uint64_t *args, register_t *retval)
+{
+	const struct sigaction *unsa = (const void *)args[1];
+	struct sigaction *uosa = (void *)args[2];
+	struct sigaction nsa, osa;
+	int err;
+
+	/* the old action is reported even when the new one is refused */
+	if (uosa) {
+		if ((err = setsigaction(p, (int)args[0], NULL, &osa)) != 0 ||
+		    (err = copyout(&osa, uosa, sizeof(osa))) != 0)
+			return err;
+	}
+	if (unsa == NULL)
+		return uosa ? 0 : setsigaction(p, (int)args[0], NULL, NULL);
+	if ((err = copyin(unsa, &nsa, sizeof(nsa))) != 0)
+		return err;
+	return setsigaction(p, (int)args[0], &nsa, NULL);
 }
 
 int

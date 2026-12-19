@@ -131,7 +131,9 @@ syscall(struct trapframe *tf)
 			err = ENOSYS;
 		if (err == ERESTART)
 			err = EINTR;
-		if (err == ENOSYS && strace_on)
+		/* always worth knowing when porting: the first 64 per boot */
+		static int linux_enosys_shown;
+		if (err == ENOSYS && (strace_on || linux_enosys_shown++ < 64))
 			printf("pid %d (%s): unimplemented linux syscall %s\n",
 			    p->p_p->ps_pid, p->p_p->ps_comm,
 			    code < (uint64_t)linux_nsysent ?
