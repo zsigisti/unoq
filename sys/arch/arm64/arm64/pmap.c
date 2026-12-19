@@ -264,6 +264,18 @@ pmap_pte_raw(pmap_t pm, vaddr_t va)
 	return pte_walk(pm->pm_l1, va, 0);
 }
 
+/*
+ * The L3 table covering va: its 512 entries map the 2 MiB aligned block
+ * around va.  NULL when there is none and !create.  User pmaps only (no
+ * block mappings).  Lets fork and unmap walk a table at a time instead
+ * of three levels per page.
+ */
+uint64_t *
+pmap_l3_table(pmap_t pm, vaddr_t va, int create)
+{
+	return pte_walk(pm->pm_l1, va & ~(vaddr_t)L2_OFFSET, create);
+}
+
 /* Store a swap marker for va (fork hands the child a share of a slot). */
 void
 pmap_set_swap(pmap_t pm, vaddr_t va, uint64_t marker)

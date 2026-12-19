@@ -21,6 +21,7 @@ typedef struct pmap *pmap_t;
 #define PMAP_CACHE_NC	2
 
 void	pmap_bootstrap(struct bootinfo *);
+uint64_t *pmap_l3_table(pmap_t, vaddr_t, int);
 paddr_t	pmap_steal_page(void);		/* before the page allocator */
 vaddr_t	pmap_mapdev(paddr_t, size_t);
 vaddr_t	pmap_mapdev_attr(paddr_t, size_t, int);
