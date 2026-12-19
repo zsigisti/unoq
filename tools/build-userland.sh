@@ -143,6 +143,10 @@ extra_glocktest() {
 extra_schedtest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/schedtest tests/sched/schedtest.c
 }
+# libc mem/str routines (Arm Optimized Routines) and copyin/copyout (tests/string)
+extra_strtest() {
+	tools/xcc -O2 -fno-builtin -Wall -o $R/usr/bin/strtest tests/string/strtest.c
+}
 # flock(2): lock semantics and blocking wake (tests/flock)
 extra_flocktest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/flocktest tests/flock/flocktest.c
