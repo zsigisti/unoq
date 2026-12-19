@@ -12,8 +12,10 @@
  *             niced ones
  *   scale     fixed work split over 1, 2, ... ncpu processes: speedup
  *   loadavg   the 1-minute load average under 2 hogs per CPU
+ *   frames    6 ms of work every 16 ms (a UI) next to 2 hogs per CPU
  *
- * usage: schedtest [-i] [-t secs] [test ...]
+ * usage: schedtest [-B 0|1] [-i] [-t secs] [test ...]
+ *   -B: turn BORE (the scheduler's burst penalty) off or on first (root)
  */
 #include <sys/types.h>
 #include <sys/resource.h>
@@ -55,8 +57,12 @@ spin(uint64_t n)
 {
 	uint64_t x = sink;
 
-	for (uint64_t i = 0; i < n; i++)
+	for (uint64_t i = 0; i < n; i++) {
 		x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+		/* opaque: else clang folds steps together and the time per
+		 * iteration depends on n, so spin() is no unit of work */
+		__asm__ volatile("" : "+r"(x));
+	}
 	sink = x;
 }
 
@@ -275,13 +281,66 @@ t_loadavg(void)
 	CHECK("loadavg rises with load", la[0] > 0.5, "%.2f", la[0]);
 }
 
+/*
+ * frames: a UI-like thread that needs 6 ms of CPU every 16 ms (60 fps;
+ * longer than one 3 ms request) while 2 hogs per CPU run.  How long
+ * does a frame take from its start time to done, and how many miss the
+ * 16 ms budget?  Plain fair sharing gives it ~44% of a CPU, enough on
+ * average; a scheduler that favours short bursts (BORE) finishes frames
+ * sooner.
+ */
+static void
+t_frames(void)
+{
+	enum { N = 200, PERIOD = 16000, WORK = 6000 };
+	static uint64_t took[N];
+	pid_t h[64];
+	int nh = 2 * ncpu, missed = 0;
+	uint64_t p50, p99, max, best = ~0ULL, iters, t0;
+
+	for (int i = 0; i < 5; i++) {		/* loop rate, idle machine */
+		uint64_t t = now_us();
+		spin(1 << 22);
+		t = now_us() - t;
+		if (t && t < best)
+			best = t;
+	}
+	iters = (uint64_t)(1 << 22) * WORK / (best ? best : 1);
+	hogs(h, nh, 0);
+	usleep(500000);				/* let the hogs' bursts grow */
+	t0 = now_us() + PERIOD;
+	for (int i = 0; i < N; i++) {
+		/* the next 16 ms boundary: a late frame drops, not piles up */
+		uint64_t now = now_us(), start;
+		start = now <= t0 ? t0 : t0 + (now - t0 + PERIOD - 1) /
+		    PERIOD * PERIOD;
+		t0 = start + PERIOD;
+		if (start > now) {
+			struct timespec ts = { 0, (long)(start - now) * 1000 };
+			nanosleep(&ts, NULL);
+		}
+		spin(iters);
+		took[i] = now_us() - start;
+		if (took[i] > PERIOD)
+			missed++;
+	}
+	reap(h, nh, NULL);
+	pct(took, N, &p50, &p99, &max);
+	printf("frames: 6 ms of work every 16 ms, %d hogs: done after median "
+	    "%llu us, p99 %llu us, max %llu us; %d/%d missed\n", nh,
+	    (unsigned long long)p50, (unsigned long long)p99,
+	    (unsigned long long)max, missed, N);
+	CHECK("frames: under 10% missed", missed * 10 < N, "%d/%d missed",
+	    missed, N);
+}
+
 static const struct {
 	const char *name;
 	void (*fn)(void);
 } tests[] = {
 	{ "latency", t_latency }, { "pingpong", t_pingpong },
 	{ "fair", t_fair }, { "nice", t_nice }, { "scale", t_scale },
-	{ "loadavg", t_loadavg },
+	{ "loadavg", t_loadavg }, { "frames", t_frames },
 };
 
 int
@@ -290,12 +349,18 @@ main(int argc, char *argv[])
 	int ch, mib[2] = { CTL_HW, HW_NCPUONLINE };
 	size_t len = sizeof(ncpu);
 
-	while ((ch = getopt(argc, argv, "it:")) != -1)
+	while ((ch = getopt(argc, argv, "B:it:")) != -1)
 		switch (ch) {
+		case 'B': {		/* BORE on/off: kern.1002 (KERN_SCHED_BORE) */
+			int bm[2] = { CTL_KERN, 1002 }, v = atoi(optarg);
+			if (sysctl(bm, 2, NULL, NULL, &v, sizeof(v)) == -1)
+				err(1, "sysctl kern.1002 (BORE)");
+			break;
+		}
 		case 'i': info = 1; break;
 		case 't': secs = atoi(optarg); break;
 		default:
-			fprintf(stderr, "usage: schedtest [-i] [-t secs] "
+			fprintf(stderr, "usage: schedtest [-B 0|1] [-i] [-t secs] "
 			    "[test ...]\n");
 			return 2;
 		}

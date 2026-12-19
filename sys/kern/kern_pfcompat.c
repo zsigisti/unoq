@@ -95,8 +95,7 @@ pc_cons_leave(struct pc_lock *pcl, unsigned int *genp)
 	return (EBUSY);
 }
 
-/* nanoseconds per hardclock tick; agtimer runs hz = 100 */
-int	tick_nsec = 1000000000 / 100;
+/* tick_nsec (ns per hardclock tick) lives in agtimer.c */
 
 /* /dev/pf, a cloning node as in OpenBSD: each open gets its own unit
  * (pf keeps rule set transactions per unit) */

@@ -14,6 +14,7 @@
 
 #define KERN_GLOCKSTAT		1000
 #define KERN_SYSCALL_NOLOCK	1001	/* int: 1 lock-free syscalls on, 0 off */
+#define KERN_SCHED_BORE		1002	/* int: 1 BORE burst penalty on, 0 off */
 #define GLOCKSTAT_VERSION	1
 
 #define GLS_NHIST	32	/* hold time: bucket i = [2^i, 2^(i+1)) ticks */

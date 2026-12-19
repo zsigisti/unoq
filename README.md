@@ -104,17 +104,20 @@ copyin/copyout copy 32 bytes per loop:
 
 For scale: a laptop i5-1245U scores 1055 single-threaded and 3793 multi-threaded.
 
-**Scheduling** (`tests/sched/schedtest`, QEMU, 4 vCPUs, 8 CPU hogs running). The scheduler is
-EEVDF with BORE's burst penalty, written from the papers; the columns show how it got there:
+**Scheduling** (`tests/sched/schedtest` on the board, 8 CPU hogs running on the 4 cores). The
+scheduler is EEVDF with BORE's burst penalty, written from the papers, on a 1000 Hz tick:
 
-| Measurement | FIFO | 4.4BSD priorities | EEVDF + BORE |
+| Measurement | 4.4BSD priorities, 100 Hz | EEVDF, 1000 Hz | EEVDF + BORE, 1000 Hz |
 |---|---|---|---|
-| 2 ms sleeper, lateness median / p99 | 68.6 / 102 ms | 8.0 / 8.2 ms | 8.1 / 8.2 ms |
-| Pipe round trip, median | 131 ms | 205 us | 213 us |
-| CPU share, nice 10 vs nice 0 | 50% | 33% | 16% |
+| 2 ms sleeper, lateness median / p99 | 8.0 / 8.0 ms | 1.0 / 1.0 ms | 1.0 / 1.0 ms |
+| Pipe round trip, median / p99 | 5 / 6 us | 7 / 429 us | 7 / 9 us |
+| UI-like frame (6 ms of work every 16 ms), median / p99 | not measured | 13.5 / 16.7 ms, 3 of 200 missed | 6.5 / 7.0 ms, none missed |
+| CPU share, nice 10 vs nice 0 | 34% | 16% | 16% |
+| Fairness among equal hogs, min/max | 0.98 | 0.995 | 0.999 |
 
-Wake-up lateness is bound by the 10 ms clock tick, so it doesn't change between the last two.
-Nice now follows the weights closely (about 10% in theory).
+The 1000 Hz tick costs under 1% of CPU throughput (crux LZ4 913 -> 906 MB/s). BORE is what
+keeps short-running work (a UI, a shell) as fast as on an idle machine; turn it off with the
+`nobore` boot option or `schedtest -B 0`.
 
 ## When to use something else
 

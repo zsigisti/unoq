@@ -155,6 +155,28 @@ sys_sysctl(SYSARGS)
 			err = glockstat_sysctl(p, uold, &oldlen, unew, newlen);
 			break;
 		}
+		if (mib[1] == KERN_SCHED_BORE) {
+			extern int sched_bore;
+			int v = 0;
+			if (unew != NULL && newlen > 0) {
+				if (newlen != sizeof(v)) {
+					err = EINVAL;
+					break;
+				}
+				if ((err = suser(p)) != 0 ||
+				    (err = copyin(unew, &v, sizeof(v))) != 0)
+					break;
+				if (v != 0 && v != 1) {
+					err = EINVAL;
+					break;
+				}
+			}
+			err = out_int(uold, &oldlen, sched_bore);
+			if (err == 0 && unew != NULL && newlen > 0)
+				__atomic_store_n(&sched_bore, v,
+				    __ATOMIC_RELAXED);
+			break;
+		}
 		if (mib[1] == KERN_SYSCALL_NOLOCK) {
 			int v = 0;
 			if (unew != NULL && newlen > 0) {
