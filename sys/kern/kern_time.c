@@ -431,10 +431,90 @@ sys_getrusage(SYSARGS)
 	return copyout(&ru, (void *)args[1], sizeof(ru));
 }
 
+/*
+ * The processes getpriority/setpriority(which, who) mean: PRIO_PROCESS
+ * pid (0 = self), PRIO_PGRP pgid (0 = own group), PRIO_USER uid (0 =
+ * own).  Calls fn on each; returns ESRCH if there is none.
+ */
+static int
+prio_each(struct proc *p, int which, id_t who,
+    int (*fn)(struct proc *, struct process *, void *), void *arg)
+{
+	struct process *pr;
+	int found = 0, err = 0, e;
+
+	switch (which) {
+	case PRIO_PROCESS:
+		pr = who == 0 ? p->p_p : prfind((pid_t)who);
+		if (pr == NULL || (pr->ps_flags & PS_ZOMBIE))
+			return ESRCH;
+		return fn(p, pr, arg);
+	case PRIO_PGRP: {
+		struct pgrp *pg = who == 0 ? p->p_p->ps_pgrp :
+		    pgfind((pid_t)who);
+		if (pg == NULL)
+			return ESRCH;
+		LIST_FOREACH(pr, &pg->pg_members, ps_pglist)
+			if (!(pr->ps_flags & PS_ZOMBIE)) {
+				found = 1;
+				if ((e = fn(p, pr, arg)) != 0)
+					err = e;
+			}
+		break;
+	}
+	case PRIO_USER:
+		if (who == 0)
+			who = p->p_ucred->cr_uid;
+		LIST_FOREACH(pr, &allprocess, ps_list)
+			if (!(pr->ps_flags & (PS_ZOMBIE | PS_SYSTEM)) &&
+			    pr->ps_ucred->cr_uid == (uid_t)who) {
+				found = 1;
+				if ((e = fn(p, pr, arg)) != 0)
+					err = e;
+			}
+		break;
+	default:
+		return EINVAL;
+	}
+	return found ? err : ESRCH;
+}
+
+static int
+prio_get(struct proc *p, struct process *pr, void *arg)
+{
+	int *low = arg;
+
+	if (pr->ps_nice < *low)
+		*low = pr->ps_nice;
+	return 0;
+}
+
+static int
+prio_set(struct proc *p, struct process *pr, void *arg)
+{
+	int n = *(int *)arg;
+	struct ucred *cr = p->p_ucred, *tc = pr->ps_ucred;
+
+	if (suser(p) != 0) {
+		/* others' processes: never; own: only nicer */
+		if (cr->cr_uid != tc->cr_uid && cr->cr_ruid != tc->cr_uid)
+			return EPERM;
+		if (n < pr->ps_nice)
+			return EACCES;
+	}
+	sched_setnice(pr, n);
+	return 0;
+}
+
 int
 sys_getpriority(SYSARGS)
 {
-	retval[0] = p->p_p->ps_nice;
+	int low = PRIO_MAX + 1, err;
+
+	if ((err = prio_each(p, (int)args[0], (id_t)args[1], prio_get,
+	    &low)) != 0)
+		return err;
+	retval[0] = low;
 	return 0;
 }
 
@@ -447,10 +527,7 @@ sys_setpriority(SYSARGS)
 		n = PRIO_MIN;
 	if (n > PRIO_MAX)
 		n = PRIO_MAX;
-	if (n < p->p_p->ps_nice && suser(p))
-		return EACCES;
-	p->p_p->ps_nice = n;
-	return 0;
+	return prio_each(p, (int)args[0], (id_t)args[1], prio_set, &n);
 }
 
 /* An RTC driver tells us the wall-clock time at boot. */

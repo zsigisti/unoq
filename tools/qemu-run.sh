@@ -1,7 +1,8 @@
 #!/bin/sh
 # Boot the image in QEMU with scripted console input; output to stdout.
 # usage: tools/qemu-run.sh <seconds> [input-file]
-# QEMU_EXTRA: more qemu arguments (e.g. test devices); PROFILE: which build
+# QEMU_EXTRA: more qemu arguments (e.g. test devices); PROFILE: which build;
+# DISK: the virtio disk image (default obj/disk.img; one QEMU per image)
 secs=${1:-20}; input=${2:-/dev/null}
 cd "$(dirname "$0")/.."
 P=${PROFILE:-base}; O=obj/$P
@@ -29,6 +30,6 @@ log=$(mktemp /tmp/qemu-run.XXXXXX); trap 'rm -f $log' EXIT
   -m 2G -bios /usr/share/edk2/aarch64/QEMU_EFI.fd -nographic -no-reboot \
   -drive format=raw,file=fat:$O/esp,readonly=on -serial mon:stdio \
   -global virtio-mmio.force-legacy=false \
-  -drive if=none,id=d0,format=raw,file=obj/disk.img \
+  -drive if=none,id=d0,format=raw,file=${DISK:-obj/disk.img} \
   -device virtio-blk-device,drive=d0 $netargs $QEMU_EXTRA 2>&1 |
   stdbuf -o0 tr -d '\r' | tee $log

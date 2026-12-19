@@ -139,6 +139,10 @@ extra_swaptest() {
 extra_glocktest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/glocktest tests/glock/glocktest.c -lpthread
 }
+# scheduler: latency under load, fairness, nice, SMP scaling (tests/sched)
+extra_schedtest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/schedtest tests/sched/schedtest.c
+}
 # flock(2): lock semantics and blocking wake (tests/flock)
 extra_flocktest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/flocktest tests/flock/flocktest.c

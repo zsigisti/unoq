@@ -153,6 +153,11 @@ struct proc {
 	uint64_t		p_sleepend;	/* tick deadline, 0 none */
 	int			p_slptimeo;	/* set when timed out */
 	int			p_slice;	/* ticks left in quantum */
+	u_int			p_estcpu;	/* recent CPU use, decayed by load */
+	u_char			p_priority;	/* current, 0 best (kern_synch.c) */
+	u_char			p_usrpri;	/* in user mode: estcpu and nice */
+	int			p_cpticks;	/* ticks run in this second */
+	uint32_t		p_pctcpu;	/* %cpu, decaying, FSCALE fixed point */
 	int			p_glsite;	/* giant-lock stats: syscall+1, P_GLSITE_* */
 
 	struct pcb		p_pcb;
@@ -302,6 +307,17 @@ void	 sched_init(void);
 void	 sched_tick(void);
 void	 sched_idle(void) __dead;
 void	 need_resched(void);
+void	 sched_fork(struct proc *, struct proc *);
+void	 sched_userret(struct proc *);
+void	 sched_start(void);
+void	 sched_setnice(struct process *, int);
+struct sigaction;
+int	 setsigaction(struct proc *, int, const struct sigaction *,
+	    struct sigaction *);
+struct pollfd;
+int	 dopoll(struct proc *, struct pollfd *, u_int, uint64_t, int,
+	    const sigset_t *, register_t *);
+extern uint32_t sched_loadavg[3];		/* load average, fixed point 2048 */
 void	 unsleep(struct proc *);
 void	 sched_kick(struct proc *);
 

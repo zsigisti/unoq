@@ -291,6 +291,7 @@ main(void)
 	/* pid 1; it waits for root_ready before touching the file system */
 	initprocess = kthread_create(start_init, NULL, "init")->p_p;
 	reaper_start();
+	sched_start();
 	uvm_swap_init();
 	if (cmdline_get("strace"))
 		syscall_trace(1);
