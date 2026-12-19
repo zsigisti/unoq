@@ -66,12 +66,15 @@ printf '\\EFI\\lxbench\\linux\n%s\n\\EFI\\lxbench\\initrd\n' "$opts" > $W/try
 $CON put $W/linux /tmp/lx.linux
 $CON put $W/initrd /tmp/lx.initrd
 $CON put $W/try /tmp/lx.try
+# mtools asks on the console when a name exists (mmd on an existing
+# directory even with -o) and waits forever: -D s/o and stdin from
+# /dev/null so a clash never turns into a hang
 $CON sh "set -e; E=$ESPDEV
-mmd -i \$E ::/EFI/lxbench 2>/dev/null || true
-mcopy -o -i \$E /tmp/lx.linux ::/EFI/lxbench/linux
-mcopy -o -i \$E /tmp/lx.initrd ::/EFI/lxbench/initrd
-mdeltree -i \$E ::/EFI/lxbench/out 2>/dev/null || true
-mcopy -o -i \$E /tmp/lx.try ::/EFI/unoq/try
+mmd -D s -i \$E ::/EFI/lxbench </dev/null 2>/dev/null || true
+mcopy -D o -i \$E /tmp/lx.linux ::/EFI/lxbench/linux </dev/null
+mcopy -D o -i \$E /tmp/lx.initrd ::/EFI/lxbench/initrd </dev/null
+mdeltree -i \$E ::/EFI/lxbench/out </dev/null 2>/dev/null || true
+mcopy -D o -i \$E /tmp/lx.try ::/EFI/unoq/try </dev/null
 rm /tmp/lx.linux /tmp/lx.initrd /tmp/lx.try; sync" 300
 echo "linux-bench: rebooting into Linux once"
 $CON sh 'reboot' 5 >/dev/null 2>&1 || true

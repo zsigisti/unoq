@@ -129,6 +129,17 @@ first within each section.
   confirmed to have landed. No combo produced SuperSpeed: the crossbar
   cannot be steered from the host without the OCM firmware. SS stays
   blocked.
+  Stock Linux check 2026-12-19: Arduino's own kernel package
+  (linux-image-7.0.0-g122c2c22d838 from apt-repo.arduino.cc, with its
+  anx7625, typec and dwc3 modules loaded by udev) booted once through
+  the try flag with an NCM gadget: the type-C port registers
+  (usb_capability usb3, UDC maximum_speed super-speed) but the link
+  came up at high speed (480 Mbit/s, current_speed=high-speed), 29.2
+  MiB/s host->board; the ANX7625 read FLASH_LOAD_STA 0 / firmware 0000
+  there too.  So stock Linux does not get SuperSpeed on this board
+  either; forum boards that report "Firmware ver 1410" have a
+  programmed chip.  Host cable/port SS capability not separately
+  verified (host has SS root hubs).  Sources in ../resources/usb3-anx7625.
 - Windows 11 (Tiny11 in QEMU, board passed through, 2026-11-21): UsbNcm
   and the COM port bind with no driver install (Microsoft OS descriptor,
   compatible ID WINNCM); ping, 20 MiB TCP each way with matching hashes.
