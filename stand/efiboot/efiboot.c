@@ -299,8 +299,80 @@ typedef EFI_STATUS (*start_image_t)(EFI_HANDLE, UINTN *, CHAR16 **);
 #define TRY_MAX		(128ULL << 20)	/* largest loader we chainload */
 
 /*
+ * Initrd for a Linux EFI-stub kernel the try flag names: the
+ * LINUX_EFI_INITRD_MEDIA_GUID LoadFile2 protocol (what systemd-boot and
+ * GRUB provide; the stub asks for it before any initrd= option, which
+ * doesn't survive a zboot image's inner load anyway).
+ */
+typedef EFI_STATUS (*install_proto_t)(EFI_HANDLE *, EFI_GUID *, int, void *);
+static struct {
+	uint8_t		type, subtype, len[2];
+	EFI_GUID	guid;
+	uint8_t		etype, esubtype, elen[2];
+} __attribute__((packed)) initrd_dp = {
+	4, 3, { 20, 0 },		/* media, vendor */
+	{ 0x5568e427, 0x68fc, 0x4f3d,
+	    { 0xac, 0x74, 0xca, 0x55, 0x52, 0x31, 0xcc, 0x68 } },
+	0x7f, 0xff, { 4, 0 },		/* end */
+};
+static uint64_t initrd_buf;
+static UINTN initrd_size;
+
+static EFI_STATUS
+initrd_loadfile(void *this, void *fp, uint8_t boot, UINTN *size, void *buf)
+{
+	if (size == NULL)
+		return 2;			/* EFI_INVALID_PARAMETER */
+	if (buf == NULL || *size < initrd_size) {
+		*size = initrd_size;
+		return 0x8000000000000005ULL;	/* EFI_BUFFER_TOO_SMALL */
+	}
+	memcpy(buf, (void *)initrd_buf, initrd_size);
+	*size = initrd_size;
+	return EFI_SUCCESS;
+}
+static struct { void *LoadFile; } initrd_lf2 = { (void *)initrd_loadfile };
+
+static int
+initrd_install(EFI_FILE *root, CHAR16 *path)
+{
+	EFI_GUID dpg = { 0x09576e91, 0x6d3f, 0x11d2,
+	    { 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b } };
+	EFI_GUID lf2g = { 0x4006c0c1, 0xfcb3, 0x403e,
+	    { 0x99, 0x6d, 0x4a, 0x6c, 0x87, 0x24, 0xe0, 0x6d } };
+	EFI_HANDLE h = NULL;
+	EFI_FILE *f;
+	UINTN n;
+
+	if (root->Open(root, &f, path, FILE_MODE_READ, 0) != EFI_SUCCESS)
+		return -1;
+	if (EFI_ERROR(BS->AllocatePages(AllocateAnyPages, EfiLoaderData,
+	    TRY_MAX / PAGE_SIZE, &initrd_buf))) {
+		f->Close(f);
+		return -1;
+	}
+	do {
+		n = TRY_MAX - initrd_size < (1 << 20) ?
+		    (UINTN)(TRY_MAX - initrd_size) : (1 << 20);
+		if (f->Read(f, &n, (void *)(initrd_buf + initrd_size)) !=
+		    EFI_SUCCESS)
+			n = 0;
+		initrd_size += n;
+	} while (n > 0 && initrd_size < TRY_MAX);
+	f->Close(f);
+	if (((install_proto_t)BS->InstallProtocolInterface)(&h, &dpg, 0,
+	    &initrd_dp) != EFI_SUCCESS ||
+	    ((install_proto_t)BS->InstallProtocolInterface)(&h, &lf2g, 0,
+	    &initrd_lf2) != EFI_SUCCESS)
+		return -1;
+	return 0;
+}
+
+/*
  * If \EFI\unoq\try exists, delete it and chainload \EFI\unoq\unoq.efi with
- * our own options.  The flag is gone before the new image runs, so a new
+ * our own options.  A non-empty flag file names another image and its
+ * command line instead, one per line (e.g. a Linux EFI-stub kernel with
+ * "initrd=\EFI\lxbench\initrd ...": tools/linux-bench.sh).  The flag is gone before the new image runs, so a new
  * loader or kernel that dies in any way is never retried: the next reset
  * comes back here (the known-good loader) and boots normally.
  */
@@ -315,6 +387,10 @@ try_chain(EFI_HANDLE image)
 	uint64_t buf;
 	UINTN size = 0, n;
 	EFI_STATUS st;
+	static char tf[1024];
+	static CHAR16 tpath[256], topts[768], tinitrd[256];
+	CHAR16 *path = (CHAR16 *)L"\\EFI\\unoq\\unoq.efi";
+	UINTN nopts = 0;
 
 	if (BS->HandleProtocol(image, &lip, (void **)&li) != EFI_SUCCESS ||
 	    BS->HandleProtocol(li->DeviceHandle, &fsg, (void **)&fs) !=
@@ -325,11 +401,33 @@ try_chain(EFI_HANDLE image)
 		root->Close(root);
 		return;
 	}
+	n = sizeof(tf) - 1;
+	if (f->Read(f, &n, tf) != EFI_SUCCESS)
+		n = 0;
+	tf[n] = 0;
 	f->Delete(f);		/* closes it; never retried */
-	puts16("efiboot: try flag found, starting \\EFI\\unoq\\unoq.efi once\n");
-	if (root->Open(root, &f, (CHAR16 *)L"\\EFI\\unoq\\unoq.efi",
-	    FILE_MODE_READ, 0) != EFI_SUCCESS) {
-		puts16("efiboot: try: no unoq.efi\n");
+	if (n > 0 && tf[0] == '\\') {
+		/* "image\ncmdline\n" */
+		UINTN i = 0, j = 0;
+		while (tf[i] && tf[i] != '\n' && j < nitems(tpath) - 1)
+			tpath[j++] = (CHAR16)tf[i++];
+		tpath[j] = 0;
+		path = tpath;
+		if (tf[i] == '\n')
+			i++;
+		while (tf[i] && tf[i] != '\n' && nopts < nitems(topts) - 1)
+			topts[nopts++] = (CHAR16)tf[i++];
+		topts[nopts++] = 0;
+		if (tf[i] == '\n')
+			i++;
+		for (j = 0; tf[i] && tf[i] != '\n' && j < nitems(tinitrd) - 1;)
+			tinitrd[j++] = (CHAR16)tf[i++];
+		tinitrd[j] = 0;
+	}
+	puts16(path == tpath ? "efiboot: try flag names an image, starting it once\n" :
+	    "efiboot: try flag found, starting \\EFI\\unoq\\unoq.efi once\n");
+	if (root->Open(root, &f, path, FILE_MODE_READ, 0) != EFI_SUCCESS) {
+		puts16("efiboot: try: image not found\n");
 		root->Close(root);
 		return;
 	}
@@ -347,6 +445,11 @@ try_chain(EFI_HANDLE image)
 		size += n;
 	} while (n > 0 && size < TRY_MAX);
 	f->Close(f);
+	if (tinitrd[0]) {
+		puts16(initrd_install(root, tinitrd) == 0 ?
+		    "efiboot: try: initrd ready (LoadFile2)\n" :
+		    "efiboot: try: initrd failed\n");
+	}
 	root->Close(root);
 	st = ((load_image_t)BS->LoadImage)(0, image, li->FilePath,
 	    (void *)buf, size, &child);
@@ -361,8 +464,13 @@ try_chain(EFI_HANDLE image)
 		return;
 	}
 	if (BS->HandleProtocol(child, &lip, (void **)&cli) == EFI_SUCCESS) {
-		cli->LoadOptions = li->LoadOptions;
-		cli->LoadOptionsSize = li->LoadOptionsSize;
+		if (nopts) {
+			cli->LoadOptions = topts;
+			cli->LoadOptionsSize = nopts * sizeof(CHAR16);
+		} else {
+			cli->LoadOptions = li->LoadOptions;
+			cli->LoadOptionsSize = li->LoadOptionsSize;
+		}
 		cli->DeviceHandle = li->DeviceHandle;
 	}
 	st = ((start_image_t)BS->StartImage)(child, NULL, NULL);
