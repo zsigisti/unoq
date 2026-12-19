@@ -13,7 +13,6 @@ struct cpu_info {
 	struct proc	*ci_curproc;
 	struct proc	*ci_idleproc;
 	int		ci_want_resched;
-	int		ci_curpri;	/* priority of ci_curproc (idle 255) */
 	uint64_t	ci_ticks;
 	uint64_t	ci_idle_ticks;
 	vaddr_t		ci_boot_stack;

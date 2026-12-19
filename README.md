@@ -104,14 +104,17 @@ copyin/copyout copy 32 bytes per loop:
 
 For scale: a laptop i5-1245U scores 1055 single-threaded and 3793 multi-threaded.
 
-**Scheduling** (`tests/sched/schedtest`, QEMU, 4 vCPUs, 8 CPU hogs running; FIFO run queue
-before, 4.4BSD-style priority scheduler after):
+**Scheduling** (`tests/sched/schedtest`, QEMU, 4 vCPUs, 8 CPU hogs running). The scheduler is
+EEVDF with BORE's burst penalty, written from the papers; the columns show how it got there:
 
-| Measurement | FIFO | Priority scheduler |
-|---|---|---|
-| 2 ms sleeper, lateness median / p99 | 68.6 / 102 ms | 8.0 / 8.3 ms |
-| Pipe round trip, median | 131 ms | 124 us |
-| CPU share, nice 10 vs nice 0 | 50% | 32% |
+| Measurement | FIFO | 4.4BSD priorities | EEVDF + BORE |
+|---|---|---|---|
+| 2 ms sleeper, lateness median / p99 | 68.6 / 102 ms | 8.0 / 8.2 ms | 8.1 / 8.2 ms |
+| Pipe round trip, median | 131 ms | 205 us | 213 us |
+| CPU share, nice 10 vs nice 0 | 50% | 33% | 16% |
+
+Wake-up lateness is bound by the 10 ms clock tick, so it doesn't change between the last two.
+Nice now follows the weights closely (about 10% in theory).
 
 ## When to use something else
 

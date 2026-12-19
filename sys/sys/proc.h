@@ -152,10 +152,21 @@ struct proc {
 	const char		*p_wmesg;
 	uint64_t		p_sleepend;	/* tick deadline, 0 none */
 	int			p_slptimeo;	/* set when timed out */
-	int			p_slice;	/* ticks left in quantum */
-	u_int			p_estcpu;	/* recent CPU use, decayed by load */
-	u_char			p_priority;	/* current, 0 best (kern_synch.c) */
-	u_char			p_usrpri;	/* in user mode: estcpu and nice */
+	/* scheduler (kern_synch.c: EEVDF + BORE), under sched_lock */
+	uint64_t		p_vruntime;	/* virtual CPU time, ns */
+	uint64_t		p_deadline;	/* virtual deadline of the request */
+	int64_t			p_vlag;		/* lag kept over a sleep */
+	uint64_t		p_exec_start;	/* nsecuptime() when last charged */
+	uint64_t		p_burst;	/* CPU ns since it last slept */
+	uint64_t		p_prevburst;	/* smoothed earlier bursts */
+	uint32_t		p_weight;	/* from nice + burst score */
+	uint32_t		p_lagweight;	/* weight p_vlag was taken at */
+	int			p_bscore;	/* BORE: nice levels added */
+	char			p_onrq;		/* runnable: in V's average */
+	char			p_queued;	/* on the run queue */
+	u_int			p_estcpu;	/* ps: the burst score */
+	u_char			p_priority;	/* ps: 50 + 2 * (nice + score) */
+	u_char			p_usrpri;	/* same */
 	int			p_cpticks;	/* ticks run in this second */
 	uint32_t		p_pctcpu;	/* %cpu, decaying, FSCALE fixed point */
 	int			p_glsite;	/* giant-lock stats: syscall+1, P_GLSITE_* */
