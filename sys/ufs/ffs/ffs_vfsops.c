@@ -65,10 +65,30 @@ ffs_sync(struct mount *mp)
 	struct ffsmount *ump = mp->mnt_data;
 	struct inode *ip;
 
+	u_int passes = 0;
+
 	if (ump->um_ronly)
 		return 0;
-	LIST_FOREACH(ip, &ump->um_inodes, i_list)
+	/*
+	 * ffs_iupdate can sleep in bread, and meanwhile another thread can
+	 * free that inode (last close of a removed file) or others: hold a
+	 * vnode reference across the write and rescan the list after any
+	 * write that may have slept.  An inode whose write fails keeps
+	 * IN_MODIFIED, so the passes are capped.
+	 */
+again:
+	TAILQ_FOREACH(ip, &ump->um_inodes, i_list) {
+		struct vnode *vp = ip->i_vnode;
+
+		if (!(ip->i_flag & IN_MODIFIED))
+			continue;
+		vref(vp);
 		ffs_iupdate(ip);
+		vrele(vp);
+		if (++passes <= ump->um_ninodes)
+			goto again;
+		break;
+	}
 	bflush(ump->um_dev);
 	if (ump->um_fs->fs_fmod)
 		ffs_sbupdate(ump);
@@ -121,7 +141,7 @@ ffs_unmount(struct mount *mp)
 	struct inode *ip, *nip;
 
 	/* busy if anything but the root vnode is referenced */
-	LIST_FOREACH(ip, &ump->um_inodes, i_list)
+	TAILQ_FOREACH(ip, &ump->um_inodes, i_list)
 		if (ip->i_vnode != mp->mnt_root && ip->i_vnode->v_usecount > 0)
 			return EBUSY;
 	if (mp->mnt_root->v_usecount > 1)
@@ -134,8 +154,8 @@ ffs_unmount(struct mount *mp)
 	}
 	bflush(ump->um_dev);
 	binval(ump->um_dev);
-	for (ip = LIST_FIRST(&ump->um_inodes); ip; ip = nip) {
-		nip = LIST_NEXT(ip, i_list);
+	for (ip = TAILQ_FIRST(&ump->um_inodes); ip; ip = nip) {
+		nip = TAILQ_NEXT(ip, i_list);
 		free(ip->i_vnode, M_DEVBUF, sizeof(struct vnode));
 		free(ip, M_DEVBUF, sizeof(*ip));
 	}
@@ -187,7 +207,8 @@ ffs_mountfs(dev_t dev, int ronly, const char *from, struct mount **mpp)
 	fs = ump->um_fs;
 	ump->um_dev = dev;
 	ump->um_ronly = ronly;
-	LIST_INIT(&ump->um_inodes);
+	TAILQ_INIT(&ump->um_inodes);
+	fs->fs_maxcluster = NULL;	/* on-disk garbage until set below */
 
 	/* cylinder group summary */
 	fs->fs_csp = malloc(roundup(fs->fs_cssize, fs->fs_fsize), M_DEVBUF,
@@ -234,6 +255,7 @@ ffs_mountfs(dev_t dev, int ronly, const char *from, struct mount **mpp)
 	return 0;
 bad:
 	free(fs->fs_csp, M_DEVBUF, 0);
+	free(fs->fs_maxcluster, M_DEVBUF, 0);
 	free(fs, M_DEVBUF, 0);
 	free(ump, M_DEVBUF, sizeof(*ump));
 	return err;

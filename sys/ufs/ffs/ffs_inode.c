@@ -94,7 +94,8 @@ ffs_iget(struct ffsmount *ump, ino_t ino, struct vnode **vpp)
 			*vpp = xp->i_vnode;
 			return 0;
 		}
-	LIST_INSERT_HEAD(&ump->um_inodes, ip, i_list);
+	TAILQ_INSERT_TAIL(&ump->um_inodes, ip, i_list);
+	ump->um_ninodes++;
 	LIST_INSERT_HEAD(FFS_IHASHHEAD(ump, ino), ip, i_hash);
 	*vpp = ip->i_vnode;
 	return 0;

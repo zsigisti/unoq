@@ -22,7 +22,9 @@ struct ffsmount {
 	dev_t		 um_dev;	/* block device */
 	struct fs	*um_fs;		/* in-core superblock (fs_sbsize) */
 	int		 um_ronly;
-	LIST_HEAD(, inode) um_inodes;	/* all in-core inodes */
+	TAILQ_HEAD(, inode) um_inodes;	/* all in-core inodes; unused ones
+					   in the order they went unused */
+	u_int		 um_ninodes;	/* length of um_inodes */
 #define FFS_IHASH	256		/* power of two */
 	LIST_HEAD(, inode) um_ihash[FFS_IHASH];	/* by i_number */
 };
@@ -30,7 +32,7 @@ struct ffsmount {
 	(&(ump)->um_ihash[khash2(0, (ino)) & (FFS_IHASH - 1)])
 
 struct inode {
-	LIST_ENTRY(inode) i_list;
+	TAILQ_ENTRY(inode) i_list;
 	LIST_ENTRY(inode) i_hash;
 	struct ffsmount	*i_ump;
 	struct fs	*i_fs;
