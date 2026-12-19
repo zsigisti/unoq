@@ -1,9 +1,19 @@
 /*
  * Scheduler, sleep and wakeup.
  *
- * One global run queue under sched_lock, round-robin with a 50 ms
- * quantum.  The kernel is not preemptive: a running thread gives up the
- * CPU only by sleeping, or at userret() when its quantum expired.
+ * Priority scheduler in the 4.4BSD manner (as OpenBSD's): 32 run queues
+ * under sched_lock, one per 4 priority levels, 0 best.  A thread's user
+ * priority is SCHED_PUSER + estcpu/4 + 2*nice, where estcpu counts the
+ * ticks it ran and decays once a second by the load average (schedcpu),
+ * so CPU hogs sink and threads that mostly sleep stay near the top.  A
+ * thread woken from a sleep runs at SCHED_PWAKE until it returns to user
+ * mode: an editor or a shell gets the CPU at once under load.
+ *
+ * The kernel is not preemptive: a running thread gives up the CPU only
+ * by sleeping, or at userret() when its 50 ms quantum expired or a better
+ * thread is waiting.  A thread made runnable with a better priority than
+ * some CPU's current one sends that CPU an IPI, which takes effect at its
+ * next return to user mode.
  * sched_lock is held across cpu_switchto() and released by whichever
  * thread runs next (see sched_trampoline_unlock for new threads).
  */
@@ -17,13 +27,21 @@
 #include <machine/intr.h>
 
 #define QUANTUM		5		/* ticks */
+#define NQS		32		/* run queues, 4 priorities each */
+#define SCHED_PWAKE	8		/* woken from sleep, until userret */
+#define SCHED_PUSER	50		/* user priority at nice 0, idle */
+#define SCHED_PMAX	127		/* worst */
+#define ESTCPULIM	255		/* estcpu cap: +63 priority */
+#define FSHIFT		11
+#define FSCALE		(1 << FSHIFT)
 
 int	agtimer_poll(void);
 void	led_rgb(int, int, int);
 
 struct spinlock		sched_lock;
 int			nowake;		/* tsleep ident nobody wakes: a pure sleep */
-static TAILQ_HEAD(, proc) runq = TAILQ_HEAD_INITIALIZER(runq);
+static TAILQ_HEAD(prochead, proc) runqs[NQS];
+static volatile uint32_t whichqs;	/* bit q set: runqs[q] not empty */
 static TAILQ_HEAD(, proc) sleepq = TAILQ_HEAD_INITIALIZER(sleepq);
 
 /* ---- giant lock ---- */
@@ -355,26 +373,221 @@ kernel_lock_reacquire(int depth)
 
 /* ---- run queue ---- */
 
+uint32_t sched_loadavg[3];		/* load average, FSCALE fixed point */
+
 void
 sched_init(void)
 {
+	for (int q = 0; q < NQS; q++)
+		TAILQ_INIT(&runqs[q]);
+	for (int i = 0; i < MAXCPUS; i++)
+		cpu_info[i].ci_curpri = 255;
+}
+
+/* user priority from estcpu and nice (any lock: plain stores) */
+static void
+resetpriority(struct proc *p)
+{
+	int pri = SCHED_PUSER + (int)(p->p_estcpu >> 2) +
+	    2 * p->p_p->ps_nice;
+
+	if (pri < SCHED_PWAKE + 2)
+		pri = SCHED_PWAKE + 2;
+	if (pri > SCHED_PMAX)
+		pri = SCHED_PMAX;
+	p->p_usrpri = (u_char)pri;
+}
+
+/* nice(1)/renice(8): new nice for every thread of pr (giant lock held) */
+void
+sched_setnice(struct process *pr, int n)
+{
+	struct proc *p;
+
+	pr->ps_nice = n;
+	TAILQ_FOREACH(p, &pr->ps_threads, p_thr_link)
+		resetpriority(p);	/* takes effect at the next userret */
 }
 
 /* sched_lock held */
+static void
+runq_insert(struct proc *p)
+{
+	int q = p->p_priority >> 2;
+
+	TAILQ_INSERT_TAIL(&runqs[q], p, p_runq);
+	whichqs |= 1U << q;
+}
+
+/* sched_lock held */
+static void
+runq_remove(struct proc *p)
+{
+	int q = p->p_priority >> 2;
+
+	TAILQ_REMOVE(&runqs[q], p, p_runq);
+	if (TAILQ_EMPTY(&runqs[q]))
+		whichqs &= ~(1U << q);
+}
+
+/* sched_lock held */
+static struct proc *
+runq_choose(void)
+{
+	struct proc *p;
+	int q;
+
+	if (whichqs == 0)
+		return NULL;
+	q = __builtin_ctz(whichqs);
+	p = TAILQ_FIRST(&runqs[q]);
+	runq_remove(p);
+	return p;
+}
+
+/* is a thread with a better queue than priority pri waiting? (racy hint) */
+static inline int
+runq_better(int pri)
+{
+	uint32_t w = whichqs;
+
+	return w != 0 && __builtin_ctz(w) < (pri >> 2);
+}
+
+/*
+ * Make p runnable.  An idle CPU gets an IPI; otherwise, if p is better
+ * than what some CPU runs, the CPU running the worst thread is asked to
+ * reschedule.  sched_lock held.
+ */
 void
 sched_add(struct proc *p)
 {
+	struct cpu_info *self = curcpu(), *worst = NULL;
+
 	p->p_stat = SRUN;
-	TAILQ_INSERT_TAIL(&runq, p, p_runq);
-	/* kick an idle CPU */
+	runq_insert(p);
 	for (int i = 0; i < ncpus; i++) {
 		struct cpu_info *ci = &cpu_info[i];
-		if (ci != curcpu() && ci->ci_curproc == ci->ci_idleproc &&
-		    (ci->ci_flags & CPUF_RUNNING)) {
-			intr_send_ipi(i, IPI_RESCHED);
-			break;
+		if (!(ci->ci_flags & CPUF_RUNNING))
+			continue;
+		if (ci->ci_curproc == ci->ci_idleproc) {
+			if (ci != self)
+				intr_send_ipi(i, IPI_RESCHED);
+			else
+				ci->ci_want_resched = 1;
+			return;
 		}
+		if (worst == NULL || ci->ci_curpri > worst->ci_curpri)
+			worst = ci;
 	}
+	if (worst && (p->p_priority >> 2) < (worst->ci_curpri >> 2)) {
+		if (worst == self)
+			worst->ci_want_resched = 1;
+		else
+			intr_send_ipi(worst->ci_cpuid, IPI_RESCHED);
+	}
+}
+
+/*
+ * New thread: it inherits the creator's CPU use (a fork bomb doesn't
+ * start fresh) and starts at its user priority.  Not yet on any queue.
+ */
+void
+sched_fork(struct proc *parent, struct proc *p)
+{
+	if (parent && parent != curcpu()->ci_idleproc)
+		p->p_estcpu = parent->p_estcpu;
+	resetpriority(p);
+	p->p_priority = p->p_usrpri;
+}
+
+/*
+ * Return to user mode: drop a wake-up boost to the user priority, and
+ * give the CPU up if a better thread waits.  Called by userret().
+ */
+void
+sched_userret(struct proc *p)
+{
+	struct cpu_info *ci = curcpu();
+
+	if (p->p_priority != p->p_usrpri) {
+		p->p_priority = p->p_usrpri;
+		ci->ci_curpri = p->p_priority;
+	}
+	if (ci->ci_want_resched || runq_better(p->p_priority))
+		yield();
+}
+
+/*
+ * Once a second: the load average, then every thread's estcpu decays by
+ * 2*load/(2*load+1) (4.4BSD; with load 1 about 90% is forgotten in 5 s),
+ * its %cpu and priority are updated, and queued threads move to their
+ * new queue.  A thread so it can walk allthreads under the giant lock.
+ */
+static const uint32_t cexp[3] = {	/* exp(-1/60), exp(-1/300), exp(-1/900) */
+	2014, 2041, 2046
+};
+#define CCPU	1948			/* exp(-1/20): %cpu half-life ~14 s */
+
+void
+schedcpu_once(void)
+{
+	extern struct proclist allthreads;
+	struct proc *p;
+	uint32_t nrun = 0, loadfac;
+
+	spin_lock(&sched_lock);
+	for (int q = 0; q < NQS; q++)
+		TAILQ_FOREACH(p, &runqs[q], p_runq)
+			nrun++;
+	for (int i = 0; i < ncpus; i++)
+		if ((cpu_info[i].ci_flags & CPUF_RUNNING) &&
+		    cpu_info[i].ci_curproc != cpu_info[i].ci_idleproc)
+			nrun++;
+	spin_unlock(&sched_lock);
+	nrun--;				/* not ourselves */
+	for (int i = 0; i < 3; i++)
+		sched_loadavg[i] = (cexp[i] * sched_loadavg[i] +
+		    nrun * FSCALE * (FSCALE - cexp[i])) >> FSHIFT;
+	loadfac = 2 * sched_loadavg[0];
+
+	LIST_FOREACH(p, &allthreads, p_list) {
+		if (p->p_stat == SIDL || p->p_stat == SZOMB ||
+		    p == cpu_info[p->p_cpu].ci_idleproc)
+			continue;
+		uint32_t ticks1 = (uint32_t)p->p_cpticks;
+		p->p_cpticks = 0;
+		p->p_pctcpu = (uint32_t)(((uint64_t)p->p_pctcpu * CCPU +
+		    (uint64_t)(FSCALE - CCPU) * (ticks1 * FSCALE / hz))
+		    >> FSHIFT);
+		spin_lock(&sched_lock);
+		p->p_estcpu = (u_int)(((uint64_t)p->p_estcpu * loadfac) /
+		    (loadfac + FSCALE));
+		resetpriority(p);
+		if (p->p_stat == SRUN && p->p_priority >= SCHED_PWAKE + 2 &&
+		    p->p_priority != p->p_usrpri) {
+			runq_remove(p);
+			p->p_priority = p->p_usrpri;
+			runq_insert(p);
+		}
+		spin_unlock(&sched_lock);
+	}
+}
+
+static void
+schedcpu(void *arg)
+{
+	KERNEL_LOCK();
+	for (;;) {
+		tsleep(&nowake, 0, "schedcpu", hz);
+		schedcpu_once();
+	}
+}
+
+void
+sched_start(void)
+{
+	kthread_create(schedcpu, NULL, "schedcpu");
 }
 
 void
@@ -394,12 +607,11 @@ mi_switch(void)
 	struct proc *old = ci->ci_curproc, *new;
 
 	KASSERT(spin_held(&sched_lock));
-	new = TAILQ_FIRST(&runq);
-	if (new)
-		TAILQ_REMOVE(&runq, new, p_runq);
-	else
+	new = runq_choose();
+	if (new == NULL)
 		new = ci->ci_idleproc;
 	ci->ci_want_resched = 0;
+	ci->ci_curpri = new == ci->ci_idleproc ? 255 : new->p_priority;
 	if (new == old) {
 		old->p_stat = SONPROC;
 		return;
@@ -416,8 +628,11 @@ yield(void)
 	int depth = kernel_lock_release_all();
 
 	spin_lock(&sched_lock);
-	if (p != curcpu()->ci_idleproc)
-		sched_add(p);
+	if (p != curcpu()->ci_idleproc) {
+		p->p_priority = p->p_usrpri;	/* yielding ends a boost */
+		p->p_stat = SRUN;
+		runq_insert(p);			/* no IPIs: we pick next */
+	}
 	mi_switch();
 	spin_unlock(&sched_lock);
 	kernel_lock_reacquire(depth);
@@ -439,8 +654,23 @@ sched_tick(void)
 	struct proc *p = ci->ci_curproc, *q, *nq;
 
 	ci->ci_ticks++;
-	if (p && p != ci->ci_idleproc && --p->p_slice <= 0)
-		ci->ci_want_resched = 1;
+	if (p && p != ci->ci_idleproc) {
+		p->p_cpticks++;
+		if (p->p_estcpu < ESTCPULIM && (++p->p_estcpu & 3) == 0) {
+			resetpriority(p);
+			if (p->p_priority > SCHED_PWAKE) {	/* not boosted */
+				p->p_priority = p->p_usrpri;
+				ci->ci_curpri = p->p_priority;
+			}
+		}
+		/* quantum over: round robin among equals, if any wait */
+		if (--p->p_slice <= 0) {
+			if (runq_better(p->p_priority + 4))
+				ci->ci_want_resched = 1;
+			else
+				p->p_slice = QUANTUM;
+		}
+	}
 	if (p == ci->ci_idleproc)
 		ci->ci_idle_ticks++;
 
@@ -455,7 +685,7 @@ sched_tick(void)
 			wake(q);	/* a stopped sleeper stays stopped */
 		}
 	}
-	if (TAILQ_FIRST(&runq) && ci->ci_curproc == ci->ci_idleproc)
+	if (whichqs && ci->ci_curproc == ci->ci_idleproc)
 		ci->ci_want_resched = 1;
 	spin_unlock(&sched_lock);
 }
@@ -566,8 +796,10 @@ wake(struct proc *p)
 {
 	TAILQ_REMOVE(&sleepq, p, p_runq);
 	p->p_wchan = NULL;
-	if (p->p_stat == SSLEEP)
+	if (p->p_stat == SSLEEP) {
+		p->p_priority = SCHED_PWAKE;	/* until userret */
 		sched_add(p);
+	}
 }
 
 /*
@@ -664,7 +896,7 @@ sched_idle(void)
 	for (;;) {
 		intr_enable();
 		spin_lock(&sched_lock);
-		if (TAILQ_FIRST(&runq)) {
+		if (whichqs) {
 			mi_switch();
 			spin_unlock(&sched_lock);
 			continue;

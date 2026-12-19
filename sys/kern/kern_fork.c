@@ -34,6 +34,7 @@ child_return(void *arg)
 static void
 thread_start(struct proc *p)
 {
+	sched_fork(curproc, p);
 	spin_lock(&sched_lock);
 	sched_add(p);
 	spin_unlock(&sched_lock);

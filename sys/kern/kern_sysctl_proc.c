@@ -63,6 +63,13 @@ fill_kproc(struct process *pr, struct proc *t, struct kinfo_proc *kp)
 	kp->p_flag = p ? p->p_flag : 0;
 	kp->p_nice = NZERO + pr->ps_nice;
 	kp->p_priority = kp->p_usrpri = 50;
+	if (p) {
+		kp->p_usrpri = p->p_usrpri;
+		kp->p_priority = p->p_stat == SSLEEP ? 24 : p->p_priority;
+		kp->p_estcpu = p->p_estcpu;
+		kp->p_cpticks = p->p_cpticks;
+		kp->p_pctcpu = p->p_pctcpu;
+	}
 	kp->p_xstat = (uint16_t)pr->ps_xstat;
 	kp->p_siglist = pr->ps_siglist | (p ? p->p_siglist : 0);
 	if (p) {
