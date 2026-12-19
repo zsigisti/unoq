@@ -14,6 +14,8 @@
 #define SCTLR_RES1	((1 << 11) | (1 << 20) | (1 << 22) | (1 << 23) | \
 			 (1 << 28) | (1 << 29))
 #define SCTLR_SPAN	(1 << 23)
+#define SCTLR_DZE	(1 << 14)	/* EL0 may use dc zva (libc memset) */
+#define SCTLR_UCT	(1 << 15)	/* EL0 may read ctr_el0 */
 
 /* TCR: 39-bit both halves, 4K, inner-shareable WB WA walks, 40-bit IPS */
 #define TCR_VALUE	((25 << 0) | (1 << 8) | (1 << 10) | (3 << 12) | \
@@ -81,7 +83,8 @@ _start:
 	msr	mdscr_el1, xzr
 	isb
 
-	ldr	x2, =(SCTLR_RES1 | SCTLR_M | SCTLR_C | SCTLR_SA | SCTLR_I)
+	ldr	x2, =(SCTLR_RES1 | SCTLR_M | SCTLR_C | SCTLR_SA | SCTLR_I | \
+		    SCTLR_DZE | SCTLR_UCT)
 	msr	sctlr_el1, x2
 	isb
 
@@ -166,7 +169,8 @@ mpentry:
 	msr	oslar_el1, xzr
 	msr	mdscr_el1, xzr
 	isb
-	ldr	x2, =(SCTLR_RES1 | SCTLR_M | SCTLR_C | SCTLR_SA | SCTLR_I)
+	ldr	x2, =(SCTLR_RES1 | SCTLR_M | SCTLR_C | SCTLR_SA | SCTLR_I | \
+		    SCTLR_DZE | SCTLR_UCT)
 	msr	sctlr_el1, x2
 	isb
 	ldr	x2, =mp_virtual

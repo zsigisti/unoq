@@ -6,17 +6,42 @@
  */
 	.text
 
-/* int _copyin(const void *u, void *k, size_t len, vaddr_t *onfault) */
+/*
+ * int _copyin(const void *u, void *k, size_t len, vaddr_t *onfault)
+ * 32 bytes per loop, then 8, then single bytes.  User memory is always
+ * Normal memory, so unaligned ldtr/sttr are fine; a fault anywhere
+ * returns EFAULT (the caller treats a partial copy as failed).
+ */
 	.globl	_copyin
 _copyin:
 	adr	x4, 9f
 	str	x4, [x3]
-	cbz	x2, 2f
-1:	ldtrb	w5, [x0]
+	cmp	x2, #32
+	b.lo	3f
+1:	ldtr	x5, [x0]
+	ldtr	x6, [x0, #8]
+	ldtr	x7, [x0, #16]
+	ldtr	x8, [x0, #24]
+	add	x0, x0, #32
+	sub	x2, x2, #32
+	stp	x5, x6, [x1]
+	stp	x7, x8, [x1, #16]
+	add	x1, x1, #32
+	cmp	x2, #32
+	b.hs	1b
+3:	cmp	x2, #8
+	b.lo	4f
+	ldtr	x5, [x0]
+	add	x0, x0, #8
+	sub	x2, x2, #8
+	str	x5, [x1], #8
+	b	3b
+4:	cbz	x2, 2f
+5:	ldtrb	w5, [x0]
 	strb	w5, [x1], #1
 	add	x0, x0, #1
 	subs	x2, x2, #1
-	b.ne	1b
+	b.ne	5b
 2:	str	xzr, [x3]
 	mov	x0, #0
 9:	ret
@@ -26,12 +51,32 @@ _copyin:
 _copyout:
 	adr	x4, 9f
 	str	x4, [x3]
-	cbz	x2, 2f
-1:	ldrb	w5, [x0], #1
+	cmp	x2, #32
+	b.lo	3f
+1:	ldp	x5, x6, [x0]
+	ldp	x7, x8, [x0, #16]
+	add	x0, x0, #32
+	sub	x2, x2, #32
+	sttr	x5, [x1]
+	sttr	x6, [x1, #8]
+	sttr	x7, [x1, #16]
+	sttr	x8, [x1, #24]
+	add	x1, x1, #32
+	cmp	x2, #32
+	b.hs	1b
+3:	cmp	x2, #8
+	b.lo	4f
+	ldr	x5, [x0], #8
+	sttr	x5, [x1]
+	add	x1, x1, #8
+	sub	x2, x2, #8
+	b	3b
+4:	cbz	x2, 2f
+5:	ldrb	w5, [x0], #1
 	sttrb	w5, [x1]
 	add	x1, x1, #1
 	subs	x2, x2, #1
-	b.ne	1b
+	b.ne	5b
 2:	str	xzr, [x3]
 	mov	x0, #0
 9:	ret

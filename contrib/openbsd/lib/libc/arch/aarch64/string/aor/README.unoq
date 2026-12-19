@@ -1,0 +1,9 @@
+Arm Optimized Routines (https://github.com/ARM-software/optimized-routines),
+string/aarch64 at commit 6b58d0d8fc09 (2026-12-18), unmodified.
+memset-scalar.S is used only by the kernel (sys/lib/libkern/memcpy.S).
+License: MIT OR Apache-2.0 WITH LLVM-exception (see LICENSE).
+
+unoq local change: ../*-aor.S wrap these under libc's names (memcpy, memmove,
+bcopy, memset, bzero, memcmp, bcmp, memchr, strlen, strcmp, strncmp,
+strchr, strrchr) and ../Makefile.inc builds them instead of the generic C
+versions.  The OpenBSD C versions were byte/word loops; see the unoq commit.

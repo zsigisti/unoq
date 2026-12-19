@@ -1,56 +1,7 @@
 /* Freestanding string/memory routines for the kernel. */
 #include <sys/systm.h>
 
-void *
-memcpy(void *d, const void *s, size_t n)
-{
-	char *p = d;
-	const char *q = s;
-
-	if ((((uintptr_t)p | (uintptr_t)q | n) & 7) == 0) {
-		uint64_t *pw = d;
-		const uint64_t *qw = s;
-		for (n >>= 3; n; n--)
-			*pw++ = *qw++;
-		return d;
-	}
-	while (n--)
-		*p++ = *q++;
-	return d;
-}
-
-void *
-memmove(void *d, const void *s, size_t n)
-{
-	char *p = d;
-	const char *q = s;
-
-	if (p == q || n == 0)
-		return d;
-	if (p < q || p >= q + n)
-		return memcpy(d, s, n);
-	p += n;
-	q += n;
-	while (n--)
-		*--p = *--q;
-	return d;
-}
-
-void *
-memset(void *d, int c, size_t n)
-{
-	unsigned char *p = d;
-
-	if (c == 0 && (((uintptr_t)p | n) & 7) == 0) {
-		uint64_t *w = d;
-		for (n >>= 3; n; n--)
-			*w++ = 0;
-		return d;
-	}
-	while (n--)
-		*p++ = (unsigned char)c;
-	return d;
-}
+/* memcpy, memmove and memset are in memcpy.S (Arm Optimized Routines). */
 
 int
 memcmp(const void *a, const void *b, size_t n)
