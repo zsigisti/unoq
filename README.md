@@ -70,54 +70,21 @@ Measured on the board unless it says QEMU.
 | Area | QEMU | Board |
 |---|---|---|
 | Boot, SMP (4 CPUs), threads | yes | yes |
-| eMMC (ADMA2 DMA, PIO fallback), FFS root and `/home` | yes | yes (DMA 40 MB/s, PIO 6.4 MB/s raw read) |
+| eMMC (ADMA2 DMA, PIO fallback), FFS root and `/home` | yes | yes (DMA 43.5 MB/s, PIO 6.4 MB/s raw read) |
 | pty, FIFO, SysV IPC, fd passing, kqueue, tmux | yes | yes |
 | Swap (anonymous pages, `swapctl(2)` in OpenBSD's ABI) | yes | yes |
 | TCP/UDP, DHCP, resolvd, tcpdump | yes (`vio0`) | yes, over `ecm0` (USB CDC-NCM) |
-| USB NCM to Linux | n/a | see below |
+| USB NCM to Linux | n/a | yes, 33-40 MiB/s ([performance](docs/performance.md)) |
 | USB NCM to Windows 11 | n/a | yes (VM with the board passed through; works, slow) |
 | `gpio(4)` and `GPIOPINBATCH` | n/a | yes (drives duo's SWD flasher) |
 | WireGuard + pf relay profile | yes, 6/6 checks | not run |
 | Bluetooth (WCN3988) | n/a | powers up, answers HCI Reset; no HCI stack |
 | SuperSpeed USB | n/a | no: the ANX7625 crossbar never loads its firmware |
 
-**USB networking** (Linux `cdc_ncm` host, `nc` over TCP, 100 MiB random data each way,
-sha256 checked on both ends; USB 2.0 high speed carries about 45-53 MiB/s of payload):
-
-| Direction | Throughput |
-|---|---|
-| host to board | 32-34 MiB/s |
-| board to host | 37-40 MiB/s |
-
-Reproduce it with `tests/net/ncm-bench.sh [MiB]` (a 10.0.0.1/24 address on the host
-interface is enough).
-
-**CPU and memory** (crux, a native `aarch64-unknown-openbsd` Rust build, 3 s x3 on the
-board). libc's mem/str functions are Arm Optimized Routines, and the kernel's
-copyin/copyout copy 32 bytes per loop:
-
-| Benchmark | OpenBSD generic libc | Arm Optimized Routines |
-|---|---|---|
-| LZ4, single thread | 310 MB/s | 912 MB/s |
-| Score, single thread | 101 | 126 |
-| Score, 4 threads | 352 | 415 |
-
-For scale: a laptop i5-1245U scores 1055 single-threaded and 3793 multi-threaded.
-
-**Scheduling** (`tests/sched/schedtest` on the board, 8 CPU hogs running on the 4 cores). The
-scheduler is EEVDF with BORE's burst penalty, written from the papers, on a 1000 Hz tick:
-
-| Measurement | 4.4BSD priorities, 100 Hz | EEVDF, 1000 Hz | EEVDF + BORE, 1000 Hz |
-|---|---|---|---|
-| 2 ms sleeper, lateness median / p99 | 8.0 / 8.0 ms | 1.0 / 1.0 ms | 1.0 / 1.0 ms |
-| Pipe round trip, median / p99 | 5 / 6 us | 7 / 429 us | 7 / 9 us |
-| UI-like frame (6 ms of work every 16 ms), median / p99 | not measured | 13.5 / 16.7 ms, 3 of 200 missed | 6.5 / 7.0 ms, none missed |
-| CPU share, nice 10 vs nice 0 | 34% | 16% | 16% |
-| Fairness among equal hogs, min/max | 0.98 | 0.995 | 0.999 |
-
-The 1000 Hz tick costs under 1% of CPU throughput (crux LZ4 913 -> 906 MB/s). BORE is what
-keeps short-running work (a UI, a shell) as fast as on an idle machine; turn it off with the
-`nobore` boot option or `schedtest -B 0`.
+**Performance** (CPU, memory, kernel paths, scheduler, eMMC, USB link, with before/after
+numbers for each optimisation) is in **[docs/performance.md](docs/performance.md)**. In short, on
+the board: syscall 276 ns, pipe round trip 6 us, a 2 ms sleeper wakes 1 ms late under full load,
+eMMC 43.5 MB/s raw read, USB NCM 33-40 MiB/s.
 
 ## When to use something else
 
