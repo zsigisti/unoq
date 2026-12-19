@@ -64,6 +64,10 @@ extra_glockstat() {
 extra_emmcctl() {
 	tools/xcc -O2 -Wall -I sys/dev/sdmmc -o $R/usr/sbin/emmcctl userland/emmcctl/emmcctl.c
 }
+# kernel leak soak (tests/leak, run by tests/leak/qemu-leak.sh)
+extra_leaksoak() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/leaksoak tests/leak/leaksoak.c -lutil -lpthread
+}
 # kernel memory accounting report (kern.memstat, docs/leak-audit.md)
 extra_kmemstat() {
 	tools/xcc -O2 -Wall -o $R/usr/sbin/kmemstat userland/kmemstat/kmemstat.c

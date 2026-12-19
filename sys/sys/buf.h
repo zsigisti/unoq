@@ -55,4 +55,5 @@ void		 bdiscard(dev_t, daddr_t, size_t); /* freed extent */
 void		 bufsync(void);
 void		 bstrategy(struct buf *);
 size_t		 buf_stats(char *, size_t);
+int		 buf_drain(void);
 #endif
