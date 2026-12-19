@@ -1,7 +1,9 @@
 /*
  * SDHCI eMMC core: PIO and ADMA2 transfers on a card that firmware (or
  * a front end) has already brought to transfer state with 512-byte
- * blocks.  Status is polled; no interrupt is signalled.
+ * blocks.  Short waits poll; long ones (a DMA transfer, a busy card)
+ * sleep until the controller interrupts, with the giant lock released,
+ * or poll while yielding the CPU when the front end has no interrupt.
  *
  * DMA is fail-safe by construction:
  *  - every DMA transfer goes through one physically contiguous bounce
@@ -29,6 +31,7 @@
 #include <uvm/uvm_page.h>
 #include <dev/sdmmc/sdhcreg.h>
 #include <dev/sdmmc/sdhcvar.h>
+#include <machine/intr.h>
 
 #define PIO_BLKS	64		/* 32 KiB per PIO command (as before) */
 #define BOUNCE_ORDER	6		/* 2^6 pages: 256 KiB */
@@ -85,6 +88,68 @@ reset_lines(struct sdhc *s, uint8_t which)
 }
 
 /*
+ * Sleep until the controller signals NINTR `bits' or an error, or one
+ * clock tick passes (a lost interrupt costs a tick, never the request).
+ * Only the interrupt handler and this function touch the signal
+ * enables, both under imtx; the status is acked by the waiter.
+ */
+static void
+sdhc_sleep(struct sdhc *s, uint16_t bits)
+{
+	mtx_enter(&s->imtx);
+	if (!(rd2(s, SDHC_NINTR_STATUS) & (bits | NI_ERROR))) {
+		wr2(s, SDHC_EINTR_SIGNAL_EN, 0xffff);
+		wr2(s, SDHC_NINTR_SIGNAL_EN, bits);
+		s->nsleep++;
+		msleep(&s->imtx, &s->imtx, 0, "sdhcio", 1);
+		wr2(s, SDHC_NINTR_SIGNAL_EN, 0);
+		wr2(s, SDHC_EINTR_SIGNAL_EN, 0);
+	}
+	mtx_leave(&s->imtx);
+}
+
+static int
+sdhc_intr(void *arg, struct trapframe *tf)
+{
+	struct sdhc *s = arg;
+
+	mtx_enter(&s->imtx);
+	/* level-triggered: mask the line; the waiter reads and acks */
+	wr2(s, SDHC_NINTR_SIGNAL_EN, 0);
+	wr2(s, SDHC_EINTR_SIGNAL_EN, 0);
+	s->nintr++;
+	wakeup(&s->imtx);
+	mtx_leave(&s->imtx);
+	return 1;
+}
+
+static void
+sdhc_intr_establish(struct sdhc *s, int node)
+{
+	int type = IST_LEVEL, irq = fdt_intr_decode(node, 0, &type);
+
+	if (irq < 0 || intr_establish(irq, type, sdhc_intr, s, s->name) ==
+	    NULL) {
+		printf("%s: no interrupt, waits poll\n", s->name);
+		return;
+	}
+	s->irq = 1;
+}
+
+/* One step of a long wait: sleep, yield, or (cold) spin a microsecond. */
+static void
+wait_step(struct sdhc *s, uint16_t bits, int i)
+{
+	if (s->sleepok && s->irq)
+		sdhc_sleep(s, bits);
+	else {
+		delay(1);
+		if (s->sleepok && (i & 31) == 0)
+			yield();
+	}
+}
+
+/*
  * Wait for one of `bits' in the normal interrupt status, ~2 s.  Any
  * error or a timeout resets the CMD and DAT lines (not the card): that
  * also stops a DMA engine still running, before anyone looks at or
@@ -93,7 +158,9 @@ reset_lines(struct sdhc *s, uint8_t which)
 static int
 wait_status(struct sdhc *s, uint16_t bits, const char *what, int quiet)
 {
-	for (int i = 0; i < 2000000; i++) {
+	uint64_t end = nsecuptime() + 2000000000ULL;
+
+	for (int i = 0;; i++) {
 		uint16_t st = rd2(s, SDHC_NINTR_STATUS);
 		if (st & NI_ERROR) {
 			uint16_t err = rd2(s, SDHC_EINTR_STATUS);
@@ -109,8 +176,13 @@ wait_status(struct sdhc *s, uint16_t bits, const char *what, int quiet)
 			wr2(s, SDHC_NINTR_STATUS, st & bits);
 			return 0;
 		}
-		if (i > 1000)
-			delay(1);
+		if (i < 200)		/* commands finish in microseconds */
+			continue;
+		if ((i & 15) == 0 && nsecuptime() > end)
+			break;
+		if (i == 200)
+			s->nslow++;
+		wait_step(s, bits, i);
 	}
 	if (!quiet)
 		printf("%s: %s: timeout\n", s->name, what);
@@ -423,7 +495,9 @@ sdhc_strategy(struct disk *dk, struct buf *bp)
 	int nblk = bp->b_bcount / 512, err = 0;
 	char *data = bp->b_data;
 	uint32_t sec = (uint32_t)bp->b_rawblkno;
+	int depth = disk_io_wait_begin();
 
+	s->sleepok = disk_io_can_sleep();
 	if (writing && !s->writable) {
 		err = EROFS;
 		goto done;
@@ -446,6 +520,8 @@ sdhc_strategy(struct disk *dk, struct buf *bp)
 		nblk -= n;
 	}
 done:
+	s->sleepok = 0;
+	disk_io_wait_end(depth);
 	if (err) {
 		bp->b_error = err;
 		bp->b_flags |= B_ERROR;
@@ -672,7 +748,8 @@ sdhc_attach_common(struct sdhc *s)
 	uint8_t *ext;
 	uint32_t secs;
 
-	/* report status by polling; no interrupt signals */
+	/* status is read by polling; signals only while a waiter sleeps */
+	mtx_init(&s->imtx, IPL_BIO);
 	wr2(s, SDHC_NINTR_SIGNAL_EN, 0);
 	wr2(s, SDHC_EINTR_SIGNAL_EN, 0);
 	wr2(s, SDHC_NINTR_STATUS_EN, 0xffff);
@@ -716,6 +793,8 @@ sdhc_attach_common(struct sdhc *s)
 	s->dk.dk_ioctl = sdhc_ioctl;
 	s->dk.dk_softc = s;
 	s->dk.dk_readonly = !s->writable;
+	if (s->fdt_node > 0)
+		sdhc_intr_establish(s, s->fdt_node);
 	disk_attach(&s->dk);
 	return 0;
 }
