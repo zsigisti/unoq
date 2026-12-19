@@ -1,0 +1,14 @@
+#!/bin/sh
+# Linker for Rust's aarch64-unknown-openbsd target -> tools/xcc (static,
+# non-PIE, unoq's libc).  Drops what rustc/cargo add for a real OpenBSD
+# host: the host's /usr/lib, -pie, relro and -Bdynamic.
+out=; skip=0
+for a in "$@"; do
+	if [ $skip = 1 ]; then skip=0; [ "$a" = /usr/lib ] && continue; out="$out -L"; fi
+	case $a in
+	-L) skip=1; continue;;
+	-pie|-Wl,-z,relro,-z,now|-Wl,-Bdynamic) continue;;
+	esac
+	out="$out $a"
+done
+exec "$(dirname "$0")/../xcc" $out
