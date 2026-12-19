@@ -10,6 +10,11 @@ struct proc;
  * A disk.  Drivers fill in name/unit/geometry and a strategy routine
  * that transfers bp->b_bcount bytes at absolute sector bp->b_rawblkno
  * (512-byte units) and calls biodone(bp).
+ *
+ * The disk layer runs one request per disk at a time (dk_busy, guarded
+ * by a mutex in subr_disk.c), so a strategy routine may sleep or drop the giant
+ * lock while it waits for the device (disk_io_wait_begin/end) without
+ * a second request reaching the controller.
  */
 struct disk {
 	char		 dk_name[8];	/* "vd", "sd" */
@@ -26,6 +31,8 @@ struct disk {
 	/* wave1-emmc: driver ioctls the disk layer does not handle */
 	int		(*dk_ioctl)(struct disk *, u_long, void *, int,
 			    struct proc *);
+	int		 dk_busy;	/* a request is in the driver */
+	int		 dk_bwanted;	/* someone sleeps on dk_busy */
 };
 
 #define MAXDISKS	8
@@ -34,4 +41,7 @@ int	disk_attach(struct disk *);
 int	disk_isreadonly(dev_t);
 struct disk *disk_lookup(dev_t, int *part);
 void	disk_mknodes(void);
+int	disk_io_can_sleep(void);
+int	disk_io_wait_begin(void);
+void	disk_io_wait_end(int);
 #endif

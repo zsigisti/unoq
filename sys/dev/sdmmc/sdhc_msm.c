@@ -71,6 +71,7 @@ sdhc_msm_attach(struct device *self, struct fdt_attach_args *fa)
 	s->base = pmap_mapdev(reg.addr, reg.size);
 	s->smmu_cb = -1;
 	s->diag = msm_diag;
+	s->fdt_node = fa->fa_node;	/* interrupt 0 = hc_irq */
 	sdhc_parse_opts(s);
 	printf("Qualcomm SDHCI\n");
 
