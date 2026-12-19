@@ -706,7 +706,7 @@ ffs_reap_unlinked(struct ffsmount *ump)
 	struct inode *ip;
 	int n = 0;
 
-	LIST_FOREACH(ip, &ump->um_inodes, i_list) {
+	TAILQ_FOREACH(ip, &ump->um_inodes, i_list) {
 		struct vnode *vp = ip->i_vnode;
 		mode_t mode = DIP(ip)->di_mode;
 
@@ -725,6 +725,59 @@ ffs_reap_unlinked(struct ffsmount *ump)
 	return n;
 }
 
+/*
+ * Unused inodes stay in core as a cache, at most this many per mount
+ * (1/128 of RAM's pages, ~4k inodes per 2 GiB); beyond it the ones
+ * unused longest are dropped.  Without a cap every inode ever looked up
+ * stayed until unmount: a find(1) over /home grew the kernel by a
+ * vnode and an inode per file, for good.
+ */
+static u_int
+ffs_icache_max(void)
+{
+	extern int physmem;
+
+	return MAX(physmem / 128, 256);
+}
+
+/* can ip be freed without losing anything?  (nothing sleeps here) */
+static int
+ffs_idle(struct inode *ip)
+{
+	struct vnode *vp = ip->i_vnode;
+
+	return vp->v_usecount == 0 && !(ip->i_flag & IN_MODIFIED) &&
+	    vp->v_fifoinfo == NULL && vp->v_socket == NULL &&
+	    vp->v_mountedhere == NULL && LIST_EMPTY(&vp->v_advlocks) &&
+	    klist_empty(&vp->v_klist);
+}
+
+/*
+ * Drop unused clean inodes from the front of the list while the mount
+ * has too many.  Their contents are in the buffer cache or on disk, so
+ * ffs_iget reads them back; nothing in here sleeps, so no other thread
+ * can take a reference meanwhile.  Looks at a bounded number of
+ * entries per call (referenced ones are skipped).
+ */
+static void
+ffs_icache_trim(struct ffsmount *ump)
+{
+	struct inode *ip, *nip;
+	u_int max = ffs_icache_max(), look = 64;
+
+	for (ip = TAILQ_FIRST(&ump->um_inodes); ip != NULL &&
+	    ump->um_ninodes > max && look > 0; ip = nip, look--) {
+		nip = TAILQ_NEXT(ip, i_list);
+		if (!ffs_idle(ip) || ip->i_vnode == ump->um_mount->mnt_root)
+			continue;
+		TAILQ_REMOVE(&ump->um_inodes, ip, i_list);
+		LIST_REMOVE(ip, i_hash);
+		ump->um_ninodes--;
+		free(ip->i_vnode, M_DEVBUF, sizeof(struct vnode));
+		free(ip, M_DEVBUF, sizeof(*ip));
+	}
+}
+
 /* Last reference: free unlinked inodes, keep others cached. */
 static void
 ffs_inactive(struct vnode *vp)
@@ -739,7 +792,8 @@ ffs_inactive(struct vnode *vp)
 		 * ffs_iget never hands out a reference to an inode that is
 		 * being freed.
 		 */
-		LIST_REMOVE(ip, i_list);
+		TAILQ_REMOVE(&ip->i_ump->um_inodes, ip, i_list);
+		ip->i_ump->um_ninodes--;
 		LIST_REMOVE(ip, i_hash);
 		if (vp->v_type == VDIR)
 			nc_purge(ip->i_ump, ip->i_number);
@@ -755,7 +809,15 @@ ffs_inactive(struct vnode *vp)
 		free(ip, M_DEVBUF, sizeof(*ip));
 		return;
 	}
-	ffs_iupdate(ip);
+	ffs_iupdate(ip);	/* may sleep: someone may have taken it again */
+	if (vp->v_usecount == 0) {
+		struct ffsmount *ump = ip->i_ump;
+
+		/* most recently unused at the back; trim from the front */
+		TAILQ_REMOVE(&ump->um_inodes, ip, i_list);
+		TAILQ_INSERT_TAIL(&ump->um_inodes, ip, i_list);
+		ffs_icache_trim(ump);
+	}
 }
 
 const struct vops ffs_vops = {
