@@ -1,19 +1,40 @@
 /*
  * Scheduler, sleep and wakeup.
  *
- * Priority scheduler in the 4.4BSD manner (as OpenBSD's): 32 run queues
- * under sched_lock, one per 4 priority levels, 0 best.  A thread's user
- * priority is SCHED_PUSER + estcpu/4 + 2*nice, where estcpu counts the
- * ticks it ran and decays once a second by the load average (schedcpu),
- * so CPU hogs sink and threads that mostly sleep stay near the top.  A
- * thread woken from a sleep runs at SCHED_PWAKE until it returns to user
- * mode: an editor or a shell gets the CPU at once under load.
+ * EEVDF (Earliest Eligible Virtual Deadline First; Stoica and
+ * Abdel-Wahab, 1995), written from the paper and Linux's description of
+ * it, with BORE's burst penalty on top.  One run queue for all CPUs,
+ * under sched_lock.
+ *
+ *  - Each runnable thread has a weight (from its nice, 1.25x per step,
+ *    1024 at nice 0) and a virtual runtime: real CPU time scaled by
+ *    1024/weight.  V, the weighted average virtual runtime of every
+ *    runnable thread (running ones included), is where a thread that got
+ *    exactly its share would be.
+ *  - A thread is eligible when its virtual runtime is not ahead of V (its
+ *    lag, V - v, is >= 0: it is owed CPU).  Each thread asks for a slice
+ *    of SCHED_SLICE_NS at a time; its virtual deadline is v + slice *
+ *    1024/weight.  The next thread to run is the eligible one with the
+ *    earliest deadline.
+ *  - A thread that sleeps keeps its lag (clamped) and comes back at V -
+ *    lag, so sleeping neither banks unlimited credit nor loses its place.
+ *    A woken thread that is eligible with an earlier deadline than what
+ *    some CPU runs preempts it.
+ *  - BORE (Burst-Oriented Response Enhancer, Masahito Suzuki's idea):
+ *    "burst" is the CPU time a thread used since it last slept.  The
+ *    longer the bursts, the more nice levels are added to its weight
+ *    (log2 of the burst past ~4 ms, 1.25 levels per doubling), so CPU
+ *    hogs give way to threads that run briefly and sleep (a shell, an
+ *    editor, a compositor) without anyone setting nice.  Bursts are
+ *    smoothed over sleeps and inherited by children.  Boot option
+ *    `nobore` turns it off (plain EEVDF); so does sysctl kern.sched_bore=0.
  *
  * The kernel is not preemptive: a running thread gives up the CPU only
- * by sleeping, or at userret() when its 50 ms quantum expired or a better
- * thread is waiting.  A thread made runnable with a better priority than
- * some CPU's current one sends that CPU an IPI, which takes effect at its
- * next return to user mode.
+ * by sleeping, or at userret() when a better thread is waiting (its
+ * request ran out at a clock tick, or a wakeup preempted it).  A CPU is
+ * asked to reschedule by an IPI, which takes effect at its next return
+ * to user mode.  The clock tick is 10 ms, so a slice is enforced to the
+ * tick; deadlines still order threads by their slice.
  * sched_lock is held across cpu_switchto() and released by whichever
  * thread runs next (see sched_trampoline_unlock for new threads).
  */
@@ -26,12 +47,12 @@
 #include <machine/cpufunc.h>
 #include <machine/intr.h>
 
-#define QUANTUM		5		/* ticks */
-#define NQS		32		/* run queues, 4 priorities each */
-#define SCHED_PWAKE	8		/* woken from sleep, until userret */
-#define SCHED_PUSER	50		/* user priority at nice 0, idle */
-#define SCHED_PMAX	127		/* worst */
-#define ESTCPULIM	255		/* estcpu cap: +63 priority */
+#define SCHED_SLICE_NS	3000000ULL	/* request size: 3 ms */
+#define NICE0_LOAD	1024
+#define SCHED_PUSER	50		/* ps priority at nice 0 */
+#define BORE_OFFSET	22		/* no penalty for bursts < 2^22 ns */
+#define BORE_SCALE	1280		/* nice levels per doubling, /1024 */
+#define BORE_MAXSCORE	39
 #define FSHIFT		11
 #define FSCALE		(1 << FSHIFT)
 
@@ -40,9 +61,10 @@ void	led_rgb(int, int, int);
 
 struct spinlock		sched_lock;
 int			nowake;		/* tsleep ident nobody wakes: a pure sleep */
-static TAILQ_HEAD(prochead, proc) runqs[NQS];
-static volatile uint32_t whichqs;	/* bit q set: runqs[q] not empty */
+static TAILQ_HEAD(prochead, proc) runq = TAILQ_HEAD_INITIALIZER(runq);
+static volatile int	nrunq;		/* threads on runq (not running) */
 static TAILQ_HEAD(, proc) sleepq = TAILQ_HEAD_INITIALIZER(sleepq);
+int			sched_bore = 1;	/* kern.sched_bore */
 
 /* ---- giant lock ---- */
 
@@ -371,31 +393,275 @@ kernel_lock_reacquire(int depth)
 	biglock_depth = depth;
 }
 
-/* ---- run queue ---- */
+/* ---- run queue (EEVDF + BORE) ---- */
 
 uint32_t sched_loadavg[3];		/* load average, FSCALE fixed point */
+
+/* weight per nice -20..19: 1024 at 0, x1.25 per step (as Linux's table) */
+static const uint32_t nice_weight[40] = {
+	88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
+	9548, 7620, 6100, 4904, 3906, 3121, 2501, 1991, 1586, 1277,
+	1024, 820, 655, 526, 423, 335, 272, 215, 172, 137,
+	110, 87, 70, 56, 45, 36, 29, 23, 18, 15,
+};
+
+/*
+ * V = vbase + vsum / vload over every runnable thread (p_onrq: queued or
+ * running).  Keys are kept relative to vbase, which the clock moves to V,
+ * so the weighted sum stays small.  All under sched_lock.
+ */
+static uint64_t	vbase;
+static int64_t	vsum;			/* sum of weight * (v - vbase) */
+static int64_t	vload;			/* sum of weights */
 
 void
 sched_init(void)
 {
-	for (int q = 0; q < NQS; q++)
-		TAILQ_INIT(&runqs[q]);
-	for (int i = 0; i < MAXCPUS; i++)
-		cpu_info[i].ci_curpri = 255;
 }
 
-/* user priority from estcpu and nice (any lock: plain stores) */
-static void
-resetpriority(struct proc *p)
+static inline int64_t
+vkey(struct proc *p)
 {
-	int pri = SCHED_PUSER + (int)(p->p_estcpu >> 2) +
-	    2 * p->p_p->ps_nice;
+	return (int64_t)(p->p_vruntime - vbase);
+}
 
-	if (pri < SCHED_PWAKE + 2)
-		pri = SCHED_PWAKE + 2;
-	if (pri > SCHED_PMAX)
-		pri = SCHED_PMAX;
-	p->p_usrpri = (u_char)pri;
+static uint64_t
+avg_vruntime(void)
+{
+	return vload ? vbase + vsum / vload : vbase;
+}
+
+/* v <= V, without the division */
+static inline int
+eligible(struct proc *p)
+{
+	return vkey(p) * vload <= vsum;
+}
+
+/* ns of real time as virtual time for p */
+static inline uint64_t
+vtime(struct proc *p, uint64_t ns)
+{
+	return ns * NICE0_LOAD / p->p_weight;
+}
+
+static inline int
+before(uint64_t a, uint64_t b)
+{
+	return (int64_t)(a - b) < 0;
+}
+
+static void
+avg_add(struct proc *p)
+{
+	vsum += (int64_t)p->p_weight * vkey(p);
+	vload += p->p_weight;
+}
+
+static void
+avg_sub(struct proc *p)
+{
+	vsum -= (int64_t)p->p_weight * vkey(p);
+	vload -= p->p_weight;
+}
+
+/* log2(x) in 1/256 steps, x > 0 */
+static uint32_t
+log2_q8(uint64_t x)
+{
+	int msb = 63 - __builtin_clzll(x);
+	uint32_t frac = msb >= 8 ? (uint32_t)(x >> (msb - 8)) :
+	    (uint32_t)(x << (8 - msb));
+
+	return (uint32_t)msb << 8 | (frac & 0xff);
+}
+
+/* BORE: nice levels added for the thread's burst (now or smoothed) */
+static int
+bore_score(struct proc *p)
+{
+	uint64_t b = p->p_burst > p->p_prevburst ? p->p_burst :
+	    p->p_prevburst;
+	int64_t l;
+	int sc;
+
+	if (!sched_bore || b == 0)
+		return 0;
+	l = (int64_t)log2_q8(b) - (BORE_OFFSET << 8);
+	if (l <= 0)
+		return 0;
+	sc = (int)((l * BORE_SCALE) >> 18);	/* /256 (q8), /1024 (scale) */
+	return sc > BORE_MAXSCORE ? BORE_MAXSCORE : sc;
+}
+
+/* A sleep ends a burst: rise halfway towards it, forget a quarter. */
+static void
+bore_burst_end(struct proc *p)
+{
+	if (p->p_burst > p->p_prevburst)
+		p->p_prevburst += (p->p_burst - p->p_prevburst) >> 1;
+	else
+		p->p_prevburst -= (p->p_prevburst - p->p_burst) >> 2;
+	p->p_burst = 0;
+}
+
+/* Weight from nice + burst score; also what ps shows (priority, estcpu). */
+static uint32_t
+calc_weight(struct proc *p)
+{
+	int n;
+
+	p->p_bscore = bore_score(p);
+	n = p->p_p->ps_nice + p->p_bscore;
+	if (n < -20)
+		n = -20;
+	if (n > 19)
+		n = 19;
+	p->p_usrpri = p->p_priority = (u_char)(SCHED_PUSER + 2 * n);
+	p->p_estcpu = p->p_bscore;
+	return nice_weight[n + 20];
+}
+
+/* sorted by deadline; sched_lock held */
+static void
+runq_insert(struct proc *p)
+{
+	struct proc *q;
+
+	p->p_queued = 1;
+	nrunq++;
+	TAILQ_FOREACH(q, &runq, p_runq)
+		if (before(p->p_deadline, q->p_deadline)) {
+			TAILQ_INSERT_BEFORE(q, p, p_runq);
+			return;
+		}
+	TAILQ_INSERT_TAIL(&runq, p, p_runq);
+}
+
+static void
+runq_remove(struct proc *p)
+{
+	TAILQ_REMOVE(&runq, p, p_runq);
+	p->p_queued = 0;
+	nrunq--;
+}
+
+/*
+ * The eligible queued thread with the earliest deadline.  When no queued
+ * one is eligible (those owed CPU are running on other CPUs), the one
+ * furthest behind.  O(n) in the worst case: fine for the dozens of
+ * runnable threads this machine has.
+ */
+static struct proc *
+runq_pick(void)
+{
+	struct proc *p, *behind = NULL;
+
+	TAILQ_FOREACH(p, &runq, p_runq) {
+		if (eligible(p))
+			return p;
+		if (behind == NULL || before(p->p_vruntime, behind->p_vruntime))
+			behind = p;
+	}
+	return behind;
+}
+
+/*
+ * Charge the running thread p for the CPU time since p_exec_start.
+ * Returns 1 when its request ran out and it got a new deadline.
+ */
+static int
+update_curr(struct proc *p, uint64_t now)
+{
+	uint64_t delta = now - p->p_exec_start, dv;
+
+	if ((int64_t)delta <= 0)
+		return 0;
+	p->p_exec_start = now;
+	p->p_burst += delta;
+	if (!p->p_onrq)
+		return 0;
+	dv = vtime(p, delta);
+	p->p_vruntime += dv;
+	vsum += (int64_t)p->p_weight * (int64_t)dv;
+	if (before(p->p_vruntime, p->p_deadline))
+		return 0;
+	p->p_deadline = p->p_vruntime + vtime(p, SCHED_SLICE_NS);
+	return 1;
+}
+
+/*
+ * New weight for a runnable thread.  Its lag and the time left to its
+ * deadline scale by old/new weight, which leaves V where it was.
+ */
+static void
+reweight(struct proc *p, uint32_t w)
+{
+	uint64_t V;
+	int64_t lag, rdl;
+	int queued = p->p_queued;
+
+	if (w == p->p_weight)
+		return;
+	if (!p->p_onrq) {
+		p->p_weight = w;
+		return;
+	}
+	if (queued)
+		runq_remove(p);
+	V = avg_vruntime();
+	lag = (int64_t)(V - p->p_vruntime);
+	rdl = (int64_t)(p->p_deadline - p->p_vruntime);
+	avg_sub(p);
+	lag = lag * (int64_t)p->p_weight / (int64_t)w;
+	rdl = rdl * (int64_t)p->p_weight / (int64_t)w;
+	p->p_weight = w;
+	p->p_vruntime = V - lag;
+	p->p_deadline = p->p_vruntime + rdl;
+	avg_add(p);
+	if (queued)
+		runq_insert(p);
+}
+
+/* p stops being runnable: remember its lag, clamped to about 2 slices */
+static void
+dequeue_entity(struct proc *p)
+{
+	int64_t lag = (int64_t)(avg_vruntime() - p->p_vruntime);
+	uint64_t tick = 1000000000ULL / hz;
+	int64_t lim = (int64_t)vtime(p, 2 * SCHED_SLICE_NS > tick ?
+	    2 * SCHED_SLICE_NS : tick);
+
+	if (lag > lim)
+		lag = lim;
+	if (lag < -lim)
+		lag = -lim;
+	p->p_vlag = lag;
+	p->p_lagweight = p->p_weight;
+	avg_sub(p);
+	p->p_onrq = 0;
+}
+
+/*
+ * p becomes runnable: placed at V - lag.  Adding p moves V towards p, so
+ * the lag is scaled by (W + w)/W first, which leaves p with the lag it
+ * had once it is in (Linux does the same).
+ */
+static void
+enqueue_entity(struct proc *p)
+{
+	uint64_t V = avg_vruntime();
+	int64_t lag = p->p_vlag;
+
+	p->p_weight = calc_weight(p);
+	if (p->p_lagweight && p->p_lagweight != p->p_weight)
+		lag = lag * (int64_t)p->p_lagweight / (int64_t)p->p_weight;
+	if (vload)
+		lag = lag * (vload + p->p_weight) / vload;
+	p->p_vruntime = V - lag;
+	p->p_deadline = p->p_vruntime + vtime(p, SCHED_SLICE_NS);
+	avg_add(p);
+	p->p_onrq = 1;
 }
 
 /* nice(1)/renice(8): new nice for every thread of pr (giant lock held) */
@@ -404,125 +670,83 @@ sched_setnice(struct process *pr, int n)
 {
 	struct proc *p;
 
+	spin_lock(&sched_lock);
 	pr->ps_nice = n;
 	TAILQ_FOREACH(p, &pr->ps_threads, p_thr_link)
-		resetpriority(p);	/* takes effect at the next userret */
-}
-
-/* sched_lock held */
-static void
-runq_insert(struct proc *p)
-{
-	int q = p->p_priority >> 2;
-
-	TAILQ_INSERT_TAIL(&runqs[q], p, p_runq);
-	whichqs |= 1U << q;
-}
-
-/* sched_lock held */
-static void
-runq_remove(struct proc *p)
-{
-	int q = p->p_priority >> 2;
-
-	TAILQ_REMOVE(&runqs[q], p, p_runq);
-	if (TAILQ_EMPTY(&runqs[q]))
-		whichqs &= ~(1U << q);
-}
-
-/* sched_lock held */
-static struct proc *
-runq_choose(void)
-{
-	struct proc *p;
-	int q;
-
-	if (whichqs == 0)
-		return NULL;
-	q = __builtin_ctz(whichqs);
-	p = TAILQ_FIRST(&runqs[q]);
-	runq_remove(p);
-	return p;
-}
-
-/* is a thread with a better queue than priority pri waiting? (racy hint) */
-static inline int
-runq_better(int pri)
-{
-	uint32_t w = whichqs;
-
-	return w != 0 && __builtin_ctz(w) < (pri >> 2);
+		reweight(p, calc_weight(p));
+	spin_unlock(&sched_lock);
 }
 
 /*
- * Make p runnable.  An idle CPU gets an IPI; otherwise, if p is better
- * than what some CPU runs, the CPU running the worst thread is asked to
- * reschedule.  sched_lock held.
+ * Make p runnable.  An idle CPU gets an IPI; otherwise, if p is eligible
+ * and its deadline is earlier than that of some CPU's thread, the CPU
+ * whose thread has the latest deadline is asked to reschedule.
+ * sched_lock held.
  */
 void
 sched_add(struct proc *p)
 {
-	struct cpu_info *self = curcpu(), *worst = NULL;
+	struct cpu_info *self = curcpu(), *target = NULL;
 
+	if (!p->p_onrq)
+		enqueue_entity(p);
 	p->p_stat = SRUN;
 	runq_insert(p);
 	for (int i = 0; i < ncpus; i++) {
 		struct cpu_info *ci = &cpu_info[i];
+		struct proc *c = ci->ci_curproc;
 		if (!(ci->ci_flags & CPUF_RUNNING))
 			continue;
-		if (ci->ci_curproc == ci->ci_idleproc) {
+		if (c == NULL || c == ci->ci_idleproc) {
 			if (ci != self)
 				intr_send_ipi(i, IPI_RESCHED);
 			else
 				ci->ci_want_resched = 1;
 			return;
 		}
-		if (worst == NULL || ci->ci_curpri > worst->ci_curpri)
-			worst = ci;
+		if (before(p->p_deadline, c->p_deadline) && (target == NULL ||
+		    before(target->ci_curproc->p_deadline, c->p_deadline)))
+			target = ci;
 	}
-	if (worst && (p->p_priority >> 2) < (worst->ci_curpri >> 2)) {
-		if (worst == self)
-			worst->ci_want_resched = 1;
+	if (target && eligible(p)) {
+		if (target == self)
+			target->ci_want_resched = 1;
 		else
-			intr_send_ipi(worst->ci_cpuid, IPI_RESCHED);
+			intr_send_ipi(target->ci_cpuid, IPI_RESCHED);
 	}
 }
 
 /*
- * New thread: it inherits the creator's CPU use (a fork bomb doesn't
- * start fresh) and starts at its user priority.  Not yet on any queue.
+ * New thread, not yet runnable: no lag, and the creator's burst history
+ * (BORE), so a CPU hog's children start out as what they likely are.
  */
 void
 sched_fork(struct proc *parent, struct proc *p)
 {
+	p->p_onrq = p->p_queued = 0;
+	p->p_vlag = 0;
+	p->p_lagweight = 0;
+	p->p_burst = 0;
+	p->p_prevburst = 0;
 	if (parent && parent != curcpu()->ci_idleproc)
-		p->p_estcpu = parent->p_estcpu;
-	resetpriority(p);
-	p->p_priority = p->p_usrpri;
+		p->p_prevburst = parent->p_burst > parent->p_prevburst ?
+		    parent->p_burst : parent->p_prevburst;
+	p->p_weight = calc_weight(p);
 }
 
-/*
- * Return to user mode: drop a wake-up boost to the user priority, and
- * give the CPU up if a better thread waits.  Called by userret().
- */
+static void preempt(void);
+
+/* Return to user mode: give the CPU up if asked to.  Called by userret(). */
 void
 sched_userret(struct proc *p)
 {
-	struct cpu_info *ci = curcpu();
-
-	if (p->p_priority != p->p_usrpri) {
-		p->p_priority = p->p_usrpri;
-		ci->ci_curpri = p->p_priority;
-	}
-	if (ci->ci_want_resched || runq_better(p->p_priority))
-		yield();
+	if (curcpu()->ci_want_resched)
+		preempt();
 }
 
 /*
- * Once a second: the load average, then every thread's estcpu decays by
- * 2*load/(2*load+1) (4.4BSD; with load 1 about 90% is forgotten in 5 s),
- * its %cpu and priority are updated, and queued threads move to their
- * new queue.  A thread so it can walk allthreads under the giant lock.
+ * Once a second: the load average and every thread's %cpu.  A thread so
+ * it can walk allthreads under the giant lock.
  */
 static const uint32_t cexp[3] = {	/* exp(-1/60), exp(-1/300), exp(-1/900) */
 	2014, 2041, 2046
@@ -534,12 +758,10 @@ schedcpu_once(void)
 {
 	extern struct proclist allthreads;
 	struct proc *p;
-	uint32_t nrun = 0, loadfac;
+	uint32_t nrun;
 
 	spin_lock(&sched_lock);
-	for (int q = 0; q < NQS; q++)
-		TAILQ_FOREACH(p, &runqs[q], p_runq)
-			nrun++;
+	nrun = nrunq;
 	for (int i = 0; i < ncpus; i++)
 		if ((cpu_info[i].ci_flags & CPUF_RUNNING) &&
 		    cpu_info[i].ci_curproc != cpu_info[i].ci_idleproc)
@@ -549,7 +771,6 @@ schedcpu_once(void)
 	for (int i = 0; i < 3; i++)
 		sched_loadavg[i] = (cexp[i] * sched_loadavg[i] +
 		    nrun * FSCALE * (FSCALE - cexp[i])) >> FSHIFT;
-	loadfac = 2 * sched_loadavg[0];
 
 	LIST_FOREACH(p, &allthreads, p_list) {
 		if (p->p_stat == SIDL || p->p_stat == SZOMB ||
@@ -560,17 +781,6 @@ schedcpu_once(void)
 		p->p_pctcpu = (uint32_t)(((uint64_t)p->p_pctcpu * CCPU +
 		    (uint64_t)(FSCALE - CCPU) * (ticks1 * FSCALE / hz))
 		    >> FSHIFT);
-		spin_lock(&sched_lock);
-		p->p_estcpu = (u_int)(((uint64_t)p->p_estcpu * loadfac) /
-		    (loadfac + FSCALE));
-		resetpriority(p);
-		if (p->p_stat == SRUN && p->p_priority >= SCHED_PWAKE + 2 &&
-		    p->p_priority != p->p_usrpri) {
-			runq_remove(p);
-			p->p_priority = p->p_usrpri;
-			runq_insert(p);
-		}
-		spin_unlock(&sched_lock);
 	}
 }
 
@@ -587,6 +797,10 @@ schedcpu(void *arg)
 void
 sched_start(void)
 {
+	if (cmdline_get("nobore") != NULL) {
+		sched_bore = 0;
+		printf("sched: EEVDF without BORE\n");
+	}
 	kthread_create(schedcpu, NULL, "schedcpu");
 }
 
@@ -597,45 +811,77 @@ sched_trampoline_unlock(void)
 }
 
 /*
- * Give up the CPU.  Caller holds sched_lock and has set curproc's state
- * (SRUN and queued, SSLEEP, SSTOP, SZOMB...).
+ * Give up the CPU.  Caller holds sched_lock and has set curproc's state:
+ * SRUN and queued (preempt, yield), or SSLEEP, SSTOP, SDEAD..., which
+ * take it out of the runnable set.
  */
 void
 mi_switch(void)
 {
 	struct cpu_info *ci = curcpu();
 	struct proc *old = ci->ci_curproc, *new;
+	uint64_t now = nsecuptime();
 
 	KASSERT(spin_held(&sched_lock));
-	new = runq_choose();
-	if (new == NULL)
+	if (old != ci->ci_idleproc && old->p_stat != SRUN) {
+		update_curr(old, now);
+		if (old->p_stat == SSLEEP || old->p_stat == SSTOP)
+			bore_burst_end(old);
+		if (old->p_onrq)
+			dequeue_entity(old);
+	}
+	new = runq_pick();
+	if (new != NULL)
+		runq_remove(new);
+	else
 		new = ci->ci_idleproc;
 	ci->ci_want_resched = 0;
-	ci->ci_curpri = new == ci->ci_idleproc ? 255 : new->p_priority;
+	new->p_exec_start = now;
 	if (new == old) {
 		old->p_stat = SONPROC;
 		return;
 	}
-	new->p_slice = QUANTUM;
 	cpu_switchto(old, new);
 	/* back on old; still holding sched_lock (taken by whoever switched to us) */
 }
 
-void
-yield(void)
+/* Put curproc back on the run queue and switch; skip: as sched_yield(2) */
+static void
+requeue_switch(int skip)
 {
 	struct proc *p = curproc;
 	int depth = kernel_lock_release_all();
 
 	spin_lock(&sched_lock);
 	if (p != curcpu()->ci_idleproc) {
-		p->p_priority = p->p_usrpri;	/* yielding ends a boost */
+		update_curr(p, nsecuptime());
+		if (!p->p_onrq)
+			enqueue_entity(p);
+		else if (skip && nrunq > 0) {
+			/* give up the rest of this request (Linux does too) */
+			uint64_t dv = p->p_deadline - p->p_vruntime;
+			p->p_vruntime = p->p_deadline;
+			vsum += (int64_t)p->p_weight * (int64_t)dv;
+			p->p_deadline += vtime(p, SCHED_SLICE_NS);
+		}
 		p->p_stat = SRUN;
 		runq_insert(p);			/* no IPIs: we pick next */
 	}
 	mi_switch();
 	spin_unlock(&sched_lock);
 	kernel_lock_reacquire(depth);
+}
+
+static void
+preempt(void)
+{
+	requeue_switch(0);
+}
+
+void
+yield(void)
+{
+	requeue_switch(1);
 }
 
 void
@@ -654,39 +900,41 @@ sched_tick(void)
 	struct proc *p = ci->ci_curproc, *q, *nq;
 
 	ci->ci_ticks++;
+	spin_lock(&sched_lock);
 	if (p && p != ci->ci_idleproc) {
+		int done;
+
 		p->p_cpticks++;
-		if (p->p_estcpu < ESTCPULIM && (++p->p_estcpu & 3) == 0) {
-			resetpriority(p);
-			if (p->p_priority > SCHED_PWAKE) {	/* not boosted */
-				p->p_priority = p->p_usrpri;
-				ci->ci_curpri = p->p_priority;
-			}
-		}
-		/* quantum over: round robin among equals, if any wait */
-		if (--p->p_slice <= 0) {
-			if (runq_better(p->p_priority + 4))
-				ci->ci_want_resched = 1;
-			else
-				p->p_slice = QUANTUM;
-		}
-	}
-	if (p == ci->ci_idleproc)
+		done = update_curr(p, nsecuptime());
+		if (p->p_onrq && bore_score(p) != p->p_bscore)
+			reweight(p, calc_weight(p));
+		/*
+		 * Run to parity: the thread keeps the CPU until its request
+		 * is done, then the earliest eligible deadline wins.
+		 */
+		if (done && nrunq && (q = runq_pick()) != NULL &&
+		    eligible(q) && (!eligible(p) ||
+		    before(q->p_deadline, p->p_deadline)))
+			ci->ci_want_resched = 1;
+	} else if (p == ci->ci_idleproc)
 		ci->ci_idle_ticks++;
 
-	if (ci->ci_cpuid != 0)
-		return;
-	/* sleep timeouts */
-	spin_lock(&sched_lock);
-	for (q = TAILQ_FIRST(&sleepq); q; q = nq) {
-		nq = TAILQ_NEXT(q, p_runq);
-		if (q->p_sleepend && q->p_sleepend <= ticks) {
-			q->p_slptimeo = 1;
-			wake(q);	/* a stopped sleeper stays stopped */
+	if (ci->ci_cpuid == 0) {
+		/* sleep timeouts */
+		for (q = TAILQ_FIRST(&sleepq); q; q = nq) {
+			nq = TAILQ_NEXT(q, p_runq);
+			if (q->p_sleepend && q->p_sleepend <= ticks) {
+				q->p_slptimeo = 1;
+				wake(q);	/* a stopped sleeper stays stopped */
+			}
 		}
+		/* move vbase to V: keys stay small */
+		uint64_t V = avg_vruntime();
+		vsum -= (int64_t)(V - vbase) * vload;
+		vbase = V;
+		if (nrunq && ci->ci_curproc == ci->ci_idleproc)
+			ci->ci_want_resched = 1;
 	}
-	if (whichqs && ci->ci_curproc == ci->ci_idleproc)
-		ci->ci_want_resched = 1;
 	spin_unlock(&sched_lock);
 }
 
@@ -796,10 +1044,8 @@ wake(struct proc *p)
 {
 	TAILQ_REMOVE(&sleepq, p, p_runq);
 	p->p_wchan = NULL;
-	if (p->p_stat == SSLEEP) {
-		p->p_priority = SCHED_PWAKE;	/* until userret */
+	if (p->p_stat == SSLEEP)
 		sched_add(p);
-	}
 }
 
 /*
@@ -896,7 +1142,7 @@ sched_idle(void)
 	for (;;) {
 		intr_enable();
 		spin_lock(&sched_lock);
-		if (whichqs) {
+		if (nrunq) {
 			mi_switch();
 			spin_unlock(&sched_lock);
 			continue;
