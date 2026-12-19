@@ -18,33 +18,37 @@ crux is a general benchmark; nothing in it knows about unoq except that its boar
 kernel's `hz` and the BORE switch to print them. Kernel changes are judged by the same tests
 run on Linux, and by small C programs that isolate one path (examples below).
 
-## Current numbers (`crux unoq`, 2026-12-19)
+## Current numbers (`crux unoq`, 2026-12-19, after the fork change)
 
 ```
-[CPU]  ST score 131  MT score 430  speedup 3.28x  (4 threads)
-       LZ4 ST 903 MB/s  SHA-256 ST 101.6 MB/s  sort ST 11.42 M/s
-[MEM]  STREAM copy 4.79  scale 4.71  add 3.28  triad 3.08 GB/s
+[CPU]  ST score 131  MT score 428  speedup 3.27x  (4 threads)
+       LZ4 ST 906 MB/s  SHA-256 ST 101.5 MB/s  sort ST 11.43 M/s
+[MEM]  STREAM copy 4.82  scale 4.76  add 3.32  triad 3.13 GB/s
 [OS]   syscall (getppid)        276 ns
-       pipe round trip          p50    5.9 us  p99    7.2 us  max   10.5 us  (n=5000)
-       fork + wait              p50   5187 us  p99   5214 us  max   5544 us  (n=300)
-       fork + exec + wait       p50   5631 us  p99   5676 us  max   10.5 ms  (n=150)
-       page fault (anon)        1663 ns
-       mmap + munmap 64 KiB     4.1 us
-       file create/4K/unlink    p50   55.3 us  p99   63.6 us  max    249 us  (n=500)
+       pipe round trip          p50    5.7 us  p99    7.1 us  max   11.1 us  (n=5000)
+       fork + wait              p50    711 us  p99    724 us  max    806 us  (n=300)
+       fork + exec + wait       p50    872 us  p99    906 us  max   3693 us  (n=150)
+       page fault (anon)        1675 ns
+       mmap + munmap 64 KiB     3.3 us
+       file create/4K/unlink    p50   38.2 us  p99   46.4 us  max   2817 us  (n=500)
 [SCHED] 8 hogs; hz 1000, BORE on
-       wake late (2 ms), idle   p50    1.1 us  p99   1002 us  max   1002 us  (n=500)
-       wake late (2 ms), load   p50   1002 us  p99   1002 us  max   1004 us  (n=500)
-       pipe round trip, load    p50    7.5 us  p99    8.6 us  max    8.9 us  (n=500)
-       UI frame 6 ms / 16 ms    p50   6471 us  p99   6992 us  max   7001 us  (n=300)  missed 0
-       fairness min/max         0.989
+       wake late (2 ms), idle   p50    1.2 us  p99   1002 us  max   1003 us  (n=500)
+       wake late (2 ms), load   p50   1002 us  p99   1003 us  max   1004 us  (n=500)
+       pipe round trip, load    p50    8.1 us  p99   10.0 us  max   12.9 us  (n=500)
+       UI frame 6 ms / 16 ms    p50   6464 us  p99   6988 us  max   7004 us  (n=300)  missed 0
+       fairness min/max         0.997
        nice 10 vs 0 share       17%
 [I/O]  raw device               /dev/rsd0c
-       raw seq read             43.5 MB/s
-       raw seq read, hogs       43.4 MB/s
-       raw random 4K read       p50    262 us  p99    332 us  max   2493 us  (n=1000)
-       file write + fsync       19.3 MB/s  (/)
-       TCP to 10.0.0.1:5201     board->peer 40.0 MiB/s  peer->board 32.9 MiB/s
+       raw seq read             43.4 MB/s
+       raw seq read, hogs       43.3 MB/s
+       raw random 4K read       p50    263 us  p99    331 us  max   2406 us  (n=1000)
+       file write + fsync       13.6 MB/s  (/)
+       TCP to 10.0.0.1:5201     board->peer 38.6 MiB/s  peer->board 33.4 MiB/s
 ```
+
+crux's fork and fork+exec are slower than a small C program's because crux itself is a large
+process (fork costs per resident page, see below). File write + `fsync` varies between 13 and
+19 MB/s from run to run: that is the eMMC's own write speed.
 
 For scale, a laptop with an i5-1245U scores 1055 single-threaded and 3793 multi-threaded.
 
@@ -85,6 +89,29 @@ EEVDF with BORE's burst penalty, written from the papers (`sys/kern/kern_synch.c
 - Before the 4.4BSD scheduler the run queue was one FIFO with a 50 ms quantum (QEMU: 2 ms
   sleeper 68.6 ms late, pipe round trip 131 ms).
 
+## Kernel paths
+
+**fork.** `uvmspace_fork()` used to share each resident page with two `pmap_enter()` calls:
+two three-level table walks and a broadcast TLB invalidate with barriers per page, about
+0.8 us a page. It now walks the parent's last-level tables directly, write-protects and marks
+copy-on-write in place, copies the entries into the child, and flushes the parent's TLB once
+per table (512 pages). Unmapping and exit clear a table at a time and free the frames in
+batches after one flush, never before the TLB has forgotten them.
+
+| Measurement (board) | Before | After |
+|---|---|---|
+| fork + wait, small C process | 143 us | 43 us |
+| fork + wait, 384 MiB touched | 79.0 ms | 13.9 ms |
+| mmap + touch + munmap, 64 MiB | 25.1 ms | 20.4 ms |
+| crux unoq fork + wait (crux is a big process) | 5187 us | 711 us |
+
+The remaining ~140 ns a page is the page refcount and the two page-table entries, each a cache
+miss; Linux pays the same per page. fork + exec + wait of `/usr/bin/true` from a small C
+process: 126 us, p99 131 us.
+
+Tried and dropped: zeroing new pages with `dc zva` instead of memset made no measurable
+difference to the page fault (1030 vs 1067 ns), so it was not kept.
+
 ## eMMC
 
 - ADMA2 DMA: 43.5 MB/s sequential raw read (`dd` or `crux unoq`), the same with 8 CPU hogs
@@ -109,23 +136,22 @@ board's ANX7625 (no OCM firmware), see `known-issues.md`.
 
 ## Known slow paths
 
-What `crux unoq` shows is slow, worst first, and the plan for each.
+What `crux unoq` shows is slow, worst first.
 
-1. **fork.** 144 us for a small process, but about 0.8 us per resident page: 5.2 ms for crux,
-   79 ms with 384 MiB touched. `uvmspace_fork()` handles each page with two `pmap_enter()`
-   calls, each a table walk and a broadcast TLB invalidate with barriers, and the child's exit
-   frees page by page with another invalidate each. Linux does the same walk, but rewrites
-   the PTEs in place a table at a time and flushes once.
-2. **Page fault.** 1.66 us per anonymous page; most of it is zeroing the page with a generic
-   memset and the table walks.
-3. **Raw random 4K reads.** 262 us median; not yet compared with the eMMC's own command latency.
+1. **eMMC bus speed.** 43.5 MB/s sequential read is close to the 52 MB/s ceiling of the 52 MHz
+   single-data-rate bus the firmware leaves the card in. The driver does not switch modes;
+   DDR52 would double the ceiling and HS200 quadruple it. The unmerged `DEVIN-emmc` branch has
+   an untested `emmc=hs200/ddr52/hs` switch.
+2. **Page fault.** 1.0-1.7 us per anonymous page (exception, map lookup, table walks,
+   zeroing); about what Linux takes on an A53.
+3. **Raw random 4K reads.** 263 us median at queue depth 1; likely the card's own latency.
 
 Isolating one path: this C program (built with `tools/xcc`) is how the fork cost was pinned
-down:
+down (79 ms before the fork change, 13.9 ms after):
 
 ```c
 size_t l = 384 << 20;
 char *p = mmap(0, l, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 memset(p, 1, l);
-/* time fork() + child _exit(0) + waitpid(): 79 ms here, 143 us without p */
+/* time fork() + child _exit(0) + waitpid() */
 ```

@@ -83,7 +83,7 @@ Measured on the board unless it says QEMU.
 
 **Performance** (CPU, memory, kernel paths, scheduler, eMMC, USB link, with before/after
 numbers for each optimisation) is in **[docs/performance.md](docs/performance.md)**. In short, on
-the board: syscall 276 ns, pipe round trip 6 us, a 2 ms sleeper wakes 1 ms late under full load,
+the board: syscall 276 ns, pipe round trip 6 us, fork 43 us, a 2 ms sleeper wakes 1 ms late under full load,
 eMMC 43.5 MB/s raw read, USB NCM 33-40 MiB/s.
 
 ## When to use something else
