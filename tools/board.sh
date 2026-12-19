@@ -7,7 +7,8 @@
 #                       comes up
 #   board.sh try        kernel only: put efiboot.efi on the board as a
 #                       one-time try boot, reboot, report what came up
-#                       (promote with "board.sh promote")
+#                       (promote with "board.sh promote"; TRYOPTS="..."
+#                       boots it once with those options instead)
 #   board.sh promote    make the running try kernel the known-good one
 #   board.sh reboot     reboot and wait for the console
 #   board.sh esp-setup  one-time: our loader as the default boot entry
@@ -21,7 +22,7 @@ P=${PROFILE:-base}; O=obj/$P; mkdir -p $O
 
 CON=tools/con.py
 ESPDEV=/dev/sd0i
-BOOTOPTS="msgbuf=0xb8000000,0x100000 panic=reboot emmc=rw root=sd0a qcuart qcrpm"
+BOOTOPTS="${BOOTOPTS:-msgbuf=0xb8000000,0x100000 panic=reboot emmc=rw root=sd0a qcuart qcrpm}"
 
 # Wait for our shell; answer a crash-dump reset (the watchdog-bite reset
 # lands in Qualcomm's dump mode, which needs the host to continue).
@@ -71,8 +72,16 @@ upgrade() {
 try_kernel() {
 	make -s PROFILE=$P
 	$CON put $O/efiboot.efi /tmp/unoq.efi
+	# TRYOPTS: boot options for this one try boot (the flag names the
+	# image and its command line); empty keeps the boot entry's options
+	if [ -n "$TRYOPTS" ]; then
+		printf '\\EFI\\unoq\\unoq.efi\n%s\n' "$TRYOPTS" > $O/try
+	else
+		: > $O/try
+	fi
+	$CON put $O/try /tmp/try
 	$CON sh "set -e; mcopy -o -i $ESPDEV /tmp/unoq.efi ::/EFI/unoq/unoq.efi
-	: > /tmp/try; mcopy -o -i $ESPDEV /tmp/try ::/EFI/unoq/try; sync" 300
+	mcopy -o -i $ESPDEV /tmp/try ::/EFI/unoq/try; sync" 300
 	con_reboot
 	echo "board: running $($CON sh 'uname -v' | tr -d '\r')"
 }

@@ -70,7 +70,7 @@ Measured on the board unless it says QEMU.
 | Area | QEMU | Board |
 |---|---|---|
 | Boot, SMP (4 CPUs), threads | yes | yes |
-| eMMC (ADMA2 DMA, PIO fallback), FFS root and `/home` | yes | yes (DMA 43.5 MB/s, PIO 6.4 MB/s raw read) |
+| eMMC (ADMA2 DMA, PIO fallback), FFS root and `/home` | yes | yes (HS400, DMA 240 MB/s raw read) |
 | pty, FIFO, SysV IPC, fd passing, kqueue, tmux | yes | yes |
 | Swap (anonymous pages, `swapctl(2)` in OpenBSD's ABI) | yes | yes |
 | TCP/UDP, DHCP, resolvd, tcpdump | yes (`vio0`) | yes, over `ecm0` (USB CDC-NCM) |
@@ -84,7 +84,7 @@ Measured on the board unless it says QEMU.
 **Performance** (CPU, memory, kernel paths, scheduler, eMMC, USB link, with before/after
 numbers for each optimisation) is in **[docs/performance.md](docs/performance.md)**. In short, on
 the board: syscall 276 ns, pipe round trip 6 us, fork 43 us, a 2 ms sleeper wakes 1 ms late under full load,
-eMMC 43.5 MB/s raw read, USB NCM 33-40 MiB/s.
+eMMC 240 MB/s raw read (HS400), USB NCM 33-40 MiB/s.
 
 ## When to use something else
 

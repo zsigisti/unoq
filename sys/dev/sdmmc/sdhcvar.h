@@ -10,11 +10,19 @@ struct sdhc {
 	char		name[16];
 	vaddr_t		base;
 
-	/* boot options (emmc=rw,pio,verify) */
+	/* boot options (emmc=rw,pio,verify,keep,ddr52,hs200) */
 	int		writable;
 	int		opt_pio;	/* never try DMA */
 	int		opt_verify;	/* read back every DMA write */
 	int		opt_failcheck;	/* test: make the self-check fail */
+	int		opt_speed;	/* fastest bus mode to try */
+#define	SPEED_KEEP	0	/* the firmware's (HS, 8-bit SDR) */
+#define	SPEED_DDR52	1
+#define	SPEED_HS200	2
+#define	SPEED_HS400	3
+	int		sdcc;		/* 1 or 2: which Qualcomm SDCC */
+	/* front end: move the bus to the fastest mode up to opt_speed */
+	void		(*bus_speed)(struct sdhc *, const uint8_t *ext);
 
 	/* DMA state */
 	int		dma;		/* transfers use DMA now */
@@ -56,5 +64,8 @@ struct sdhc {
 void	sdhc_parse_opts(struct sdhc *);
 int	sdhc_cmd(struct sdhc *, int idx, uint32_t arg, int flags,
 	    uint32_t *resp);
+int	sdhc_read_block(struct sdhc *, int cmd, uint32_t arg, void *buf,
+	    int len);
 int	sdhc_attach_common(struct sdhc *);
+void	sdhc_msm_bus_speed(struct sdhc *, const uint8_t *ext);
 #endif

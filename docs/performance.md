@@ -39,8 +39,8 @@ run on Linux, and by small C programs that isolate one path (examples below).
        fairness min/max         0.997
        nice 10 vs 0 share       17%
 [I/O]  raw device               /dev/rsd0c
-       raw seq read             43.4 MB/s
-       raw seq read, hogs       43.3 MB/s
+       raw seq read             43.4 MB/s     (239.6 since HS400, see eMMC)
+       raw seq read, hogs       43.3 MB/s     (210.4)
        raw random 4K read       p50    263 us  p99    331 us  max   2406 us  (n=1000)
        file write + fsync       13.6 MB/s  (/)
        TCP to 10.0.0.1:5201     board->peer 38.6 MiB/s  peer->board 33.4 MiB/s
@@ -114,11 +114,36 @@ difference to the page fault (1030 vs 1067 ns), so it was not kept.
 
 ## eMMC
 
-- ADMA2 DMA: 43.5 MB/s sequential raw read (`dd` or `crux unoq`), the same with 8 CPU hogs
-  running; PIO fallback 6.4 MB/s. Random 4K reads: 262 us median, 332 us p99.
-- Long waits sleep on the controller interrupt with the giant lock dropped (`sys/dev/sdmmc/sdhc.c`),
-  so a disk transfer no longer holds a CPU or the kernel.
-- File write + `fsync` on the FFS root: 19.3 MB/s.
+The driver moves the card from the firmware's bus mode (high speed, 8-bit SDR, 48 MHz) to
+**HS400**: 192 MHz, double data rate, 8-bit (`sys/dev/sdmmc/sdhc_msm_speed.c`). The card side
+is the JEDEC eMMC 5.1 sequence. The host side follows Qualcomm's sdhci-msm protocol:
+- the clock comes from GCC, with the SDHCI divider at 0
+- 1.8 V signalling, with the power-control event acknowledged
+- CMD21 tuning of the DLL output phase (16 phases; the boot log shows which passed)
+- HS400 DDR DLL calibration
+
+If a mode fails, the driver falls back HS400 → HS200 → DDR52 → the firmware's mode. A mode
+counts only when CMD13 reports the card in transfer state with no switch error and EXT_CSD
+reads back identical at the new speed.
+
+| Raw read (board) | Firmware HS 48 MHz | HS400 192 MHz |
+|---|---|---|
+| sequential, `crux unoq` | 43.5 MB/s | 239.6 MB/s |
+| sequential, 8 CPU hogs | 43.3 MB/s | 210.4 MB/s |
+| sequential, `dd bs=1m` 512 MiB | 43.6 MB/s | 188 MB/s |
+| random 4K p50 / p99 | 263 / 331 us | 178 / 215 us |
+| file write + `fsync` | 13.6-19.3 MB/s | 24.6 MB/s |
+
+Checks done: the first 470 MiB of the disk hash the same read at HS400 and at the firmware's
+HS (sha256). On top of that, at HS400:
+- the 64-write DMA self-check passes
+- swaptest writes 1.8 GiB of pages to swap and reads them back intact
+- `fsck -n` of `/home` is clean
+
+Boot options: `emmc=hs200` or `emmc=ddr52` caps the mode, and `emmc=keep` leaves the
+firmware's mode. The PIO fallback (no DMA) is 6.4 MB/s at the firmware's clock. Long waits
+sleep on the controller interrupt with the giant lock dropped, so a transfer does not hold a
+CPU or the kernel.
 
 ## USB networking
 
@@ -138,13 +163,11 @@ board's ANX7625 (no OCM firmware), see `known-issues.md`.
 
 What `crux unoq` shows is slow, worst first.
 
-1. **eMMC bus speed.** 43.5 MB/s sequential read is close to the 52 MB/s ceiling of the 52 MHz
-   single-data-rate bus the firmware leaves the card in. The driver does not switch modes;
-   DDR52 would double the ceiling and HS200 quadruple it. The unmerged `DEVIN-emmc` branch has
-   an untested `emmc=hs200/ddr52/hs` switch.
-2. **Page fault.** 1.0-1.7 us per anonymous page (exception, map lookup, table walks,
+1. **Page fault.** 1.0-1.7 us per anonymous page (exception, map lookup, table walks,
    zeroing); about what Linux takes on an A53.
-3. **Raw random 4K reads.** 263 us median at queue depth 1; likely the card's own latency.
+2. **eMMC writes.** 24.6 MB/s write + `fsync` at HS400 is the card's programming speed, not
+   the bus; random 4K reads (178 us at queue depth 1) are the card's own latency too. Command
+   queueing (CQE, which the device tree allows) would overlap requests.
 
 Isolating one path: this C program (built with `tools/xcc`) is how the fork cost was pinned
 down (79 ms before the fork change, 13.9 ms after):
