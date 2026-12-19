@@ -7,7 +7,8 @@
 #include <dev/ofw/fdt.h>
 #include <dev/ofw/openfirm.h>
 
-int		hz = 100;
+int		hz = 1000;		/* as Linux desktop/low-latency kernels */
+int		tick_nsec = 1000000;	/* ns per tick, set from hz */
 volatile uint64_t ticks;
 static uint64_t	freq, interval;
 static int	timer_irq = 27;
@@ -117,6 +118,7 @@ agtimer_init(void)
 			timer_irq = irq;
 	}
 	interval = freq / hz;
+	tick_nsec = 1000000000 / hz;
 	last_tick_cnt = READ_SPECIALREG(cntvct_el0);
 	intr_establish(timer_irq, IST_LEVEL, agtimer_intr, NULL, "clock");
 	arm_next();

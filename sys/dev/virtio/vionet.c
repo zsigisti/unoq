@@ -244,7 +244,7 @@ vionet_rxtmo(void *arg)
 	struct vionet_softc *sc = arg;
 	struct ifnet *ifp = &sc->sc_ac.ac_if;
 
-	timeout_add(&sc->sc_rxto, 1);
+	timeout_add_msec(&sc->sc_rxto, 10);
 	if (ifp->if_flags & IFF_RUNNING)
 		vionet_rxeof(sc);
 }
@@ -463,7 +463,7 @@ vionet_attach(struct device *self, struct fdt_attach_args *fa)
 		printf("vionet: no interrupt\n");
 		return -1;
 	}
-	timeout_add(&sc->sc_rxto, 1);
+	timeout_add_msec(&sc->sc_rxto, 10);
 	printf("%s at %#llx: virtio network device, address %s\n",
 	    ifp->if_xname, (unsigned long long)reg.addr,
 	    ether_sprintf(sc->sc_ac.ac_enaddr));

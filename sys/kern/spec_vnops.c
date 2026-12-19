@@ -135,7 +135,7 @@ spec_polltick(void *arg)
 	if (klist_empty(&spec_pollklist))
 		return;
 	knote(&spec_pollklist, 0);
-	timeout_add(&spec_polltmo, 1);
+	timeout_add_msec(&spec_polltmo, 10);
 }
 
 static void
@@ -203,7 +203,7 @@ spec_kqfilter(struct vnode *vp, struct knote *kn)
 		spec_polltmo_init = 1;
 	}
 	if (!timeout_pending(&spec_polltmo))
-		timeout_add(&spec_polltmo, 1);
+		timeout_add_msec(&spec_polltmo, 10);
 	return 0;
 }
 

@@ -27,14 +27,16 @@
  *    hogs give way to threads that run briefly and sleep (a shell, an
  *    editor, a compositor) without anyone setting nice.  Bursts are
  *    smoothed over sleeps and inherited by children.  Boot option
- *    `nobore` turns it off (plain EEVDF); so does sysctl kern.sched_bore=0.
+ *    `nobore` turns it off (plain EEVDF); so does sysctl kern.1002=0
+ *    (KERN_SCHED_BORE; `schedtest -B 0`).  Scores change at the next
+ *    tick or wakeup.
  *
  * The kernel is not preemptive: a running thread gives up the CPU only
  * by sleeping, or at userret() when a better thread is waiting (its
  * request ran out at a clock tick, or a wakeup preempted it).  A CPU is
  * asked to reschedule by an IPI, which takes effect at its next return
- * to user mode.  The clock tick is 10 ms, so a slice is enforced to the
- * tick; deadlines still order threads by their slice.
+ * to user mode.  The clock ticks at 1000 Hz (1 ms), so a 3 ms slice is
+ * enforced to within a tick.
  * sched_lock is held across cpu_switchto() and released by whichever
  * thread runs next (see sched_trampoline_unlock for new threads).
  */
@@ -64,7 +66,7 @@ int			nowake;		/* tsleep ident nobody wakes: a pure sleep */
 static TAILQ_HEAD(prochead, proc) runq = TAILQ_HEAD_INITIALIZER(runq);
 static volatile int	nrunq;		/* threads on runq (not running) */
 static TAILQ_HEAD(, proc) sleepq = TAILQ_HEAD_INITIALIZER(sleepq);
-int			sched_bore = 1;	/* kern.sched_bore */
+int			sched_bore = 1;	/* kern.1002 (KERN_SCHED_BORE) */
 
 /* ---- giant lock ---- */
 
