@@ -278,15 +278,23 @@ uvm_page_nfree(void)
 /*
  * Allocate a page, waiting for the pagedaemon to make room when swap
  * is on.  Without swap this is the plain allocator (0 = out of memory).
+ *
+ * With swap, waits as long as memory keeps coming back (pages going
+ * out to swap, or frees from exits and munmaps) and gives up only after
+ * ~10 s without any: swap full or the disk gone.  A fixed limit made
+ * user faults fail (SIGSEGV) whenever swap I/O was merely slow.
  */
 paddr_t
 uvm_page_alloc_wait(int flags)
 {
 	extern int pagedaemon_chan, uvm_freewait;
 	extern size_t swap_lowat;
+	extern uint64_t swap_pageouts;
+	uint64_t outs = swap_pageouts;
+	size_t lastfree = nfree;
 	paddr_t pa;
 
-	for (int tries = 0; tries < 100; tries++) {
+	for (int idle = 0; idle < 100; idle++) {
 		if (uvm_swap_enabled() && nfree < swap_lowat)
 			wakeup(&pagedaemon_chan);
 		/* keep a reserve for the kernel's own mallocs (swap I/O) */
@@ -297,6 +305,11 @@ uvm_page_alloc_wait(int flags)
 				return 0;
 		}
 		tsleep(&uvm_freewait, 0, "pgwait", hz / 10);
+		if (swap_pageouts != outs || nfree > lastfree) {
+			outs = swap_pageouts;
+			idle = 0;
+		}
+		lastfree = nfree;
 	}
 	return 0;
 }
