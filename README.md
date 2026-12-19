@@ -8,7 +8,7 @@
   <img alt="Board" src="https://img.shields.io/badge/board-Arduino%20UNO%20Q%20(QRB2210)-informational">
   <img alt="Arch" src="https://img.shields.io/badge/arch-arm64%20%C3%97%204-informational">
   <img alt="Status" src="https://img.shields.io/badge/status-work%20in%20progress-yellow">
-  <img alt="License: none yet" src="https://img.shields.io/badge/license-none%20yet-lightgrey">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue">
   <img alt="AI-generated" src="https://img.shields.io/badge/AI--generated-Claude%20%2B%20Devin-orange">
 </p>
 
@@ -146,5 +146,7 @@ this repo is kept current. Board-specific traps are in the "board" page there.
 
 ## License
 
-No license has been chosen yet. Third-party code under `contrib/` keeps its own licenses
-(OpenBSD's per-file BSD-style licenses, GNU mtools under GPL).
+MIT for unoq's own code, see [LICENSE](LICENSE). Third-party code keeps its own license:
+`contrib/` (OpenBSD's per-file BSD-style licenses, GNU mtools under GPL), files imported
+from OpenBSD that carry their own header, and the ANX7625 vendor firmware in
+`sys/dev/qcom/anx7625_ocm_mi2.c`, which is not covered.
