@@ -5,6 +5,7 @@
  *   kmemstat        pages, malloc totals, buckets, buffer cache, pools
  *   kmemstat -s     ... plus every malloc call site with live objects
  *   kmemstat -a     ... plus call sites whose objects are all freed
+ *   kmemstat -d     write and drop the buffer cache first (root)
  *
  * Site addresses are kernel text; on the build host
  * tools/kmemsym.sh <saved output> names them from kernel.elf.
@@ -20,6 +21,7 @@
 #define KERN_UNOQ_MEMSTAT	200	/* sys/sys/memstat.h */
 #define MEMSTAT_SITES		0x1
 #define MEMSTAT_ALLSITES	0x2
+#define MEMSTAT_DRAIN		0x4
 
 int
 main(int argc, char *argv[])
@@ -29,16 +31,19 @@ main(int argc, char *argv[])
 	char *buf = NULL;
 	int ch;
 
-	while ((ch = getopt(argc, argv, "as")) != -1) {
+	while ((ch = getopt(argc, argv, "ads")) != -1) {
 		switch (ch) {
 		case 'a':
 			mib[2] |= MEMSTAT_SITES | MEMSTAT_ALLSITES;
+			break;
+		case 'd':
+			mib[2] |= MEMSTAT_DRAIN;
 			break;
 		case 's':
 			mib[2] |= MEMSTAT_SITES;
 			break;
 		default:
-			fprintf(stderr, "usage: kmemstat [-as]\n");
+			fprintf(stderr, "usage: kmemstat [-ads]\n");
 			return 1;
 		}
 	}

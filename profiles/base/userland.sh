@@ -15,4 +15,4 @@ UBIN="login su w mg top tput basename cmp compress cut diff dirname du env false
     nice printf readlink sed seq sort stat tail tee time touch tr true
     uname uniq uudecode uuencode wc which xargs yes
     ipcs ipcrm script tmux netstat nc"
-EXTRAS="less vi hassh64 emmcctl glockstat kmemstat mtools locale thrtest ipctests nettests kqtest ktrace pttest dynlink swaptest glocktest flocktest fcntltest sigiotest memtest rawtest linux"
+EXTRAS="less vi hassh64 emmcctl glockstat kmemstat mtools locale thrtest ipctests nettests kqtest ktrace pttest dynlink swaptest glocktest flocktest fcntltest sigiotest memtest rawtest linux leaksoak"

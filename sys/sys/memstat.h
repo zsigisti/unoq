@@ -8,6 +8,8 @@
 
 #define MEMSTAT_SITES		0x1	/* malloc call sites with live objects */
 #define MEMSTAT_ALLSITES	0x2	/* ... and those with none left */
+#define MEMSTAT_DRAIN		0x4	/* root: write and drop the buffer
+					   cache first (leak soaks) */
 
 #ifdef _KERNEL
 #include <sys/types.h>

@@ -366,6 +366,36 @@ syncer_start(void)
 	kthread_create(syncer, NULL, "syncer");
 }
 
+/*
+ * Write all delayed writes, then free every idle clean buffer: the cache
+ * starts empty again.  For leak hunting (kern.memstat MEMSTAT_DRAIN), so
+ * that a soak can tell the cache filling up from memory that is really
+ * gone.  Only buffers on the free list (not B_BUSY) are touched; a
+ * thread waiting for a busy buffer looks it up again after waking.
+ * Returns the number freed.
+ */
+int
+buf_drain(void)
+{
+	struct buf *bp, *nbp;
+	int n = 0;
+
+	bflush(NODEV);		/* may sleep; the list is walked after it */
+	for (bp = TAILQ_FIRST(&freelist); bp != NULL; bp = nbp) {
+		nbp = TAILQ_NEXT(bp, b_lru);
+		if (bp->b_flags & (B_BUSY | B_DELWRI))
+			continue;
+		TAILQ_REMOVE(&freelist, bp, b_lru);
+		bremhash(bp);
+		bufbytes -= bp->b_bufsize;
+		nbufs--;
+		free(bp->b_data, M_DEVBUF, bp->b_bufsize);
+		free(bp, M_DEVBUF, sizeof(*bp));
+		n++;
+	}
+	return n;
+}
+
 size_t
 buf_stats(char *buf, size_t len)
 {
