@@ -369,5 +369,6 @@ syncer_start(void)
 size_t
 buf_stats(char *buf, size_t len)
 {
-	return snprintf(buf, len, "%d buffers, %d dirty\n", nbufs, ndirty);
+	return snprintf(buf, len, "bufcache bufs %d dirty %d bytes %zu\n",
+	    nbufs, ndirty, bufbytes);
 }
