@@ -92,6 +92,27 @@ sha256 checked on both ends; USB 2.0 high speed carries about 45-53 MiB/s of pay
 Reproduce it with `tests/net/ncm-bench.sh [MiB]` (a 10.0.0.1/24 address on the host
 interface is enough).
 
+**CPU and memory** (crux, a native `aarch64-unknown-openbsd` Rust build, 3 s x3 on the
+board). libc's mem/str functions are Arm Optimized Routines, and the kernel's
+copyin/copyout copy 32 bytes per loop:
+
+| Benchmark | OpenBSD generic libc | Arm Optimized Routines |
+|---|---|---|
+| LZ4, single thread | 310 MB/s | 912 MB/s |
+| Score, single thread | 101 | 126 |
+| Score, 4 threads | 352 | 415 |
+
+For scale: a laptop i5-1245U scores 1055 single-threaded and 3793 multi-threaded.
+
+**Scheduling** (`tests/sched/schedtest`, QEMU, 4 vCPUs, 8 CPU hogs running; FIFO run queue
+before, 4.4BSD-style priority scheduler after):
+
+| Measurement | FIFO | Priority scheduler |
+|---|---|---|
+| 2 ms sleeper, lateness median / p99 | 68.6 / 102 ms | 8.0 / 8.3 ms |
+| Pipe round trip, median | 131 ms | 124 us |
+| CPU share, nice 10 vs nice 0 | 50% | 32% |
+
 ## When to use something else
 
 - **A server you can log into.** There is no sshd yet; you manage the board over the USB
