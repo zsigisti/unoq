@@ -2,6 +2,13 @@
  * Kernel malloc: power-of-two buckets (32 B .. 2 KiB) carved from pages,
  * larger requests straight from the buddy allocator.  A 16-byte header
  * records the size class so free() does not need the caller's size.
+ *
+ * Accounting for leak hunting (kmemstat(8), docs/leak-audit.md): every
+ * allocation is charged to its call site (the return address into the
+ * caller of malloc/mallocarray), kept in a small open-addressed table;
+ * the header holds the site's index so free() can uncharge it.  Bucket
+ * pages are never given back to the page allocator, so "carved" is a
+ * high-water mark, not a leak.
  */
 #include <sys/systm.h>
 #include <sys/malloc.h>
@@ -18,7 +25,7 @@
 struct hdr {
 	uint32_t	magic;
 	uint16_t	shift;		/* bucket, or 0x100+order for pages */
-	uint16_t	pad;
+	uint16_t	site;		/* index into sites[] */
 	uint64_t	size;
 };
 
@@ -26,7 +33,59 @@ struct freeobj { struct freeobj *next; };
 
 static struct freeobj	*bucket[MAXSHIFT + 1];
 static struct spinlock	 mlock;
-static size_t		 inuse;
+static size_t		 inuse;		/* bucket bytes handed out */
+static size_t		 carved[MAXSHIFT + 1];	/* pages cut into buckets */
+static size_t		 nfreeobj[MAXSHIFT + 1];	/* objects on bucket[] */
+static size_t		 large_bytes, large_count;	/* page-sized ones */
+
+#define NSITES		1024		/* power of two; 0 = table full */
+static struct malloc_site sites[NSITES];
+static unsigned		 nsites_used;
+
+/* find or add the site for return address ra; mlock held */
+static unsigned
+site_index(uintptr_t ra)
+{
+	unsigned i = (unsigned)((ra >> 2) * 0x9E3779B1u) & (NSITES - 1);
+
+	for (unsigned n = 0; n < NSITES; n++, i = (i + 1) & (NSITES - 1)) {
+		if (i == 0)
+			continue;	/* slot 0 is the overflow bin */
+		if (sites[i].ms_ra == ra)
+			return i;
+		if (sites[i].ms_ra == 0) {
+			if (nsites_used >= NSITES * 3 / 4)
+				break;
+			sites[i].ms_ra = ra;
+			nsites_used++;
+			return i;
+		}
+	}
+	return 0;
+}
+
+static void
+site_charge(struct hdr *h, uintptr_t ra, size_t bytes)
+{
+	unsigned i = site_index(ra);
+	struct malloc_site *ms = &sites[i];
+
+	h->site = (uint16_t)i;
+	ms->ms_count++;
+	ms->ms_bytes += bytes;
+	ms->ms_calls++;
+	if (ms->ms_count > ms->ms_peak)
+		ms->ms_peak = ms->ms_count;
+}
+
+static void
+site_uncharge(struct hdr *h, size_t bytes)
+{
+	struct malloc_site *ms = &sites[h->site < NSITES ? h->site : 0];
+
+	ms->ms_count--;
+	ms->ms_bytes -= bytes;
+}
 extern int uvm_freewait;	/* woken when pages may be free again */
 
 /*
@@ -58,12 +117,20 @@ order_for(size_t n)
 	return o;
 }
 
+static void *malloc_site(size_t, int, uintptr_t);
+
 void *
 malloc(size_t size, int type, int flags)
 {
+	(void)type;
+	return malloc_site(size, flags, (uintptr_t)__builtin_return_address(0));
+}
+
+static void *
+malloc_site(size_t size, int flags, uintptr_t ra)
+{
 	size_t need = size + HDR;
 	struct hdr *h;
-	(void)type;
 
 	if (need <= (1U << MAXSHIFT)) {
 		int s = MINSHIFT;
@@ -92,13 +159,17 @@ malloc(size_t size, int type, int flags)
 				struct freeobj *f = (struct freeobj *)(pg + o);
 				f->next = bucket[s];
 				bucket[s] = f;
+				nfreeobj[s]++;
 			}
+			carved[s]++;
 		}
 		h = (struct hdr *)bucket[s];
 		bucket[s] = bucket[s]->next;
+		nfreeobj[s]--;
 		inuse += 1U << s;
-		spin_unlock(&mlock);
 		h->shift = (uint16_t)s;
+		site_charge(h, ra, 1U << s);
+		spin_unlock(&mlock);
 	} else {
 		int o = order_for(need);
 		paddr_t pa = kmem_pages(o, flags);
@@ -109,6 +180,11 @@ malloc(size_t size, int type, int flags)
 		}
 		h = (struct hdr *)PHYS_TO_DMAP(pa);
 		h->shift = (uint16_t)(0x100 + o);
+		spin_lock(&mlock);
+		large_bytes += PAGE_SIZE << o;
+		large_count++;
+		site_charge(h, ra, PAGE_SIZE << o);
+		spin_unlock(&mlock);
 	}
 	h->magic = MAGIC;
 	h->size = size;
@@ -120,9 +196,11 @@ malloc(size_t size, int type, int flags)
 void *
 mallocarray(size_t n, size_t sz, int type, int flags)
 {
+	(void)type;
 	if (sz && n > ((size_t)-1) / sz)
 		panic("mallocarray overflow");
-	return malloc(n * sz, type, flags);
+	return malloc_site(n * sz, flags,
+	    (uintptr_t)__builtin_return_address(0));
 }
 
 void
@@ -139,15 +217,24 @@ free(void *p, int type, size_t size)
 		panic("free: bad pointer %p", p);
 	h->magic = 0;
 	if (h->shift >= 0x100) {
-		uvm_pages_free(DMAP_TO_PHYS((vaddr_t)h), h->shift - 0x100);
+		int o = h->shift - 0x100;
+
+		spin_lock(&mlock);
+		large_bytes -= PAGE_SIZE << o;
+		large_count--;
+		site_uncharge(h, PAGE_SIZE << o);
+		spin_unlock(&mlock);
+		uvm_pages_free(DMAP_TO_PHYS((vaddr_t)h), o);
 		return;
 	}
 	spin_lock(&mlock);
-	inuse -= 1U << h->shift;
-	struct freeobj *f = (struct freeobj *)h;
 	int s = h->shift;
+	inuse -= 1U << s;
+	site_uncharge(h, 1U << s);
+	struct freeobj *f = (struct freeobj *)h;
 	f->next = bucket[s];
 	bucket[s] = f;
+	nfreeobj[s]++;
 	spin_unlock(&mlock);
 }
 
@@ -155,4 +242,43 @@ size_t
 malloc_inuse(void)
 {
 	return inuse;
+}
+
+/* totals for kmemstat; consistent snapshot under mlock */
+void
+malloc_stats(struct malloc_stats *st)
+{
+	spin_lock(&mlock);
+	st->mst_inuse = inuse;
+	st->mst_large_bytes = large_bytes;
+	st->mst_large_count = large_count;
+	st->mst_nsites = nsites_used;
+	for (int s = MINSHIFT; s <= MAXSHIFT; s++) {
+		st->mst_bucket[s - MINSHIFT].mb_size = 1U << s;
+		st->mst_bucket[s - MINSHIFT].mb_pages = carved[s];
+		st->mst_bucket[s - MINSHIFT].mb_free = nfreeobj[s];
+	}
+	spin_unlock(&mlock);
+}
+
+/*
+ * Copy up to max sites with live allocations (or any calls when all is
+ * set) into out; returns how many were copied.  Index 0 is the bin for
+ * call sites that did not fit the table (ms_ra 0).
+ */
+int
+malloc_sites(struct malloc_site *out, int max, int all)
+{
+	int n = 0;
+
+	spin_lock(&mlock);
+	for (int i = 0; i < NSITES && n < max; i++) {
+		if (sites[i].ms_calls == 0)
+			continue;
+		if (!all && sites[i].ms_count == 0)
+			continue;
+		out[n++] = sites[i];
+	}
+	spin_unlock(&mlock);
+	return n;
 }

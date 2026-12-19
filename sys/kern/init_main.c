@@ -336,6 +336,10 @@ main(void)
 		gpio_mknodes();
 	}
 	syncer_start();
+	{
+		extern void memstat_start(void);
+		memstat_start();	/* boot option memstat=<secs> */
+	}
 	if (cmdline_get("selftest")) {
 		extern void selftest_start(void);
 		selftest_start();
