@@ -19,8 +19,16 @@ cpu_switchto(struct proc *old, struct proc *new)
 {
 	struct cpu_info *ci = curcpu();
 
-	if (old && !(old->p_flag & P_SYSTEM))
+	if (old && !(old->p_flag & P_SYSTEM)) {
 		fpu_save(&old->p_pcb.pcb_fp);
+		/*
+		 * User code may set its thread pointer itself (Linux libcs
+		 * do "msr tpidr_el0" directly; OpenBSD's goes through
+		 * __set_tcb): keep the live value, or the next switch back
+		 * would restore a stale one and lose the thread's TLS.
+		 */
+		old->p_tcb = READ_SPECIALREG(tpidr_el0);
+	}
 	ci->ci_curproc = new;
 	new->p_stat = SONPROC;
 	new->p_cpu = ci->ci_cpuid;

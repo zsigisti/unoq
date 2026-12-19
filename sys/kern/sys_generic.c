@@ -464,7 +464,7 @@ pollsleep(uint64_t deadline)
 	return err == EWOULDBLOCK ? 0 : err;
 }
 
-static int
+int
 dopoll(struct proc *p, struct pollfd *upfd, u_int nfds, uint64_t deadline,
     int nowait, const sigset_t *umask, register_t *retval)
 {
