@@ -10,6 +10,8 @@
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/lock.h>
+#include <sys/malloc.h>
+#include <sys/glockstat.h>
 #include <machine/cpu.h>
 #include <machine/cpufunc.h>
 #include <machine/intr.h>
@@ -79,21 +81,235 @@ biglock_watch(void)
 	}
 }
 
+/*
+ * Statistics (sys/glockstat.h, sysctl kern.1000).  Always on: every
+ * field is written only by the lock holder, so they cost two counter
+ * reads and a few stores per outermost hold, no atomics.
+ */
+static struct glockstat	gls;
+static uint64_t		gls_t0;		/* counter when the hold began */
+static uint64_t		gls_top_min;	/* smallest gt_max in a full table */
+static int		gls_top_full;
+
+extern const int nsysent;
+extern const char *const syscallnames[];
+static const char *const gls_kind[] = {
+	"?", "kthread", "fault", "user", "boot", "linux"
+};
+
+static inline uint64_t
+gls_now(void)
+{
+	return READ_SPECIALREG(cntvct_el0);
+}
+
+static int
+gls_site(struct proc *p)
+{
+	if (p == NULL || p == curcpu()->ci_idleproc)
+		return GLS_SITE_BOOT;
+	if (p->p_flag & P_SYSTEM)
+		return GLS_SITE_KTHREAD;
+	if (p->p_glsite > 0)
+		return p->p_glsite - 1;
+	if (p->p_glsite == P_GLSITE_FAULT)
+		return GLS_SITE_FAULT;
+	if (p->p_glsite == P_GLSITE_LINUX)
+		return GLS_SITE_LINUX;
+	return GLS_SITE_USER;
+}
+
+/* a hold longer than the shortest one in the table: keep it */
+static void
+gls_top_update(uint64_t hold)
+{
+	struct proc *p = curproc;
+	int site = gls_site(p), tid = p ? p->p_tid : -1, slot = -1;
+	struct glockstat_top *t;
+
+	/* syscalls and faults are one site each; threads are their own */
+	for (int i = 0; i < GLS_NTOP; i++) {
+		t = &gls.gs_top[i];
+		if (t->gt_count == 0) {
+			if (slot < 0)
+				slot = i;
+			continue;
+		}
+		if (t->gt_site == site && (site >= 0 ||
+		    site == GLS_SITE_FAULT || site == GLS_SITE_LINUX ||
+		    t->gt_tid == tid)) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot < 0) {		/* full: replace the shortest */
+		slot = 0;
+		for (int i = 1; i < GLS_NTOP; i++)
+			if (gls.gs_top[i].gt_max < gls.gs_top[slot].gt_max)
+				slot = i;
+		gls.gs_top[slot].gt_max = 0;
+		gls.gs_top[slot].gt_count = 0;
+	}
+	t = &gls.gs_top[slot];
+	t->gt_count++;
+	t->gt_site = site;
+	t->gt_tid = tid;
+	if (hold > t->gt_max) {
+		t->gt_max = hold;
+		strlcpy(t->gt_what, site >= 0 && site < nsysent ?
+		    syscallnames[site] :
+		    gls_kind[site < 0 && -site < 6 ? -site : 0],
+		    sizeof(t->gt_what));
+		if (p && p->p_p)
+			strlcpy(t->gt_comm, p->p_p->ps_comm, sizeof(t->gt_comm));
+		else
+			strlcpy(t->gt_comm, "-", sizeof(t->gt_comm));
+	}
+	gls_top_full = 1;
+	gls_top_min = ~0ULL;
+	for (int i = 0; i < GLS_NTOP; i++) {
+		if (gls.gs_top[i].gt_count == 0)
+			gls_top_full = 0;
+		else if (gls.gs_top[i].gt_max < gls_top_min)
+			gls_top_min = gls.gs_top[i].gt_max;
+	}
+}
+
+/* the outermost hold ends; still holding the lock */
+static void
+gls_release(void)
+{
+	uint64_t hold = gls_now() - gls_t0;
+	int b = hold ? 63 - __builtin_clzll(hold) : 0;
+
+	gls.gs_hold += hold;
+	if (hold > gls.gs_hold_max)
+		gls.gs_hold_max = hold;
+	gls.gs_hist[b < GLS_NHIST ? b : GLS_NHIST - 1]++;
+	if (!gls_top_full || hold > gls_top_min)
+		gls_top_update(hold);
+}
+
+/* a syscall ran under the giant lock (caller holds it) */
+void
+glockstat_syscall_locked(void)
+{
+	gls.gs_sys_locked++;
+}
+
+/*
+ * Syscalls that ran without the giant lock: per CPU, a cache line
+ * each, so the lock-free path shares no written memory between CPUs.
+ */
+static struct {
+	uint64_t	n;
+} __attribute__((aligned(64))) gls_unlocked[MAXCPUS];
+static uint64_t	gls_unlocked_base[MAXCPUS];	/* at the last reset */
+
+void
+glockstat_syscall_unlocked(void)
+{
+	gls_unlocked[cpu_number()].n++;		/* interrupts can't touch it */
+}
+
+/* kern.1000: read the statistics; a write (root) resets them */
+int
+glockstat_sysctl(struct proc *p, void *uold, size_t *oldlenp, void *unew,
+    size_t newlen)
+{
+	struct glockstat *s;
+	uint64_t f = READ_SPECIALREG(cntfrq_el0);
+	int err = 0;
+
+	KASSERT(KERNEL_LOCKED());
+	if (unew != NULL && newlen > 0) {
+		if ((err = suser(p)) != 0)
+			return err;
+		memset(&gls, 0, sizeof(gls));
+		for (int i = 0; i < MAXCPUS; i++)
+			gls_unlocked_base[i] = gls_unlocked[i].n;
+		gls.gs_since = gls_now();
+		gls_top_full = 0;
+		gls_top_min = 0;
+	}
+	if (uold == NULL) {
+		*oldlenp = sizeof(*s);
+		return 0;
+	}
+	if (*oldlenp < sizeof(*s)) {
+		*oldlenp = sizeof(*s);
+		return ENOMEM;
+	}
+	/* snapshot under the lock, then copy out (which may fault) */
+	s = malloc(sizeof(*s), M_TEMP, M_WAITOK);
+	*s = gls;
+	s->gs_version = GLOCKSTAT_VERSION;
+	s->gs_ncpu = ncpus;
+	s->gs_freq = f;
+	s->gs_now = gls_now();
+	for (int i = 0; i < MAXCPUS; i++)	/* racy reads, fine for a count */
+		s->gs_sys_unlocked += __atomic_load_n(&gls_unlocked[i].n,
+		    __ATOMIC_RELAXED) - gls_unlocked_base[i];
+	err = copyout(s, uold, sizeof(*s));
+	free(s, M_TEMP, sizeof(*s));
+	*oldlenp = sizeof(*s);
+	return err;
+}
+
+/*
+ * The giant lock must not be taken in interrupt context: it is
+ * recursive per CPU, so a handler interrupting this CPU's holder would
+ * "get" it in the middle of the holder's update, and a holder on
+ * another CPU may be spinning for a mutex the handler's CPU holds.
+ * Report it (once, plus a count in kern.1000) rather than panic, so a
+ * board-only path shows up in the log instead of a reset.
+ */
+static void
+gls_intr_check(void *pc)
+{
+	static int reported;
+
+	if (__atomic_exchange_n(&reported, 1, __ATOMIC_RELAXED) == 0)
+		printf("glock: KERNEL_LOCK in interrupt context on cpu%d "
+		    "from %p\n", cpu_number(), pc);
+}
+
 void
 KERNEL_LOCK(void)
 {
 	int me = cpu_number();
+	uint64_t t;
+	int inintr = curcpu()->ci_idepth != 0;
 
+	if (inintr)
+		gls_intr_check(__builtin_return_address(0));
 	if (biglock_owner == me) {
 		biglock_depth++;
+		if (inintr && gls.gs_intr++ == 0)
+			gls.gs_intr_pc = (uint64_t)__builtin_return_address(0);
 		return;
 	}
-	while (__atomic_exchange_n(&biglock, 1, __ATOMIC_ACQUIRE))
-		while (biglock)
-			__asm volatile("yield");
+	if (__atomic_exchange_n(&biglock, 1, __ATOMIC_ACQUIRE)) {
+		uint64_t s = gls_now();
+
+		do
+			while (biglock)
+				__asm volatile("yield");
+		while (__atomic_exchange_n(&biglock, 1, __ATOMIC_ACQUIRE));
+		t = gls_now();
+		gls.gs_contended++;
+		gls.gs_spin += t - s;
+		if (t - s > gls.gs_spin_max)
+			gls.gs_spin_max = t - s;
+	} else
+		t = gls_now();
 	biglock_owner = me;
 	biglock_depth = 1;
 	biglock_gen++;
+	gls.gs_acquire++;
+	gls_t0 = t;
+	if (inintr && gls.gs_intr++ == 0)
+		gls.gs_intr_pc = (uint64_t)__builtin_return_address(0);
 }
 
 void
@@ -101,6 +317,7 @@ KERNEL_UNLOCK(void)
 {
 	KASSERT(biglock_owner == cpu_number());
 	if (--biglock_depth == 0) {
+		gls_release();
 		biglock_owner = -1;
 		__atomic_store_n(&biglock, 0, __ATOMIC_RELEASE);
 	}
@@ -120,6 +337,7 @@ kernel_lock_release_all(void)
 	if (biglock_owner != cpu_number())
 		return 0;
 	d = biglock_depth;
+	gls_release();
 	biglock_depth = 0;
 	biglock_owner = -1;
 	__atomic_store_n(&biglock, 0, __ATOMIC_RELEASE);

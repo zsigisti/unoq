@@ -5,6 +5,7 @@
 #include <machine/intr.h>
 #include <machine/cpu.h>
 #include <sys/proc.h>
+#include <uvm/uvm_extern.h>
 
 #define ESR_EC(e)	(((e) >> 26) & 0x3f)
 #define EC_SVC64	0x15
@@ -68,9 +69,27 @@ trap_el1_sync(struct trapframe *tf)
 
 	if (!(tf->tf_spsr & PSR_I))
 		intr_enable();
-	if ((ec == EC_DABT_EL1 || ec == EC_IABT_EL1) &&
-	    uvm_fault_trap(tf, 0) == 0)
-		return;
+	if (ec == EC_DABT_EL1 || ec == EC_IABT_EL1) {
+		int locked = 0, bad;
+
+		/*
+		 * copyin/copyout touching a user page.  uvm runs under the
+		 * giant lock, and a syscall that runs without it (see
+		 * syscall.c) gets here unlocked: take it for the fault.
+		 * uvm_fault_trap never resolves a kernel address, so those
+		 * take no lock (a fault in an interrupt handler on kernel
+		 * memory does not spin here on its way to the panic).
+		 */
+		if (tf->tf_far < VM_MAXUSER_ADDRESS && !KERNEL_LOCKED()) {
+			KERNEL_LOCK();
+			locked = 1;
+		}
+		bad = uvm_fault_trap(tf, 0);
+		if (locked)
+			KERNEL_UNLOCK();
+		if (bad == 0)
+			return;
+	}
 	printf("\nkernel trap: %s on cpu%d\n", ec_name(ec), cpu_number());
 	dump_frame(tf);
 	panic("kernel fault");
@@ -102,9 +121,11 @@ trap_el0_sync(struct trapframe *tf)
 	case EC_DABT_EL0:
 	case EC_IABT_EL0: {
 		int bad;
+		curproc->p_glsite = P_GLSITE_FAULT;
 		KERNEL_LOCK();
 		bad = uvm_fault_trap(tf, 1);
 		KERNEL_UNLOCK();
+		curproc->p_glsite = 0;
 		if (bad)
 			trapsignal_fault(tf, 11 /* SIGSEGV */, 0);
 		break;

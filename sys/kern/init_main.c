@@ -40,6 +40,7 @@ void		 disk_mknodes(void);
 void		 time_init(void);
 void		 cpio_extract(const char *, size_t);
 void		 syscall_trace(int);
+void		 syscall_init(void);
 size_t		 malloc_inuse(void);
 void		 led_rgb(int, int, int);
 
@@ -293,6 +294,7 @@ main(void)
 	uvm_swap_init();
 	if (cmdline_get("strace"))
 		syscall_trace(1);
+	syscall_init();
 	if (cmdline_get("autoreboot")) {
 		extern uint64_t autoreboot_tick;
 		int secs = (int)strtol(cmdline_get("autoreboot"), NULL, 0);

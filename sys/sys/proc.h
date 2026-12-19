@@ -153,6 +153,7 @@ struct proc {
 	uint64_t		p_sleepend;	/* tick deadline, 0 none */
 	int			p_slptimeo;	/* set when timed out */
 	int			p_slice;	/* ticks left in quantum */
+	int			p_glsite;	/* giant-lock stats: syscall+1, P_GLSITE_* */
 
 	struct pcb		p_pcb;
 	vaddr_t			p_kstack;	/* base of kernel stack */
@@ -183,6 +184,10 @@ struct proc {
 };
 
 #define THREAD_PID_OFFSET	100000
+
+/* p_glsite, besides syscall number + 1 (0: none) */
+#define P_GLSITE_FAULT		(-2)	/* user page fault */
+#define P_GLSITE_LINUX		(-5)	/* Linux-ABI syscall */
 
 /* p_flag: per thread */
 #define P_INKTR		0x00000001	/* in a ktrace op: don't recurse */

@@ -241,6 +241,9 @@ intr_send_ipi(int cpu, int ipi)
 void
 intr_dispatch(struct trapframe *tf)
 {
+	struct cpu_info *ci = curcpu();
+
+	ci->ci_idepth++;
 	for (;;) {
 		uint64_t iar;
 		__asm volatile("mrs %0, S3_0_C12_C12_0" : "=r"(iar)); /* IAR1 */
@@ -258,6 +261,7 @@ intr_dispatch(struct trapframe *tf)
 		}
 		__asm volatile("msr S3_0_C12_C12_1, %0; isb" :: "r"(iar)); /* EOIR1 */
 	}
+	ci->ci_idepth--;
 }
 
 /* interrupts = <type num flags> for GIC: type 0 SPI, 1 PPI */
