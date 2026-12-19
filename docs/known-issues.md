@@ -140,6 +140,26 @@ first within each section.
   either; forum boards that report "Firmware ver 1410" have a
   programmed chip.  Host cable/port SS capability not separately
   verified (host has SS root hubs).  Sources in ../resources/usb3-anx7625.
+  SETTLED 2026-12-19 with a clean stock flash: Arduino's official
+  arduino-flasher-cli 0.5.5 flashed image 20261109-806 (Debian 13,
+  kernel 7.2.11-arduino1+), cold boot, jumper removed.  The board
+  enumerated at 480 Mbit/s on the PC's USB 2.0 bus; UDC current_speed
+  high-speed (maximum super-speed); typec port0 usb_capability usb3;
+  anx7625 module bound to 1-0058 but logging nothing (healthy boards
+  print "Firmware ver 1410").  Stock firmware, stock kernel, stock
+  userland: no SuperSpeed on this unit.  It is the board (ANX7625 OCM
+  not running), not unoq.  Do not chase USB3 further on this unit.
+  Afterwards unoq was restored from the full eMMC backup (recipe
+  below).
+
+  Recovery recipe (tested 2026-12-19): full eMMC user-area backup =
+  `dd if=/dev/rsd0c | nc` to the host (../backup/full-*/
+  emmc-full.img.zst, sha256 checked on both ends).  Flash mode: jumper
+  on the rightmost JCTL pin pair, plug in, lsusb shows 05c6:9008.
+  Restore: `qdl --storage emmc prog_firehose_ddr.elf
+  rawprogram-restore.xml` with one <program> of 30615552 sectors from
+  sector 0 (../resources/flasher/restore/; programmer from Arduino's
+  image).  Stock reflash: `arduino-flasher-cli flash unoq <image> --yes`.
 - Windows 11 (Tiny11 in QEMU, board passed through, 2026-11-21): UsbNcm
   and the COM port bind with no driver install (Microsoft OS descriptor,
   compatible ID WINNCM); ping, 20 MiB TCP each way with matching hashes.
