@@ -151,6 +151,9 @@ struct proc {
 	const volatile void	*p_wchan;
 	const char		*p_wmesg;
 	uint64_t		p_sleepend;	/* tick deadline, 0 none */
+	uint64_t		p_sleepns;	/* exact deadline (nsecuptime), 0 none */
+	uint64_t		p_sleepns_req;	/* set by tsleep_until, taken by the sleep */
+	int			p_hrcpu;	/* CPU whose timer is armed for p_sleepns */
 	int			p_slptimeo;	/* set when timed out */
 	u_int			p_selseen;	/* poll: wakeup generation scanned */
 	int			p_selcheck;	/* poll: skip the sleep if it moved */
@@ -307,6 +310,9 @@ int		 suser(struct proc *);
 /* kern_synch.c */
 int	 tsleep(const volatile void *, int pri, const char *, int timo);
 int	 tsleep_nsec(const volatile void *, int pri, const char *, uint64_t ns);
+int	 tsleep_until(const volatile void *, int pri, const char *, uint64_t deadline);
+uint64_t sched_hrexpire(uint64_t now, int cpu);
+void	 agtimer_hr_arm(uint64_t deadline_ns);
 void	 wakeup(const volatile void *);
 void	 wakeup_locked(const volatile void *);	/* sched_lock held */
 #define INTR_KEEP	(~0ULL)	/* sleep_interlocked: no mask to restore */
