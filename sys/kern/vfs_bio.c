@@ -20,6 +20,30 @@
 #define BUFFREE_FRAC	16		/* only grow while > 1/16 of RAM is free */
 
 static LIST_HEAD(, buf)	 bufhash[NBUFHASH];
+/*
+ * Every hashed buffer is also in this tree, ordered by (dev, blkno), so
+ * bdiscard() finds the buffers overlapping a freed extent without a walk
+ * of the whole free list (unlinking a 64 MiB file freed ~2000 extents and
+ * walked 2000 buffers for each: 184 ms under the giant lock).  The
+ * buffer address breaks ties: an invalidated buffer may still sit in the
+ * hash next to a valid one for the same block.
+ */
+static int
+bufcmp(struct buf *a, struct buf *b)
+{
+	if (a->b_dev != b->b_dev)
+		return a->b_dev < b->b_dev ? -1 : 1;
+	if (a->b_blkno != b->b_blkno)
+		return a->b_blkno < b->b_blkno ? -1 : 1;
+	if (a != b)
+		return (uintptr_t)a < (uintptr_t)b ? -1 : 1;
+	return 0;
+}
+RB_HEAD(buftree, buf);
+RB_PROTOTYPE_STATIC(buftree, buf, b_rbnode, bufcmp)
+RB_GENERATE_STATIC(buftree, buf, b_rbnode, bufcmp)
+static struct buftree	 bufrb = RB_INITIALIZER(&bufrb);
+
 static LIST_HEAD(, buf)	 bufinval;	/* invalid buffers: no bucket */
 static TAILQ_HEAD(, buf) freelist = TAILQ_HEAD_INITIALIZER(freelist);
 static int		 nbufs, ndirty;
@@ -62,6 +86,10 @@ static void
 bremhash(struct buf *bp)
 {
 	LIST_REMOVE(bp, b_hash);
+	if (bp->b_inrb) {
+		RB_REMOVE(buftree, &bufrb, bp);
+		bp->b_inrb = 0;
+	}
 }
 
 static void
@@ -151,6 +179,8 @@ getblk(dev_t dev, daddr_t blkno, size_t size)
 		bp->b_blkno = blkno;
 		bp->b_flags = B_BUSY;
 		LIST_INSERT_HEAD(&bufhash[bhash(dev, blkno)], bp, b_hash);
+		RB_INSERT(buftree, &bufrb, bp);
+		bp->b_inrb = 1;
 		return bp;
 	}
 }
@@ -286,25 +316,35 @@ brelse(struct buf *bp)
 	bp->b_flags &= ~(B_BUSY | B_WANTED | B_ASYNC);
 }
 
+/*
+ * Write the dirty buffers of dev (NODEV: all).  They are taken off the
+ * free list a batch at a time in one pass, then written: restarting the
+ * walk from the head after every write (bwrite sleeps and the list
+ * changes) cost a pass over every clean buffer per dirty one.
+ */
+#define BFLUSH_BATCH	64
+
 void
 bflush(dev_t dev)
 {
-	struct buf *bp;
-	int again;
+	struct buf *batch[BFLUSH_BATCH], *bp, *nbp;
+	int n;
 
 	do {
-		again = 0;
-		TAILQ_FOREACH(bp, &freelist, b_lru) {
+		n = 0;
+		for (bp = TAILQ_FIRST(&freelist); bp != NULL && n < BFLUSH_BATCH;
+		    bp = nbp) {
+			nbp = TAILQ_NEXT(bp, b_lru);
 			if ((bp->b_flags & B_DELWRI) &&
 			    (dev == NODEV || bp->b_dev == dev)) {
 				TAILQ_REMOVE(&freelist, bp, b_lru);
 				bp->b_flags |= B_BUSY;
-				bwrite(bp);
-				again = 1;
-				break;	/* list changed */
+				batch[n++] = bp;
 			}
 		}
-	} while (again);
+		for (int i = 0; i < n; i++)
+			bwrite(batch[i]);
+	} while (n == BFLUSH_BATCH);
 }
 
 void
@@ -325,13 +365,18 @@ void
 bdiscard(dev_t dev, daddr_t blkno, size_t size)
 {
 	daddr_t end = blkno + (daddr_t)(size / DEV_BSIZE);
-	struct buf *bp;
+	struct buf key, *bp;
 
-	TAILQ_FOREACH(bp, &freelist, b_lru) {
-		if (bp->b_dev != dev || (bp->b_flags & B_INVAL))
+	/* a buffer is at most MAXBSIZE: none starting earlier can overlap */
+	key.b_dev = dev;
+	key.b_blkno = blkno - btodb(MAXBSIZE);
+	bp = RB_NFIND(buftree, &bufrb, &key);
+	for (; bp != NULL && bp->b_dev == dev && bp->b_blkno < end;
+	    bp = RB_NEXT(buftree, &bufrb, bp)) {
+		if (bp->b_flags & (B_INVAL | B_BUSY))
 			continue;
 		daddr_t bend = bp->b_blkno + (daddr_t)(bp->b_bcount / DEV_BSIZE);
-		if (bp->b_blkno < end && bend > blkno) {
+		if (bend > blkno) {
 			if (bp->b_flags & B_DELWRI) {
 				bp->b_flags &= ~B_DELWRI;
 				ndirty--;
