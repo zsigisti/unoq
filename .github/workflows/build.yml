@@ -1,0 +1,76 @@
+# Build check: kernel + EFI loader + userland for every profile, from a clean
+# checkout.  No QEMU or board tests here (run those locally); the images are
+# kept for 7 days as run artifacts, so a green build can go straight to
+# tools/board.sh without rebuilding.
+name: build
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.profile }}
+    runs-on: ubuntu-latest
+    # Arch: the same LLVM (clang/lld 23) and bmake the project is developed with
+    container: archlinux:base-devel
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [base, relay]
+    steps:
+      - name: Toolchain
+        run: |
+          pacman -Syu --noconfirm --needed clang lld llvm bmake bison flex cpio \
+            libarchive perl zstd python git m4 ncurses
+          clang --version | head -1
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # git describe goes into the build id
+
+      - name: Trust the checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Userland
+        run: tools/build-userland.sh ${{ matrix.profile }} 2>&1 | tee userland.log
+
+      - name: Kernel and loader
+        run: make -j"$(nproc)" PROFILE=${{ matrix.profile }} 2>&1 | tee kernel.log
+
+      - name: Summary
+        if: always()
+        run: |
+          P=${{ matrix.profile }}
+          {
+            echo "### ${P}"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| build id | \`$(sed -n 's/.*"\(.*\)".*/\1/p' obj/$P/buildid.c 2>/dev/null)\` |"
+            echo "| efiboot.efi | $(du -h obj/$P/efiboot.efi 2>/dev/null | cut -f1) |"
+            echo "| base.tgz | $(du -h obj/$P/base.tgz 2>/dev/null | cut -f1) |"
+            echo "| kernel warnings | $(grep -c 'warning:' kernel.log 2>/dev/null || echo 0) |"
+            echo "| userland warnings | $(grep -c 'warning:' userland.log 2>/dev/null || echo 0) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          grep 'warning:' kernel.log | sort -u | head -20 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unoq-${{ matrix.profile }}-${{ github.sha }}
+          path: |
+            obj/${{ matrix.profile }}/efiboot.efi
+            obj/${{ matrix.profile }}/base.tgz
+            obj/${{ matrix.profile }}/buildid.c
+          retention-days: 7
+          if-no-files-found: error
