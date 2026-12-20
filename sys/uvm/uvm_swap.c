@@ -20,6 +20,14 @@
  * "busy" until the write finished, and a fault on a busy slot waits.
  * The process may exit or unmap meanwhile: freeing a busy slot only marks
  * it, and the write's end frees it.
+ *
+ * Locking: the slot tables (map, busy, refs, dead, used, hint) are under
+ * swap_slk, a spinlock, since fork, unmap and faults reach them under
+ * their address-space lock only.  The pagedaemon holds no giant lock while
+ * it scans: it takes each address-space lock with vm_trylock (a busy one
+ * is skipped: its holder may be waiting for this very memory), and the
+ * giant lock only for the writes to the swap vnode.  The read side
+ * (uvm_swap_in) runs from a fault that holds both locks.
  */
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -63,6 +71,7 @@ static uint8_t		*swap_busy;	/* 1 bit per slot: being written */
 static uint16_t		*swap_refs;	/* pages (fork) sharing each slot */
 static uint8_t		*swap_dead;	/* freed while busy: free at the end */
 static uint32_t		 swap_hint;
+static struct spinlock	 swap_slk;
 static int		 swap_draining;	/* swapoff: no new evictions */
 
 size_t	swap_lowat, swap_hiwat;		/* pages; set by uvm_swap_init */
@@ -82,42 +91,80 @@ uvm_swap_enabled(void)
 static int
 slot_alloc(uint32_t *slotp)
 {
+	int err = ENOMEM;
+
+	spin_lock(&swap_slk);
 	for (uint32_t n = 0; n < swap_nslots; n++) {
 		uint32_t i = (swap_hint + n) % swap_nslots;
 		if (!BIT(swap_map, i)) {
 			SET(swap_map, i);
+			SET(swap_busy, i);	/* the caller writes it now */
 			swap_refs[i] = 1;
 			swap_used++;
 			swap_hint = i + 1;
 			*slotp = i;
-			return 0;
+			err = 0;
+			break;
 		}
 	}
-	return ENOMEM;
+	spin_unlock(&swap_slk);
+	return err;
 }
 
 /* fork: another address space now points at this slot too */
 void
 uvm_swap_ref(uint32_t slot)
 {
+	spin_lock(&swap_slk);
 	if (slot < swap_nslots && BIT(swap_map, slot))
 		swap_refs[slot]++;
+	spin_unlock(&swap_slk);
 }
 
 /* a slot's data is no longer needed (page swapped in, unmapped, exit) */
 void
 uvm_swap_free(uint32_t slot)
 {
-	if (slot >= swap_nslots || !BIT(swap_map, slot))
-		return;
-	if (--swap_refs[slot] > 0)
-		return;
-	if (BIT(swap_busy, slot)) {
-		SET(swap_dead, slot);	/* the writer frees it */
+	spin_lock(&swap_slk);
+	if (slot >= swap_nslots || !BIT(swap_map, slot) ||
+	    --swap_refs[slot] > 0) {
+		spin_unlock(&swap_slk);
 		return;
 	}
-	CLR(swap_map, slot);
-	swap_used--;
+	if (BIT(swap_busy, slot))
+		SET(swap_dead, slot);	/* the writer frees it */
+	else {
+		CLR(swap_map, slot);
+		swap_used--;
+	}
+	spin_unlock(&swap_slk);
+}
+
+/* the write of a slot ended: free it if it died meanwhile, or on error */
+static void
+slot_written(uint32_t slot, int failed)
+{
+	spin_lock(&swap_slk);
+	CLR(swap_busy, slot);
+	if (failed || BIT(swap_dead, slot)) {
+		CLR(swap_dead, slot);
+		CLR(swap_map, slot);
+		swap_refs[slot] = 0;
+		swap_used--;
+	}
+	spin_unlock(&swap_slk);
+	wakeup(&swap_busy[slot >> 3]);
+}
+
+static int
+slot_busy(uint32_t slot)
+{
+	int b;
+
+	spin_lock(&swap_slk);
+	b = slot < swap_nslots && BIT(swap_busy, slot);
+	spin_unlock(&swap_slk);
+	return b;
 }
 
 static int
@@ -154,15 +201,18 @@ uvm_swap_in(struct vmspace *vm, vaddr_t va, struct vm_map_entry *e,
 	paddr_t npa;
 	int err;
 
-	while (slot < swap_nslots && BIT(swap_busy, slot))
+	KASSERT(KERNEL_LOCKED());
+	VM_ASSERT_LOCKED(vm);
+	while (slot_busy(slot))
 		tsleep(&swap_busy[slot >> 3], 0, "swapbusy", hz / 10);
 	pte = pmap_pte_raw(vm->vm_pmap, va);
 	if (pte == NULL || *pte != marker)
 		return 0;
-	if ((npa = uvm_page_alloc_wait(0)) == 0)
+	u_int gen = vm->vm_gen;
+	if ((npa = uvm_fault_page_alloc(vm, 0)) == 0)
 		return ENOMEM;
 	pte = pmap_pte_raw(vm->vm_pmap, va);
-	if (pte == NULL || *pte != marker) {
+	if (vm->vm_gen != gen || pte == NULL || *pte != marker) {
 		uvm_page_free_pa(npa);
 		return 0;
 	}
@@ -184,47 +234,50 @@ uvm_swap_in(struct vmspace *vm, vaddr_t va, struct vm_map_entry *e,
 	return 0;
 }
 
-/* one page out: returns 1 if it went to swap */
+/*
+ * One page out: returns 1 if it went to swap.  Called with the address-
+ * space lock held (not the giant lock); both are juggled around the write:
+ * the PTE is a swap marker before the lock is dropped, so nothing can
+ * write the page meanwhile, and a fault on it waits for the busy slot.
+ */
 static int
 evict(struct vmspace *vm, vaddr_t va, uint64_t *pte)
 {
 	paddr_t pa = *pte & ATTR_ADDR_MASK;
+	uint64_t marker;
 	uint32_t slot;
-	int err;
+	int err, depth;
 
 	if (slot_alloc(&slot) != 0)
 		return 0;
-	SET(swap_busy, slot);
-	*pte = SWP_MARK | ((uint64_t)slot << SWP_SHIFT);
+	marker = SWP_MARK | ((uint64_t)slot << SWP_SHIFT);
+	*pte = marker;
 	dsb_ish();
 	pmap_tlb_flush_va(vm->vm_pmap, va);
 	vm->vm_pmap->pm_resident--;
 	vm->vm_rss--;
+	depth = vm_lock_release_all(vm);
+	KERNEL_LOCK();
 	err = slot_io(UIO_WRITE, slot, pa);	/* may sleep */
-	CLR(swap_busy, slot);
-	wakeup(&swap_busy[slot >> 3]);
+	KERNEL_UNLOCK();
 	if (err) {
-		/* keep the data: put the page back if the PTE still waits */
 		printf("swap: write of slot %u failed (%d)\n", slot, err);
+		/* keep the data: put the page back if the PTE still waits */
+		vm_lock_reacquire(vm, depth);
 		uint64_t *p = pmap_pte_raw(vm->vm_pmap, va);
-		if (p && *p == (SWP_MARK | ((uint64_t)slot << SWP_SHIFT))) {
+		if (p && *p == marker) {
 			*p = 0;
 			pmap_enter(vm->vm_pmap, va, pa, PROT_READ, 0);
+			vm->vm_rss++;
 		} else
 			uvm_page_unref(pa);
-		CLR(swap_map, slot);
-		swap_refs[slot] = 0;
-		swap_used--;
-		CLR(swap_dead, slot);
+		slot_written(slot, 1);
 		return 0;
 	}
-	if (BIT(swap_dead, slot)) {		/* unmapped while we wrote */
-		CLR(swap_dead, slot);
-		CLR(swap_map, slot);
-		swap_used--;
-	}
+	slot_written(slot, 0);
+	vm_lock_reacquire(vm, depth);
 	uvm_page_unref(pa);
-	swap_pageouts++;
+	__atomic_add_fetch(&swap_pageouts, 1, __ATOMIC_RELAXED);
 	return 1;
 }
 
@@ -246,8 +299,8 @@ scan_vmspace(struct vmspace *vm)
 			continue;
 		for (vaddr_t va = e->e_start; va < e->e_end; va += PAGE_SIZE) {
 			/*
-			 * The scan holds the giant lock: flush the cleared
-			 * flags in one go and let others run every 256 pages.
+			 * Flush the cleared flags in one go and let the
+			 * process (it waits for our lock) run every 256 pages.
 			 */
 			if (((va >> PAGE_SHIFT) & 255) == 0) {
 				if (cleared) {
@@ -255,7 +308,9 @@ scan_vmspace(struct vmspace *vm)
 					pmap_tlb_flush_asid(vm->vm_pmap);
 					cleared = 0;
 				}
+				int d = vm_lock_release_all(vm);
 				yield();
+				vm_lock_reacquire(vm, d);
 				if (vm->vm_gen != gen)
 					goto out;
 			}
@@ -296,7 +351,6 @@ out:
 static void
 pagedaemon(void *arg)
 {
-	KERNEL_LOCK();
 	for (;;) {
 		if (swap_draining || uvm_page_nfree() >= swap_lowat ||
 		    !uvm_swap_enabled() ||
@@ -310,25 +364,36 @@ pagedaemon(void *arg)
 		 * Take a reference on every address space first: scanning
 		 * sleeps on swap I/O, and processes come and go meanwhile.
 		 * The references keep the vmspaces (not the processes) alive.
+		 * allprocess is under the giant lock.
 		 */
 		struct vmspace *vms[128];
 		int nvm = 0;
 		struct process *pr;
+		KERNEL_LOCK();
 		LIST_FOREACH(pr, &allprocess, ps_list) {
 			if (pr->ps_vmspace == NULL || nvm == (int)nitems(vms) ||
 			    (pr->ps_flags & (PS_SYSTEM | PS_EXITING | PS_ZOMBIE)))
 				continue;
-			pr->ps_vmspace->vm_refs++;
+			__atomic_add_fetch(&pr->ps_vmspace->vm_refs, 1,
+			    __ATOMIC_RELAXED);
 			vms[nvm++] = pr->ps_vmspace;
 		}
+		KERNEL_UNLOCK();
 		/* two passes: the first one may only clear Access Flags */
 		for (int pass = 0; pass < 2; pass++)
-			for (int i = 0; i < nvm; i++)
-				if (uvm_page_nfree() < swap_hiwat &&
-				    swap_used < swap_nslots)
-					freed += scan_vmspace(vms[i]);
+			for (int i = 0; i < nvm; i++) {
+				if (uvm_page_nfree() >= swap_hiwat ||
+				    swap_used >= swap_nslots)
+					break;
+				if (!vm_trylock(vms[i]))
+					continue;
+				freed += scan_vmspace(vms[i]);
+				vm_unlock(vms[i]);
+			}
+		KERNEL_LOCK();		/* see uvmspace_fork */
 		for (int i = 0; i < nvm; i++)
 			uvmspace_free(vms[i]);
+		KERNEL_UNLOCK();
 		wakeup(&uvm_freewait);
 		if (freed == 0)
 			tsleep(&pagedaemon_chan, 0, "pgnone", hz / 4);
@@ -413,12 +478,14 @@ swap_drain(void)
 		if (pr->ps_vmspace == NULL || nvm == (int)nitems(vms) ||
 		    (pr->ps_flags & (PS_SYSTEM | PS_EXITING | PS_ZOMBIE)))
 			continue;
-		pr->ps_vmspace->vm_refs++;
+		__atomic_add_fetch(&pr->ps_vmspace->vm_refs, 1,
+		    __ATOMIC_RELAXED);
 		vms[nvm++] = pr->ps_vmspace;
 	}
 	for (int i = 0; i < nvm && err == 0; i++) {
 		struct vmspace *vm = vms[i];
 		struct vm_map_entry *e;
+		vm_lock(vm);
 	again:
 		TAILQ_FOREACH(e, &vm->vm_entries, e_list) {
 			for (vaddr_t va = e->e_start; va < e->e_end;
@@ -438,13 +505,15 @@ swap_drain(void)
 					continue;
 				u_int gen = vm->vm_gen;
 				if ((err = uvm_swap_in(vm, va, e, *pte)) != 0)
-					goto out;
+					break;
 				if (vm->vm_gen != gen)
 					goto again;
 			}
+			if (err)
+				break;
 		}
+		vm_unlock(vm);
 	}
-out:
 	for (int i = 0; i < nvm; i++)
 		uvmspace_free(vms[i]);
 	return err;

@@ -192,10 +192,12 @@ sys_shmat(struct proc *p, uint64_t *args, register_t *retval)
 		uvm_unmap(vm, va, va + len);	/* went away while we slept */
 		return EIDRM;
 	}
+	vm_lock(vm);
 	for (size_t i = 0; i < s->npages; i++) {
 		uvm_page_ref(s->pages[i]);
 		pmap_enter(vm->vm_pmap, va + ptoa(i), s->pages[i], prot, 0);
 	}
+	vm_unlock(vm);
 	sm->ent[slot].va = va;
 	sm->ent[slot].shmid = shmid;
 	sm->nent++;

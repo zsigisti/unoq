@@ -70,23 +70,15 @@ trap_el1_sync(struct trapframe *tf)
 	if (!(tf->tf_spsr & PSR_I))
 		intr_enable();
 	if (ec == EC_DABT_EL1 || ec == EC_IABT_EL1) {
-		int locked = 0, bad;
+		int bad;
 
 		/*
-		 * copyin/copyout touching a user page.  uvm runs under the
-		 * giant lock, and a syscall that runs without it (see
-		 * syscall.c) gets here unlocked: take it for the fault.
-		 * uvm_fault_trap never resolves a kernel address, so those
-		 * take no lock (a fault in an interrupt handler on kernel
-		 * memory does not spin here on its way to the panic).
+		 * copyin/copyout touching a user page.  uvm_fault takes the
+		 * address-space lock, and the giant lock itself where it
+		 * needs it (file and swap I/O), so this works from lock-free
+		 * syscalls too.  A kernel address is never resolved here.
 		 */
-		if (tf->tf_far < VM_MAXUSER_ADDRESS && !KERNEL_LOCKED()) {
-			KERNEL_LOCK();
-			locked = 1;
-		}
 		bad = uvm_fault_trap(tf, 0);
-		if (locked)
-			KERNEL_UNLOCK();
 		if (bad == 0)
 			return;
 	}
@@ -121,10 +113,9 @@ trap_el0_sync(struct trapframe *tf)
 	case EC_DABT_EL0:
 	case EC_IABT_EL0: {
 		int bad;
+		/* no giant lock: uvm_fault takes what it needs */
 		curproc->p_glsite = P_GLSITE_FAULT;
-		KERNEL_LOCK();
 		bad = uvm_fault_trap(tf, 1);
-		KERNEL_UNLOCK();
 		curproc->p_glsite = 0;
 		if (bad)
 			trapsignal_fault(tf, 11 /* SIGSEGV */, 0);

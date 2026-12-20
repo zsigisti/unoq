@@ -20,6 +20,7 @@ int	uvm_page_ready(void);
 paddr_t	uvm_page_alloc_pa(int flags);
 paddr_t	uvm_pages_alloc(int order, int flags);	/* 2^order contiguous */
 void	uvm_page_free_pa(paddr_t);
+void	uvm_pages_split(paddr_t, int order);	/* block -> single pages */
 void	uvm_pages_free(paddr_t, int order);
 struct vm_page *PHYS_TO_VM_PAGE(paddr_t);
 void	uvm_page_ref(paddr_t);

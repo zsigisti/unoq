@@ -91,8 +91,21 @@ sys_munlockall(SYSARGS)
  * MAP_FIXED the range must not hit ME_IMMUTABLE (uvm_unmap's EPERM);
  * without it some len-sized gap must exist below the stack.
  */
+static int mquery_space_locked(struct vmspace *, vaddr_t, size_t, int);
+
 static int
 mquery_space(struct vmspace *vm, vaddr_t addr, size_t len, int fixed)
+{
+	int err;
+
+	vm_lock(vm);
+	err = mquery_space_locked(vm, addr, len, fixed);
+	vm_unlock(vm);
+	return err;
+}
+
+static int
+mquery_space_locked(struct vmspace *vm, vaddr_t addr, size_t len, int fixed)
 {
 	struct vm_map_entry *ent;
 	vaddr_t va;

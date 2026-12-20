@@ -155,6 +155,28 @@ sys_sysctl(SYSARGS)
 			err = glockstat_sysctl(p, uold, &oldlen, unew, newlen);
 			break;
 		}
+		if (mib[1] == KERN_FAULTPROF) {
+			extern struct faultprof faultprof;
+			int v = 0;
+			if (unew != NULL && newlen > 0) {
+				if (newlen != sizeof(v)) {
+					err = EINVAL;
+					break;
+				}
+				if ((err = suser(p)) != 0 ||
+				    (err = copyin(unew, &v, sizeof(v))) != 0)
+					break;
+			}
+			faultprof.fp_freq = READ_SPECIALREG(cntfrq_el0);
+			if ((err = out_data(uold, &oldlen, &faultprof,
+			    sizeof(faultprof))) != 0)
+				break;
+			if (unew != NULL && newlen > 0) {
+				memset(&faultprof, 0, sizeof(faultprof));
+				faultprof.fp_on = (uint64_t)v;
+			}
+			break;
+		}
 		if (mib[1] == KERN_SCHED_BORE) {
 			extern int sched_bore;
 			int v = 0;

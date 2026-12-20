@@ -2,6 +2,7 @@
 #define _UVM_EXTERN_H_
 #include <sys/param.h>
 #include <sys/queue.h>
+#include <sys/lock.h>
 #include <machine/pmap.h>
 #include <uvm/uvm_page.h>
 #include <uvm/uvm_swap.h>
@@ -31,8 +32,26 @@ struct vm_map_entry {
 #define ME_SIGCODE	0x08		/* global page, never freed */
 #define ME_GUARD	0x10
 
+/*
+ * The address-space lock: map entries, page tables (PTEs, pm_resident)
+ * and vm_rss of one vmspace.  Sleepable and recursive per thread, so a
+ * holder may allocate (and sleep) and uvm_map may call uvm_unmap.  It is
+ * independent of the giant lock; the order is giant -> vmspace lock
+ * (taking the giant lock while holding it is allowed too, because a
+ * giant-lock holder never spins on it: it sleeps, which releases the
+ * giant lock).  Page faults take only this lock, plus the giant lock for
+ * file and swap I/O.
+ */
+struct vmlock {
+	struct spinlock	 vl_spin;
+	struct proc	*vl_owner;
+	int		 vl_depth;
+	int		 vl_waiters;
+};
+
 struct vmspace {
-	int		 vm_refs;
+	struct vmlock	 vm_lock;
+	int		 vm_refs;	/* atomic */
 	pmap_t		 vm_pmap;
 	TAILQ_HEAD(, vm_map_entry) vm_entries;
 	vaddr_t		 vm_daddr;	/* data segment start (brk) */
@@ -40,8 +59,17 @@ struct vmspace {
 	vaddr_t		 vm_taddr;
 	size_t		 vm_rss;
 	u_int		 vm_gen;	/* bumped by map changes */
+	struct vm_map_entry *vm_hint;	/* last uvm_lookup hit; NULL after changes */
 	void		*vm_shm;	/* wave1-ipc: SysV shm attachments */
 };
+
+void		 vm_lock(struct vmspace *);
+int		 vm_trylock(struct vmspace *);
+void		 vm_unlock(struct vmspace *);
+int		 vm_lock_release_all(struct vmspace *);
+void		 vm_lock_reacquire(struct vmspace *, int);
+int		 vm_locked(struct vmspace *);
+#define VM_ASSERT_LOCKED(vm)	KASSERT(vm_locked(vm))
 
 struct vmspace	*uvmspace_alloc(void);
 struct vmspace	*uvmspace_fork(struct vmspace *);
@@ -53,6 +81,7 @@ int		 uvm_unmap(struct vmspace *, vaddr_t, vaddr_t);
 int		 uvm_range_free(struct vmspace *, vaddr_t, vaddr_t);
 int		 uvm_protect(struct vmspace *, vaddr_t, vaddr_t, int prot);
 int		 uvm_fault(struct vmspace *, vaddr_t, int write, int exec);
+paddr_t		 uvm_fault_page_alloc(struct vmspace *, int flags);
 struct vm_map_entry *uvm_lookup(struct vmspace *, vaddr_t);
 void		 uvm_init(void);
 vaddr_t		 uvm_sigcode_map(struct vmspace *);
