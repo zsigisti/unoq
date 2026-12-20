@@ -15,6 +15,7 @@ struct cpu_info {
 	int		ci_want_resched;
 	uint64_t	ci_ticks;
 	uint64_t	ci_idle_ticks;
+	uint64_t	ci_cp_time[6];	/* CP_USER..CP_IDLE ticks (kern.cpustats) */
 	vaddr_t		ci_boot_stack;
 	volatile int	ci_running;
 	struct pmap	*ci_curpm;	/* user pmap in TTBR0, or NULL */

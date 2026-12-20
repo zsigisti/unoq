@@ -447,3 +447,12 @@ buf_stats(char *buf, size_t len)
 	return snprintf(buf, len, "bufcache bufs %d dirty %d bytes %zu\n",
 	    nbufs, ndirty, bufbytes);
 }
+
+/* vfs.generic.bcachestat for top(1): buffers, pages, dirty buffers */
+void
+buf_bcstats(int64_t *nb, int64_t *pages, int64_t *dirty)
+{
+	*nb = nbufs;
+	*pages = bufbytes / PAGE_SIZE;
+	*dirty = ndirty;
+}
