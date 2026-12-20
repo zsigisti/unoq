@@ -340,7 +340,7 @@ static int
 copyargs(struct proc *p, struct execargs *ea, struct loadinfo *li,
     const char *execpath, vaddr_t *spp)
 {
-	vaddr_t top = USRSTACK, strs, sp;
+	vaddr_t top = PS_STRINGS, strs, sp;
 	size_t pathlen = strlen(execpath) + 1;
 	int nptr = 1 + ea->argc + 1 + ea->envc + 1;
 	uint64_t aux[] = {
@@ -384,6 +384,13 @@ copyargs(struct proc *p, struct execargs *ea, struct loadinfo *li,
 	memcpy(&vec[nptr], aux, sizeof(aux));
 	err = copyout(vec, (void *)sp, nptr * 8 + sizeof(aux));
 	free(vec, M_TEMP, 0);
+	if (err == 0) {
+		/* struct ps_strings: argv, argc, envp, envc */
+		struct { uint64_t argv; int argc; uint64_t envp; int envc; }
+		    ps = { sp + 8, ea->argc, sp + 8 + (ea->argc + 1) * 8,
+		    ea->envc };
+		err = copyout(&ps, (void *)PS_STRINGS, sizeof(ps));
+	}
 	*spp = sp;
 	return err;
 }
