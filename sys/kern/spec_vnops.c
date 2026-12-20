@@ -455,15 +455,17 @@ mem_read(dev_t dev, struct uio *uio, int ioflag)
 {
 	static const char zeros[512];
 
+	int err = 0, depth;
+
 	if (minor(dev) == 2)
 		return 0;
-	while (uio->uio_resid > 0) {
-		int err = uiomove((void *)zeros, MIN(sizeof(zeros),
+	/* only the caller's uio and user memory: no giant lock needed */
+	depth = kernel_lock_release_all();
+	while (uio->uio_resid > 0 && err == 0)
+		err = uiomove((void *)zeros, MIN(sizeof(zeros),
 		    uio->uio_resid), uio);
-		if (err)
-			return err;
-	}
-	return 0;
+	kernel_lock_reacquire(depth);
+	return err;
 }
 
 static int
@@ -486,15 +488,22 @@ static int
 rnd_read(dev_t dev, struct uio *uio, int ioflag)
 {
 	char buf[256];
+	int err = 0, depth;
 
-	while (uio->uio_resid > 0) {
+	/*
+	 * The generator has its own lock: a big read (1 MiB held the giant
+	 * lock 78 ms) runs without the giant lock.
+	 */
+	depth = kernel_lock_release_all();
+	while (uio->uio_resid > 0 && err == 0) {
 		size_t n = MIN(sizeof(buf), uio->uio_resid);
 		arc4random_buf(buf, n);
-		int err = uiomove(buf, n, uio);
-		if (err)
-			return err;
+		err = uiomove(buf, n, uio);
 	}
-	return 0;
+	memset(buf, 0, sizeof(buf));
+	__asm volatile("" ::: "memory");
+	kernel_lock_reacquire(depth);
+	return err;
 }
 
 void	rnd_add_entropy(const void *, size_t);
