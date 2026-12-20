@@ -179,4 +179,12 @@ What the long ones are:
 - Assertions available: `KERNEL_LOCKED()` / `KERNEL_ASSERT_LOCKED()`,
   `MUTEX_ASSERT_LOCKED`, `spin_held`, the non-recursive check and spin
   report in `mtx_enter`, and the giant-lock hang report (5 s; reset after
-  15 s with `panic=reboot`). There is no witness(4).
+  15 s with `panic=reboot`), and witness-lite (`sys/kern/subr_witness.c`):
+  boot option `witness` checks lock order between vm_lock, rwlocks and
+  mutexes (classes by name or init site, cycles in the learned order
+  graph) plus two direct rules: no giant lock and no sleeping lock under
+  a mutex. The giant lock is not in the graph, because every wait for a
+  sleeping lock drops it. `witness=panic` panics on a report,
+  `witness=selftest` checks the checker at boot. 2026-12-20 in QEMU, with
+  `softnet=mp`: thr/kq/ipc/pt/flock tests, smpstress, swaptest 300 in
+  256M under network load: no reports.

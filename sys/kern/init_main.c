@@ -6,6 +6,7 @@
 #include <sys/task.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
+#include <sys/witness.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/vnode.h>
@@ -314,6 +315,8 @@ main(void)
 	cdev_init();
 	disk_init();
 	sched_init();
+	witness_init();		/* boot option witness[=panic|selftest] */
+	witness_selftest();
 	/* pid 1; it waits for root_ready before touching the file system */
 	initprocess = kthread_create(start_init, NULL, "init")->p_p;
 	reaper_start();

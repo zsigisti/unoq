@@ -8,6 +8,7 @@
 #include <sys/systm.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
+#include <sys/witness.h>
 #include <sys/vnode.h>
 #include <sys/mman.h>
 #include <sys/uio.h>
@@ -57,10 +58,14 @@ vl_enter(struct vmlock *l, int depth)
 	spin_unlock(&l->vl_spin);
 }
 
+/* witness: every vmspace's lock is one class */
+static char vm_lock_class;
+
 void
 vm_lock(struct vmspace *vm)
 {
 	vl_enter(&vm->vm_lock, 1);
+	WITNESS_ACQ(WIT_VMLOCK, &vm_lock_class, NULL, 0);
 }
 
 int
@@ -78,6 +83,8 @@ vm_trylock(struct vmspace *vm)
 	} else
 		ok = 0;
 	spin_unlock(&l->vl_spin);
+	if (ok)
+		WITNESS_ACQ(WIT_VMLOCK, &vm_lock_class, NULL, 1);
 	return ok;
 }
 
@@ -89,6 +96,7 @@ vm_unlock(struct vmspace *vm)
 
 	spin_lock(&l->vl_spin);
 	KASSERT(l->vl_owner == curproc && l->vl_depth > 0);
+	WITNESS_REL(WIT_VMLOCK, &vm_lock_class);
 	if (--l->vl_depth == 0) {
 		l->vl_owner = NULL;
 		wake = l->vl_waiters != 0;
@@ -111,6 +119,7 @@ vm_lock_release_all(struct vmspace *vm)
 		return 0;
 	}
 	depth = l->vl_depth;
+	WITNESS_REL_ALL(WIT_VMLOCK, &vm_lock_class);
 	l->vl_depth = 0;
 	l->vl_owner = NULL;
 	wake = l->vl_waiters != 0;
@@ -123,8 +132,11 @@ vm_lock_release_all(struct vmspace *vm)
 void
 vm_lock_reacquire(struct vmspace *vm, int depth)
 {
-	if (depth)
+	if (depth) {
 		vl_enter(&vm->vm_lock, depth);
+		for (int i = 0; i < depth; i++)
+			WITNESS_ACQ(WIT_VMLOCK, &vm_lock_class, NULL, i > 0);
+	}
 }
 
 int

@@ -42,6 +42,7 @@
  */
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include <sys/witness.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/glockstat.h>
@@ -325,6 +326,7 @@ KERNEL_LOCK(void)
 
 	if (inintr)
 		gls_intr_check(__builtin_return_address(0));
+	WITNESS_ACQ(WIT_GIANT, &biglock, NULL, 0);
 	if (biglock_owner == me) {
 		biglock_depth++;
 		if (inintr && gls.gs_intr++ == 0)
@@ -358,6 +360,7 @@ void
 KERNEL_UNLOCK(void)
 {
 	KASSERT(biglock_owner == cpu_number());
+	WITNESS_REL(WIT_GIANT, &biglock);
 	if (--biglock_depth == 0) {
 		gls_release();
 		biglock_owner = -1;
@@ -379,6 +382,7 @@ kernel_lock_release_all(void)
 	if (biglock_owner != cpu_number())
 		return 0;
 	d = biglock_depth;
+	WITNESS_REL_ALL(WIT_GIANT, &biglock);
 	gls_release();
 	biglock_depth = 0;
 	biglock_owner = -1;
@@ -393,6 +397,8 @@ kernel_lock_reacquire(int depth)
 		return;
 	KERNEL_LOCK();
 	biglock_depth = depth;
+	for (int i = 1; i < depth; i++)	/* witness: one hold per level */
+		WITNESS_ACQ(WIT_GIANT, &biglock, NULL, 1);
 }
 
 /* ---- run queue (EEVDF + BORE) ---- */
