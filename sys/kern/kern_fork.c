@@ -73,6 +73,7 @@ fork1(struct proc *p1, int flags, pid_t *pidp)
 	pr2->ps_argc = pr1->ps_argc;
 	pr2->ps_sigcode = pr1->ps_sigcode;
 	pr2->ps_nice = pr1->ps_nice;
+	pr2->ps_rtableid = pr1->ps_rtableid;	/* route(8) -T, setrtable(2) */
 	pr2->ps_start.tv_sec = nsecuptime() / 1000000000ULL;
 
 	pr2->ps_fd = fdcopy(pr1->ps_fd);
