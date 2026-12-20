@@ -15,7 +15,25 @@
 #define KERN_GLOCKSTAT		1000
 #define KERN_SYSCALL_NOLOCK	1001	/* int: 1 lock-free syscalls on, 0 off */
 #define KERN_SCHED_BORE		1002	/* int: 1 BORE burst penalty on, 0 off */
+#define KERN_FAULTPROF		1003	/* struct faultprof; write 1/0 to turn on/off (resets) */
 #define GLOCKSTAT_VERSION	1
+
+/* page-fault phase profile (kern.1003), counter ticks summed over faults */
+struct faultprof {
+	uint64_t	fp_on;
+	uint64_t	fp_freq;	/* counter ticks per second */
+	uint64_t	fp_faults;	/* uvm_fault calls */
+	uint64_t	fp_zfod;	/* of those: new zero-filled pages */
+	uint64_t	fp_total;	/* uvm_fault, entry to exit */
+	uint64_t	fp_lock;	/* taking the address-space lock */
+	uint64_t	fp_lookup;	/* finding the map entry */
+	uint64_t	fp_walked;	/* map entries visited by the lookups */
+	uint64_t	fp_alloc;	/* page allocation (zero-fill: with memset) */
+	uint64_t	fp_zero;	/* of fp_alloc: the memset */
+	uint64_t	fp_enter;	/* pmap_enter */
+	uint64_t	fp_faruns;	/* fault-around reads (always counted) */
+	uint64_t	fp_famaps;	/* pages they mapped */
+};
 
 #define GLS_NHIST	32	/* hold time: bucket i = [2^i, 2^(i+1)) ticks */
 #define GLS_NTOP	8	/* longest holders, one entry per site */

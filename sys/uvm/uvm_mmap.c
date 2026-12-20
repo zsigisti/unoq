@@ -145,22 +145,24 @@ int
 sys_obreak(SYSARGS)
 {
 	struct vmspace *vm = p->p_vmspace;
-	vaddr_t nend = round_page((vaddr_t)args[0]), oend = vm->vm_dend;
-	int err;
+	vaddr_t nend = round_page((vaddr_t)args[0]), oend;
+	int err = 0;
 
+	vm_lock(vm);
+	oend = vm->vm_dend;
 	if (nend < vm->vm_daddr)
-		return EINVAL;
-	if (nend - vm->vm_daddr > p->p_p->ps_rlimit[RLIMIT_DATA].rlim_cur)
-		return ENOMEM;
-	if (nend > oend) {
+		err = EINVAL;
+	else if (nend - vm->vm_daddr >
+	    p->p_p->ps_rlimit[RLIMIT_DATA].rlim_cur)
+		err = ENOMEM;
+	else if (nend > oend) {
 		vaddr_t va = oend;
-		if ((err = uvm_map(vm, &va, nend - oend, PROT_READ | PROT_WRITE,
-		    0, NULL, 0, 0, 1)) != 0)
-			return err;
-	} else if (nend < oend) {
-		if ((err = uvm_unmap(vm, nend, oend)) != 0)
-			return err;
-	}
-	vm->vm_dend = nend;
-	return 0;
+		err = uvm_map(vm, &va, nend - oend, PROT_READ | PROT_WRITE,
+		    0, NULL, 0, 0, 1);
+	} else if (nend < oend)
+		err = uvm_unmap(vm, nend, oend);
+	if (err == 0)
+		vm->vm_dend = nend;
+	vm_unlock(vm);
+	return err;
 }

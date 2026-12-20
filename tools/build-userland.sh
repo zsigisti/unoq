@@ -162,6 +162,7 @@ extra_sigiotest() {
 # memory-management checks: MAP_NOREPLACE, mprotect, COW, fault races (tests/mem)
 extra_memtest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/memtest tests/mem/memtest.c
+	tools/xcc -O2 -Wall -o $R/usr/bin/faultbench tests/mem/faultbench.c
 }
 # linuxulator: a freestanding Linux-ABI test (raw svc #0, no libc).
 # clang's aarch64-linux-gnu target emits a SYSV ELF with no OpenBSD

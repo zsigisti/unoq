@@ -47,14 +47,20 @@ futex_key(struct proc *p, uint32_t *uaddr, int flags, struct futex *f)
 	f->ft_off = va;
 	if (flags & FUTEX_PRIVATE_FLAG)
 		return 0;
+	vm_lock(vm);
 	e = uvm_lookup(vm, va);
-	if (e == NULL || !(e->e_flags & ME_SHARED))
+	if (e == NULL || !(e->e_flags & ME_SHARED)) {
+		vm_unlock(vm);
 		return 0;
+	}
 	if (!pmap_extract(vm->vm_pmap, trunc_page(va), &pa)) {
 		if (uvm_fault(vm, va, 0, 0) != 0 ||
-		    !pmap_extract(vm->vm_pmap, trunc_page(va), &pa))
+		    !pmap_extract(vm->vm_pmap, trunc_page(va), &pa)) {
+			vm_unlock(vm);
 			return EFAULT;
+		}
 	}
+	vm_unlock(vm);
 	f->ft_ps = NULL;
 	f->ft_off = trunc_page(pa) | (va & PAGE_MASK);
 	return 0;

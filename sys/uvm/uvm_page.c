@@ -253,6 +253,24 @@ uvm_page_donate(paddr_t pa)
 	spin_unlock(&pglock);
 }
 
+/*
+ * Turn a 2^order block from uvm_pages_alloc into independent pages, each
+ * with its own reference and freed on its own (the buddy merges them).
+ */
+void
+uvm_pages_split(paddr_t pa, int order)
+{
+	uint32_t i = (uint32_t)atop(pa - pbase);
+
+	spin_lock(&pglock);
+	for (uint32_t k = 0; k < (1U << order); k++) {
+		pages[i + k].flags = PG_HEAD;
+		pages[i + k].order = 0;
+		pages[i + k].refs = 1;
+	}
+	spin_unlock(&pglock);
+}
+
 void
 uvm_page_free_pa(paddr_t pa)
 {

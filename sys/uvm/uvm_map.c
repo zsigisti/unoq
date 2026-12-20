@@ -15,9 +15,123 @@
 #include <machine/frame.h>
 #include <machine/cpufunc.h>
 #include <uvm/uvm_extern.h>
+#include <sys/glockstat.h>
 #include <sys/shm.h>		/* wave1-ipc: shmfork, shmexit */
 
 static paddr_t	sigcode_pa;
+static int	fault_around_on = 1;	/* boot option nofaultaround: off */
+
+/* ---- the address-space lock (see uvm_extern.h) ---- */
+
+static uint64_t
+vl_unlock_spin(void *arg)
+{
+	struct spinlock *l = arg;
+	uint64_t daif = l->saved_daif;
+
+	l->owner = -1;
+	__atomic_store_n(&l->locked, 0, __ATOMIC_RELEASE);
+	return daif;
+}
+
+static void
+vl_enter(struct vmlock *l, int depth)
+{
+	struct proc *p = curproc;
+
+	spin_lock(&l->vl_spin);
+	if (l->vl_owner == p) {
+		l->vl_depth += depth;
+		spin_unlock(&l->vl_spin);
+		return;
+	}
+	while (l->vl_owner != NULL) {
+		l->vl_waiters++;
+		sleep_interlocked(l, 0, "vmlock", 0, vl_unlock_spin,
+		    &l->vl_spin);
+		spin_lock(&l->vl_spin);
+		l->vl_waiters--;
+	}
+	l->vl_owner = p;
+	l->vl_depth = depth;
+	spin_unlock(&l->vl_spin);
+}
+
+void
+vm_lock(struct vmspace *vm)
+{
+	vl_enter(&vm->vm_lock, 1);
+}
+
+int
+vm_trylock(struct vmspace *vm)
+{
+	struct vmlock *l = &vm->vm_lock;
+	int ok = 1;
+
+	spin_lock(&l->vl_spin);
+	if (l->vl_owner == curproc)
+		l->vl_depth++;
+	else if (l->vl_owner == NULL) {
+		l->vl_owner = curproc;
+		l->vl_depth = 1;
+	} else
+		ok = 0;
+	spin_unlock(&l->vl_spin);
+	return ok;
+}
+
+void
+vm_unlock(struct vmspace *vm)
+{
+	struct vmlock *l = &vm->vm_lock;
+	int wake = 0;
+
+	spin_lock(&l->vl_spin);
+	KASSERT(l->vl_owner == curproc && l->vl_depth > 0);
+	if (--l->vl_depth == 0) {
+		l->vl_owner = NULL;
+		wake = l->vl_waiters != 0;
+	}
+	spin_unlock(&l->vl_spin);
+	if (wake)
+		wakeup(l);
+}
+
+/* drop it however deep it is held (around a long sleep); returns depth */
+int
+vm_lock_release_all(struct vmspace *vm)
+{
+	struct vmlock *l = &vm->vm_lock;
+	int depth, wake;
+
+	spin_lock(&l->vl_spin);
+	if (l->vl_owner != curproc) {
+		spin_unlock(&l->vl_spin);
+		return 0;
+	}
+	depth = l->vl_depth;
+	l->vl_depth = 0;
+	l->vl_owner = NULL;
+	wake = l->vl_waiters != 0;
+	spin_unlock(&l->vl_spin);
+	if (wake)
+		wakeup(l);
+	return depth;
+}
+
+void
+vm_lock_reacquire(struct vmspace *vm, int depth)
+{
+	if (depth)
+		vl_enter(&vm->vm_lock, depth);
+}
+
+int
+vm_locked(struct vmspace *vm)
+{
+	return vm->vm_lock.vl_owner == curproc;
+}
 extern char	sigcode[], esigcode[];
 
 static struct vm_map_entry *
@@ -26,17 +140,35 @@ entry_alloc(void)
 	return malloc(sizeof(struct vm_map_entry), M_DEVBUF, M_WAITOK | M_ZERO);
 }
 
+/*
+ * Vnode references are under the giant lock; the map code itself is
+ * not (munmap, mprotect, brk run without it, fork drops it).  The lock is
+ * recursive, and taking it under the address-space lock is allowed.
+ */
+static void
+e_vref(struct vnode *vp)
+{
+	KERNEL_LOCK();
+	vref(vp);
+	KERNEL_UNLOCK();
+}
+
 static void
 entry_free(struct vm_map_entry *e)
 {
-	if (e->e_vp)
+	if (e->e_vp) {
+		KERNEL_LOCK();
 		vrele(e->e_vp);
+		KERNEL_UNLOCK();
+	}
 	free(e, M_DEVBUF, sizeof(*e));
 }
 
 void
 uvm_init(void)
 {
+	if (cmdline_get("nofaultaround"))
+		fault_around_on = 0;
 	sigcode_pa = uvm_page_alloc_pa(UVM_ZERO);
 	memcpy((void *)PHYS_TO_DMAP(sigcode_pa), sigcode, esigcode - sigcode);
 	dcache_wb_poc(PHYS_TO_DMAP(sigcode_pa), PAGE_SIZE);
@@ -54,17 +186,50 @@ uvmspace_alloc(void)
 	return vm;
 }
 
+/*
+ * Page-fault profile (kern.1003, struct faultprof): phase times summed
+ * over all faults while on.  fp_on 2 also turns the lookup hint off, to
+ * measure what it saves.
+ */
+struct faultprof faultprof;
+
+static inline uint64_t
+fp_now(void)
+{
+	return READ_SPECIALREG(cntvct_el0);
+}
+#define FP_ADD(f, v) \
+	__atomic_add_fetch(&faultprof.f, (v), __ATOMIC_RELAXED)
+
+/*
+ * The entry holding va.  vm_hint is the entry the last lookup found: a
+ * fault usually lands in the same mapping as the one before, and the
+ * list walk is linear in the number of mappings (a dynamically linked
+ * program has dozens).  The hint is only a pointer compared against
+ * the list under the address-space lock; any map change clears it.
+ */
 struct vm_map_entry *
 uvm_lookup(struct vmspace *vm, vaddr_t va)
 {
-	struct vm_map_entry *e;
+	struct vm_map_entry *e = vm->vm_hint;
+	uint64_t walked = 0;
 
+	if (e != NULL && faultprof.fp_on != 2 && va >= e->e_start &&
+	    va < e->e_end)
+		return e;
 	TAILQ_FOREACH(e, &vm->vm_entries, e_list) {
+		walked++;
 		if (va < e->e_start)
-			return NULL;
-		if (va < e->e_end)
+			break;
+		if (va < e->e_end) {
+			vm->vm_hint = e;
+			if (faultprof.fp_on)
+				FP_ADD(fp_walked, walked);
 			return e;
+		}
 	}
+	if (faultprof.fp_on)
+		FP_ADD(fp_walked, walked);
 	return NULL;
 }
 
@@ -159,7 +324,7 @@ clip(struct vmspace *vm, vaddr_t va)
 	*n = *e;
 	n->e_start = va;
 	if (n->e_vp) {
-		vref(n->e_vp);
+		e_vref(n->e_vp);
 		off_t adv = va - e->e_start;
 		n->e_off += adv;
 		n->e_filesz = n->e_filesz > adv ? n->e_filesz - adv : 0;
@@ -170,8 +335,8 @@ clip(struct vmspace *vm, vaddr_t va)
 	TAILQ_INSERT_AFTER(&vm->vm_entries, e, n, e_list);
 }
 
-int
-uvm_unmap(struct vmspace *vm, vaddr_t s, vaddr_t e)
+static int
+uvm_unmap_locked(struct vmspace *vm, vaddr_t s, vaddr_t e)
 {
 	struct vm_map_entry *ent, *next;
 
@@ -182,6 +347,7 @@ uvm_unmap(struct vmspace *vm, vaddr_t s, vaddr_t e)
 		    (ent->e_flags & ME_IMMUTABLE))
 			return EPERM;
 	vm->vm_gen++;
+	vm->vm_hint = NULL;
 	clip(vm, s);
 	clip(vm, e);
 	for (ent = TAILQ_FIRST(&vm->vm_entries); ent; ent = next) {
@@ -229,8 +395,8 @@ find_space(struct vmspace *vm, vaddr_t hint, size_t len)
 	return va;
 }
 
-int
-uvm_map(struct vmspace *vm, vaddr_t *vap, size_t len, int prot, int flags,
+static int
+uvm_map_locked(struct vmspace *vm, vaddr_t *vap, size_t len, int prot, int flags,
     struct vnode *vp, off_t off, off_t filesz, int fixed)
 {
 	struct vm_map_entry *n, *ent;
@@ -246,7 +412,7 @@ uvm_map(struct vmspace *vm, vaddr_t *vap, size_t len, int prot, int flags,
 		    va + len > VM_MAXUSER_ADDRESS || va + len < va)
 			return EINVAL;
 		if (!uvm_range_free(vm, va, va + len) &&
-		    (err = uvm_unmap(vm, va, va + len)) != 0)
+		    (err = uvm_unmap_locked(vm, va, va + len)) != 0)
 			return err;
 	} else {
 		va = find_space(vm, *vap, len);
@@ -261,7 +427,7 @@ uvm_map(struct vmspace *vm, vaddr_t *vap, size_t len, int prot, int flags,
 	n->e_flags = flags;
 	n->e_vp = vp;
 	if (vp)
-		vref(vp);
+		e_vref(vp);
 	n->e_off = off;
 	n->e_filesz = filesz;
 	TAILQ_FOREACH(ent, &vm->vm_entries, e_list)
@@ -275,8 +441,8 @@ uvm_map(struct vmspace *vm, vaddr_t *vap, size_t len, int prot, int flags,
 	return 0;
 }
 
-int
-uvm_protect(struct vmspace *vm, vaddr_t s, vaddr_t e, int prot)
+static int
+uvm_protect_locked(struct vmspace *vm, vaddr_t s, vaddr_t e, int prot)
 {
 	struct vm_map_entry *ent;
 
@@ -288,6 +454,7 @@ uvm_protect(struct vmspace *vm, vaddr_t s, vaddr_t e, int prot)
 		    (ent->e_flags & ME_IMMUTABLE))
 			return EPERM;
 	vm->vm_gen++;
+	vm->vm_hint = NULL;
 	clip(vm, s);
 	clip(vm, e);
 	TAILQ_FOREACH(ent, &vm->vm_entries, e_list) {
@@ -316,27 +483,229 @@ uvm_protect(struct vmspace *vm, vaddr_t s, vaddr_t e, int prot)
 	return 0;
 }
 
+int
+uvm_unmap(struct vmspace *vm, vaddr_t s, vaddr_t e)
+{
+	int err;
+
+	vm_lock(vm);
+	err = uvm_unmap_locked(vm, s, e);
+	vm_unlock(vm);
+	return err;
+}
+
+int
+uvm_map(struct vmspace *vm, vaddr_t *vap, size_t len, int prot, int flags,
+    struct vnode *vp, off_t off, off_t filesz, int fixed)
+{
+	int err;
+
+	vm_lock(vm);
+	err = uvm_map_locked(vm, vap, len, prot, flags, vp, off, filesz,
+	    fixed);
+	vm_unlock(vm);
+	return err;
+}
+
+int
+uvm_protect(struct vmspace *vm, vaddr_t s, vaddr_t e, int prot)
+{
+	int err;
+
+	vm_lock(vm);
+	err = uvm_protect_locked(vm, s, e, prot);
+	vm_unlock(vm);
+	return err;
+}
+
 vaddr_t
 uvm_sigcode_map(struct vmspace *vm)
 {
 	vaddr_t va = SIGCODE_VA;
 
-	uvm_map(vm, &va, PAGE_SIZE, PROT_READ | PROT_EXEC,
+	vm_lock(vm);
+	uvm_map_locked(vm, &va, PAGE_SIZE, PROT_READ | PROT_EXEC,
 	    ME_SIGCODE | ME_IMMUTABLE, NULL, 0, 0, 1);
 	uvm_page_ref(sigcode_pa);
 	pmap_enter(vm->vm_pmap, va, sigcode_pa, PROT_READ | PROT_EXEC, 0);
+	vm_unlock(vm);
 	return va;
 }
 
+static int fault_locked(struct vmspace *, vaddr_t, int, int);
+
+/*
+ * A fault takes the address-space lock only.  The giant lock is added
+ * for the paths that read a file or swap (the VFS and the swap area
+ * still run under it): a page backed by a vnode that is not resident,
+ * or a swap marker.  Everything else (zero-fill, copy-on-write, the
+ * pagedaemon's access-flag faults) runs beside other CPUs' syscalls.
+ */
 int
 uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
+{
+	struct vm_map_entry *e;
+	uint64_t *pte, t0 = 0, t1;
+	int giant = 0, err;
+
+	if (faultprof.fp_on)
+		t0 = fp_now();
+	vm_lock(vm);
+	if (t0) {
+		t1 = fp_now();
+		FP_ADD(fp_lock, t1 - t0);
+	}
+	e = uvm_lookup(vm, trunc_page(va));
+	if (e != NULL && !KERNEL_LOCKED()) {
+		pte = pmap_pte_raw(vm->vm_pmap, trunc_page(va));
+		if ((pte && IS_SWP(*pte)) ||
+		    (e->e_vp && (pte == NULL || !(*pte & 1)))) {
+			/* giant -> vmspace lock: let go, take both in order */
+			int d = vm_lock_release_all(vm);
+			KERNEL_LOCK();
+			vm_lock_reacquire(vm, d);
+			giant = 1;
+		}
+	}
+	err = fault_locked(vm, va, write, exec);
+	if (giant)
+		KERNEL_UNLOCK();
+	vm_unlock(vm);
+	if (t0) {
+		FP_ADD(fp_faults, 1);
+		FP_ADD(fp_total, fp_now() - t0);
+	}
+	return err;
+}
+
+/*
+ * A page for a fault.  Waiting for one (the pagedaemon has to swap
+ * something out) must not keep the address-space lock: the pagedaemon
+ * skips locked address spaces, and the faulting process is often the
+ * one whose pages have to go (swaptest died of SIGSEGV after the 10 s
+ * no-progress limit).  The lock is let go only when the fault is its
+ * sole holder: nested callers (fork, futex, ptrace) walk map entries
+ * across the call.  Callers revalidate with vm_gen and the PTE.
+ */
+paddr_t
+uvm_fault_page_alloc(struct vmspace *vm, int flags)
+{
+	paddr_t pa;
+	int depth;
+
+	extern size_t swap_lowat;
+
+	/* no memory pressure: the plain allocator, no lock juggling */
+	if ((!uvm_swap_enabled() || uvm_page_nfree() > swap_lowat) &&
+	    (pa = uvm_pages_alloc(0, flags)) != 0)
+		return pa;
+	if (vm->vm_lock.vl_depth != 1)
+		return uvm_page_alloc_wait(flags);
+	depth = vm_lock_release_all(vm);
+	pa = uvm_page_alloc_wait(flags);
+	vm_lock_reacquire(vm, depth);
+	return pa;
+}
+
+/*
+ * Fault-around for file-backed private mappings (program text, data,
+ * mmap'd files).  There is no page cache: every page is a private copy
+ * read from the vnode, and a program touching its text page by page
+ * paid one trap and one 4 KiB read each.  Here one fault reads the run
+ * of untouched pages around va, inside one aligned 64 KiB window, the
+ * entry and the file, with one read into a contiguous block, and maps
+ * them all.  Pages past the file's end are left to the zero-fill path.
+ * Returns 0 when va got mapped, -1 to fall back to the single-page path
+ * (no contiguous block free, or a lone page).
+ */
+#define FA_PAGES	16
+#define fault_around_maps	faultprof.fp_famaps
+#define fault_around_runs	faultprof.fp_faruns
+
+static int
+fault_around(struct vmspace *vm, struct vm_map_entry *e, vaddr_t va)
+{
+	vaddr_t ws = va & ~((vaddr_t)FA_PAGES * PAGE_SIZE - 1);
+	vaddr_t we = ws + FA_PAGES * PAGE_SIZE;
+	vaddr_t fend = e->e_start + round_page((vaddr_t)e->e_filesz);
+	vaddr_t s, end;
+	uint64_t *pte;
+	size_t n, bytes, resid;
+	paddr_t blk;
+	int order, err;
+
+	extern size_t swap_lowat;
+
+	/* under memory pressure read only what was asked for */
+	if (!fault_around_on ||
+	    (uvm_swap_enabled() && uvm_page_nfree() < 2 * swap_lowat))
+		return -1;
+	if (ws < e->e_start)
+		ws = e->e_start;
+	if (we > e->e_end)
+		we = e->e_end;
+	if (we > fend)
+		we = fend;
+	/* the run of empty PTEs around va (a swapped or mapped page ends it) */
+	for (s = va; s > ws; s -= PAGE_SIZE) {
+		pte = pmap_pte_raw(vm->vm_pmap, s - PAGE_SIZE);
+		if (pte && *pte != 0)
+			break;
+	}
+	for (end = va + PAGE_SIZE; end < we; end += PAGE_SIZE) {
+		pte = pmap_pte_raw(vm->vm_pmap, end);
+		if (pte && *pte != 0)
+			break;
+	}
+	n = (end - s) / PAGE_SIZE;
+	if (n < 2)
+		return -1;
+	for (order = 0; (1UL << order) < n; order++)
+		;
+	if ((blk = uvm_pages_alloc(order, 0)) == 0)
+		return -1;
+	uvm_pages_split(blk, order);
+	bytes = MIN((off_t)(n * PAGE_SIZE), e->e_filesz - (off_t)(s - e->e_start));
+	vref(e->e_vp);
+	err = vn_rdwr(UIO_READ, e->e_vp, (void *)PHYS_TO_DMAP(blk), bytes,
+	    e->e_off + (s - e->e_start), &resid);
+	vrele(e->e_vp);
+	if (err == 0)
+		memset((char *)PHYS_TO_DMAP(blk) + (bytes - resid), 0,
+		    n * PAGE_SIZE - (bytes - resid));
+	for (size_t i = 0; i < (1UL << order); i++) {
+		paddr_t pa = blk + i * PAGE_SIZE;
+		vaddr_t pva = s + i * PAGE_SIZE;
+
+		/* the read may sleep: map only what is still empty */
+		pte = i < n ? pmap_pte_raw(vm->vm_pmap, pva) : NULL;
+		if (err || i >= n || (pte && *pte != 0)) {
+			uvm_page_free_pa(pa);
+			continue;
+		}
+		pmap_enter(vm->vm_pmap, pva, pa, e->e_prot, 0);
+		vm->vm_rss++;
+		fault_around_maps++;
+	}
+	fault_around_runs++;
+	return err ? err : 0;
+}
+
+static int
+fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
 {
 	struct vm_map_entry *e;
 	uint64_t *pte;
 	paddr_t pa, npa;
 
+	uint64_t t0 = faultprof.fp_on ? fp_now() : 0, t1;
+
 	va = trunc_page(va);
 	e = uvm_lookup(vm, va);
+	if (t0) {
+		t1 = fp_now();
+		FP_ADD(fp_lookup, t1 - t0);
+	}
 	if (e == NULL || (e->e_flags & ME_GUARD))
 		return EFAULT;
 	if ((write && !(e->e_prot & PROT_WRITE)) ||
@@ -345,8 +714,10 @@ uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
 		return EACCES;
 
 	pte = pmap_pte_raw(vm->vm_pmap, va);
-	if (pte && IS_SWP(*pte))
+	if (pte && IS_SWP(*pte)) {
+		KASSERT(KERNEL_LOCKED());
 		return uvm_swap_in(vm, va, e, *pte);
+	}
 	if (pte && (*pte & 1)) {
 		/* the pagedaemon clears the Access Flag to see use */
 		if (!(*pte & ATTR_AF)) {
@@ -363,11 +734,13 @@ uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
 			pmap_enter(vm->vm_pmap, va, pa, e->e_prot, 0);
 			return 0;
 		}
-		if ((npa = uvm_page_alloc_wait(0)) == 0)
+		u_int cgen = vm->vm_gen;
+		if ((npa = uvm_fault_page_alloc(vm, 0)) == 0)
 			return ENOMEM;
 		/* the wait may have slept: the page may have moved on */
 		pte = pmap_pte(vm->vm_pmap, va);
-		if (pte == NULL || (*pte & ATTR_ADDR_MASK) != pa ||
+		if (vm->vm_gen != cgen || pte == NULL ||
+		    (*pte & ATTR_ADDR_MASK) != pa ||
 		    !(*pte & ATTR_SW_COW)) {
 			uvm_page_free_pa(npa);
 			return 0;
@@ -385,9 +758,23 @@ uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
 	 * the first sleep and rechecked after it (and again after the file
 	 * read), so a stale entry is never used.
 	 */
+	if (e->e_vp && va - e->e_start < (vaddr_t)e->e_filesz &&
+	    fault_around(vm, e, va) == 0)
+		return 0;
 	u_int gen = vm->vm_gen;
-	if ((npa = uvm_page_alloc_wait(UVM_ZERO)) == 0)
+	if (t0)
+		t0 = fp_now();
+	if ((npa = uvm_fault_page_alloc(vm, 0)) == 0)
 		return ENOMEM;
+	if (t0) {
+		t1 = fp_now();
+		memset((void *)PHYS_TO_DMAP(npa), 0, PAGE_SIZE);
+		uint64_t t2 = fp_now();
+		FP_ADD(fp_alloc, t2 - t0);
+		FP_ADD(fp_zero, t2 - t1);
+		FP_ADD(fp_zfod, 1);
+	} else
+		memset((void *)PHYS_TO_DMAP(npa), 0, PAGE_SIZE);
 	pte = pmap_pte_raw(vm->vm_pmap, va);
 	if (vm->vm_gen != gen ||
 	    (pte && ((*pte & 1) || IS_SWP(*pte)))) {	/* raced while we waited */
@@ -396,6 +783,7 @@ uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
 	}
 	if (e->e_vp) {
 		off_t rel = va - e->e_start;
+		KASSERT(KERNEL_LOCKED());
 		if (rel < e->e_filesz) {
 			size_t n = MIN((off_t)PAGE_SIZE, e->e_filesz - rel);
 			size_t resid;
@@ -424,7 +812,11 @@ uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
 			}
 		}
 	}
+	if (t0)
+		t0 = fp_now();
 	pmap_enter(vm->vm_pmap, va, npa, e->e_prot, 0);
+	if (t0)
+		FP_ADD(fp_enter, fp_now() - t0);
 	vm->vm_rss++;
 	return 0;
 }
@@ -493,6 +885,13 @@ uvmspace_fork(struct vmspace *old)
 	struct vmspace *vm = uvmspace_alloc();
 	struct vm_map_entry *e, *n;
 
+	/*
+	 * Still under the giant lock: the swap-out path drops this
+	 * address-space lock around its disk write and relies on the giant
+	 * lock to keep fork (and munmap etc.) out meanwhile.  Running fork
+	 * without it made swaptest segfault.
+	 */
+	vm_lock(old);
 	vm->vm_daddr = old->vm_daddr;
 	vm->vm_dend = old->vm_dend;
 	vm->vm_taddr = old->vm_taddr;
@@ -500,7 +899,7 @@ uvmspace_fork(struct vmspace *old)
 		n = entry_alloc();
 		*n = *e;
 		if (n->e_vp)
-			vref(n->e_vp);
+			e_vref(n->e_vp);
 		TAILQ_INSERT_TAIL(&vm->vm_entries, n, e_list);
 		if (e->e_flags & ME_SIGCODE) {
 			uvm_page_ref(sigcode_pa);
@@ -514,7 +913,7 @@ uvmspace_fork(struct vmspace *old)
 			    va += PAGE_SIZE) {
 				paddr_t pa;
 				if (!pmap_extract(old->vm_pmap, va, &pa)) {
-					uvm_fault(old, va, 0, 0);
+					fault_locked(old, va, 0, 0);
 					if (!pmap_extract(old->vm_pmap, va, &pa))
 						continue;	/* fault failed: leave hole */
 				}
@@ -526,7 +925,11 @@ uvmspace_fork(struct vmspace *old)
 		}
 		fork_private(old->vm_pmap, vm->vm_pmap, e);
 	}
+	vm->vm_hint = NULL;
+	KERNEL_LOCK();
 	shmfork(old, vm);	/* wave1-ipc */
+	KERNEL_UNLOCK();
+	vm_unlock(old);
 	return vm;
 }
 
@@ -535,9 +938,12 @@ uvmspace_free(struct vmspace *vm)
 {
 	struct vm_map_entry *e;
 
-	if (--vm->vm_refs > 0)
+	if (__atomic_sub_fetch(&vm->vm_refs, 1, __ATOMIC_ACQ_REL) > 0)
 		return;
+	/* no giant lock needed but for shm and vnodes (entry_free) */
+	KERNEL_LOCK();
 	shmexit(vm);		/* wave1-ipc */
+	KERNEL_UNLOCK();
 	while ((e = TAILQ_FIRST(&vm->vm_entries)) != NULL) {
 		release_range(vm, e, e->e_start, e->e_end);
 		if (e->e_flags & ME_SIGCODE)

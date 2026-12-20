@@ -211,23 +211,42 @@ process_domem(struct proc *p, struct process *tr, struct uio *uio, int req)
 
 	if (vm == NULL || (tr->ps_flags & (PS_ZOMBIE | PS_EXITING)))
 		return EFAULT;
+	char *bounce = malloc(PAGE_SIZE, M_TEMP, M_WAITOK);
+
 	while (uio->uio_resid > 0) {
 		vaddr_t va = (vaddr_t)uio->uio_offset;
 		size_t n = MIN(uio->uio_resid, PAGE_SIZE - (va & PAGE_MASK));
 		char *k;
 
-		if (va >= VM_MAXUSER_ADDRESS)
-			return EFAULT;
-		if ((k = tr_page(vm, va, write)) == NULL)
-			return uio->uio_resid ? EFAULT : 0;
-		if ((err = uiomove(k, n, uio)) != 0)
+		if (va >= VM_MAXUSER_ADDRESS) {
+			err = EFAULT;
 			break;
+		}
+		/*
+		 * Through a bounce buffer: uiomove may fault on the tracer's
+		 * own memory, which must not happen under the target's
+		 * address-space lock (two processes could wait on each other).
+		 */
+		if (write && (err = uiomove(bounce, n, uio)) != 0)
+			break;
+		vm_lock(vm);
+		if ((k = tr_page(vm, va, write)) == NULL) {
+			vm_unlock(vm);
+			err = EFAULT;
+			break;
+		}
 		if (write) {
+			memcpy(k, bounce, n);
 			/* the target may execute what we wrote (breakpoints) */
 			dcache_wb_poc((vaddr_t)k, n);
 			__asm volatile("ic ialluis; dsb ish; isb" ::: "memory");
-		}
+		} else
+			memcpy(bounce, k, n);
+		vm_unlock(vm);
+		if (!write && (err = uiomove(bounce, n, uio)) != 0)
+			break;
 	}
+	free(bounce, M_TEMP, PAGE_SIZE);
 	return err;
 }
 

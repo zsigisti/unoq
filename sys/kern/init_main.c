@@ -137,7 +137,7 @@ ramdisk_release(void)
 	}
 	if (n)
 		printf("memory: %zu KiB of ramdisk returned to the pool\n",
-		    n * PAGE_SIZE / 1024);
+		    (size_t)(n * PAGE_SIZE / 1024));
 }
 
 static void
