@@ -18,33 +18,67 @@ crux is a general benchmark; nothing in it knows about unoq except that its boar
 kernel's `hz` and the BORE switch to print them. Kernel changes are judged by the same tests
 run on Linux, and by small C programs that isolate one path (examples below).
 
-## Current numbers (`crux unoq`, 2026-12-19, after the fork change)
+## Current numbers (`crux unoq --peer`, 2026-12-20)
+
+Kernel `001a1ad` (the promoted build, `uname -v` base-f232c42-dirty-20261220.171407: known-bad
+fixes, witness, clean-page dropping), two full runs back to back with `crux peer` on the Linux
+host. The block is run 1; run 2 is within a few percent everywhere, and the table compares both
+with 2026-12-19.
 
 ```
-[CPU]  ST score 131  MT score 428  speedup 3.27x  (4 threads)
-       LZ4 ST 906 MB/s  SHA-256 ST 101.5 MB/s  sort ST 11.43 M/s
-[MEM]  STREAM copy 4.82  scale 4.76  add 3.32  triad 3.13 GB/s
-[OS]   syscall (getppid)        276 ns
-       pipe round trip          p50    5.7 us  p99    7.1 us  max   11.1 us  (n=5000)
-       fork + wait              p50    711 us  p99    724 us  max    806 us  (n=300)
-       fork + exec + wait       p50    872 us  p99    906 us  max   3693 us  (n=150)
-       page fault (anon)        1675 ns
-       mmap + munmap 64 KiB     3.3 us
-       file create/4K/unlink    p50   38.2 us  p99   46.4 us  max   2817 us  (n=500)
+[CPU]  ST score 131  MT score 426  speedup 3.26x  (4 threads)
+       LZ4 ST 907 MB/s  SHA-256 ST 101.5 MB/s  sort ST 11.42 M/s
+[MEM]  STREAM copy 4.83  scale 4.55  add 3.30  triad 3.10 GB/s
+[OS]   syscall (getppid)        293 ns
+       pipe round trip          p50    6.3 us  p99    7.7 us  max    9.9 us  (n=5000)
+       fork + wait              p50    734 us  p99    740 us  max    813 us  (n=300)
+       fork + exec + wait       p50   1025 us  p99   1079 us  max   4701 us  (n=150)
+       page fault (anon)        1081 ns
+       mmap + munmap 64 KiB     3.7 us
+       file create/4K/unlink    p50   36.5 us  p99   50.2 us  max   2433 us  (n=500)
 [SCHED] 8 hogs; hz 1000, BORE on
-       wake late (2 ms), idle   p50    1.2 us  p99   1002 us  max   1003 us  (n=500)
-       wake late (2 ms), load   p50   1002 us  p99   1003 us  max   1004 us  (n=500)
-       pipe round trip, load    p50    8.1 us  p99   10.0 us  max   12.9 us  (n=500)
-       UI frame 6 ms / 16 ms    p50   6464 us  p99   6988 us  max   7004 us  (n=300)  missed 0
-       fairness min/max         0.997
+       wake late (2 ms), idle   p50    1.2 us  p99   1002 us  max   1002 us  (n=500)
+       wake late (2 ms), load   p50   1002 us  p99   1002 us  max   1004 us  (n=500)
+       pipe round trip, load    p50    7.9 us  p99    9.1 us  max   12.2 us  (n=500)
+       UI frame 6 ms / 16 ms      p50   6516 us  p99   6990 us  max   6999 us  (n=300)  missed 0
+       fairness min/max         0.995
        nice 10 vs 0 share       17%
 [I/O]  raw device               /dev/rsd0c
-       raw seq read             43.4 MB/s     (239.6 since HS400, see eMMC)
-       raw seq read, hogs       43.3 MB/s     (210.4)
-       raw random 4K read       p50    263 us  p99    331 us  max   2406 us  (n=1000)
-       file write + fsync       13.6 MB/s  (/)
-       TCP to 10.0.0.1:5201     board->peer 38.6 MiB/s  peer->board 33.4 MiB/s
+       raw seq read             248.2 MB/s
+       raw seq read, hogs       247.8 MB/s
+       raw random 4K read       p50    180 us  p99    195 us  max   2319 us  (n=1000)
+       file write + fsync       23.4 MB/s  (.)
+       TCP to 10.0.0.1:5201     board->peer 38.6 MiB/s  peer->board 33.2 MiB/s
+[SMP]  1 vs 4 processes          ops/s 1 -> N      speedup
+       syscall getppid            1708387 -> 4890110   2.86x
+       anon faults 1 MiB             3267 -> 8033      2.46x
+       anon faults, threads          3340 -> 1361      0.41x
+       mmap+munmap 64K             264142 -> 304859    1.15x
+       fork+wait                     1354 -> 1204      0.89x
+[OS+]  fork + wait, 256 MiB      p50   10.5 ms  p99   10.7 ms  max   10.8 ms  (n=30)
+       page fault (file, cached) 22741 ns
+[I/O+] 4K write + fsync         p50   1273 us  p99   7353 us  max   9376 us  (n=200)
+       file read, cached, 64K   178 MB/s
+       raw seq read, 64K reqs   249.3 MB/s
 ```
+
+| | 2026-12-19 | 2026-12-20 run 1 / run 2 | |
+|---|---|---|---|
+| ST / MT score | 131 / 428 | 131 / 426, 131 / 430 | same |
+| syscall (getppid) | 276 ns | 293 ns, 293 ns | 6% slower |
+| page fault (anon) | 1675 ns | 1081 ns, 1071 ns | 36% faster |
+| fork + wait p50 | 711 us | 734 us, 770 us | 3-8% slower |
+| fork + exec + wait p50 | 872 us | 1025 us, 1100 us | 18-26% slower |
+| raw seq read (HS400) | 239.6 MB/s | 248.2, 249.3 MB/s | 4% faster |
+| raw random 4K p50 / p99 | 178 / 215 us | 180 / 195, 177 / 194 us | p99 better |
+| file write + fsync | 24.6 MB/s | 23.4, 22.8 MB/s | card variance |
+| TCP board → host / host → board | 38.6 / 33.4 MiB/s | 38.6 / 33.2, 39.0 / 33.1 MiB/s | same |
+
+Neither change was bisected. The fork + exec slowdown is the one to chase. Two candidates
+from 2026-12-20's commits: file pages are now mapped read-only with the clean-file bit, so
+the first write to each data page faults a second time; and every executable mapping is
+counted for `ETXTBSY` under the giant lock. The faster anonymous fault probably comes from the
+fault path running under the per-vmspace `vm_lock` instead of the giant lock (same day).
 
 crux's fork and fork+exec are slower than a small C program's because crux itself is a large
 process (fork costs per resident page, see below). File write + `fsync` varies between 13 and
@@ -128,11 +162,11 @@ reads back identical at the new speed.
 
 | Raw read (board) | Firmware HS 48 MHz | HS400 192 MHz |
 |---|---|---|
-| sequential, `crux unoq` | 43.5 MB/s | 239.6 MB/s |
-| sequential, 8 CPU hogs | 43.3 MB/s | 210.4 MB/s |
+| sequential, `crux unoq` | 43.5 MB/s | 248-249 MB/s (239.6 on 2026-12-19) |
+| sequential, 8 CPU hogs | 43.3 MB/s | 248-250 MB/s (210.4 on 2026-12-19) |
 | sequential, `dd bs=1m` 512 MiB | 43.6 MB/s | 188 MB/s |
 | random 4K p50 / p99 | 263 / 331 us | 178 / 215 us |
-| file write + `fsync` | 13.6-19.3 MB/s | 24.6 MB/s |
+| file write + `fsync` | 13.6-19.3 MB/s | 22.8-24.6 MB/s |
 
 Checks done: the first 470 MiB of the disk hash the same read at HS400 and at the firmware's
 HS (sha256). On top of that, at HS400:
@@ -155,17 +189,43 @@ both ends (`tests/net/ncm-bench.sh`); USB 2.0 high speed carries about 45-53 MiB
 | host to board | 32-34 MiB/s |
 | board to host | 37-40 MiB/s |
 
-`crux unoq --peer` agrees: board to host 40.0 MiB/s, host to board 32.9 MiB/s. The NCM
+`crux unoq --peer` agrees: board to host 38.6-39.0 MiB/s, host to board 33.1-33.2 MiB/s
+(2026-12-20). The NCM
 endpoints use 16-TRB rings (from 24/12 MiB/s with single TRBs). SuperSpeed is blocked by the
 board's ANX7625 (no OCM firmware), see `known-issues.md`.
+
+## SMP scaling
+
+`crux unoq`'s [SMP] rows run the same operation in 1 and in 4 processes (or threads) and
+compare throughput. Two runs on 2026-12-20 gave the same ratios to two digits:
+
+| Operation | 1 → 4 | Why |
+|---|---|---|
+| CPU work (MT score vs ST × 4) | 3.26-3.29× | no kernel involvement |
+| syscall `getppid` | 2.86× | the syscall path still takes the giant lock briefly |
+| anonymous faults, 4 processes | 2.46× | each process has its own `vm_lock` |
+| mmap + munmap 64 KiB | 1.15-1.17× | map changes run under the giant lock |
+| fork + wait | 0.89-0.90× | fork runs under the giant lock; adding CPUs costs |
+| anonymous faults, 4 threads of one process | 0.41× | all four contend for one `vm_lock` |
+
+(An earlier run the same afternoon, without `--peer` and on a freshly booted board, gave 2.44×
+for `getppid` and 2.31× for faults; the rest matched.)
 
 ## Known slow paths
 
 What `crux unoq` shows is slow, worst first.
 
-1. **Page fault.** 1.0-1.7 us per anonymous page (exception, map lookup, table walks,
-   zeroing); about what Linux takes on an A53.
-2. **eMMC writes.** 24.6 MB/s write + `fsync` at HS400 is the card's programming speed, not
+1. **Threads faulting in one process.** 0.41× with 4 threads: one `vm_lock` per address
+   space serializes them (see SMP scaling). Fork (0.9×) and mmap (1.15×) are held back by the
+   giant lock the same way.
+2. **File-mapping faults.** 22-23 us per page with the file cached: there is no page cache, so
+   each fault copies the data out of the buffer cache into a fresh page (fault-around reads up
+   to 64 KiB per fault). An anonymous fault is about 1.1 us.
+3. **fork + exec.** 1025-1100 us from crux (a large process), up from 872 us on 2026-12-19;
+   see Current numbers.
+4. **Page fault.** 1.1 us per anonymous page (exception, map lookup, table walks, zeroing);
+   about what Linux takes on an A53.
+5. **eMMC writes.** 23-25 MB/s write + `fsync` at HS400 is the card's programming speed, not
    the bus; random 4K reads (178 us at queue depth 1) are the card's own latency too. Command
    queueing (CQE, which the device tree allows) would overlap requests.
 
