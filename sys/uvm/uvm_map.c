@@ -360,6 +360,14 @@ uvm_unmap_locked(struct vmspace *vm, vaddr_t s, vaddr_t e)
 		TAILQ_REMOVE(&vm->vm_entries, ent, e_list);
 		entry_free(ent);
 	}
+	/*
+	 * clip() looks entries up, which sets the hint again, to entries
+	 * this loop may just have freed.  A dangling hint matched another
+	 * process's entry once the memory was reused (same address layout),
+	 * and the fault mapped with that entry's protection: a read-only
+	 * page in a writable mapping, faulting forever (smpstress faults).
+	 */
+	vm->vm_hint = NULL;
 	return 0;
 }
 
