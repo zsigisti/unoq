@@ -234,6 +234,25 @@ uvm_pages_free(paddr_t pa, int order)
 	spin_unlock(&pglock);
 }
 
+/*
+ * Give the allocator a frame it never managed (a reserved part of the
+ * kernel image, such as the boot ramdisk once root is up).
+ */
+void
+uvm_page_donate(paddr_t pa)
+{
+	uint32_t i = (uint32_t)atop(pa - pbase);
+
+	KASSERT(pa >= pbase && i < npages);
+	spin_lock(&pglock);
+	pages[i].flags = 0;
+	pages[i].refs = 0;
+	nfree++;
+	ntotal++;
+	free_block(i, 0);
+	spin_unlock(&pglock);
+}
+
 void
 uvm_page_free_pa(paddr_t pa)
 {
