@@ -1008,6 +1008,11 @@ sleep_interlocked(const volatile void *chan, int pri, const char *wmesg,
 	p->p_wmesg = wmesg;
 	p->p_slptimeo = 0;
 	p->p_sleepend = timo ? ticks + timo : 0;
+	if ((p->p_sleepns = p->p_sleepns_req) != 0) {
+		p->p_sleepns_req = 0;
+		p->p_hrcpu = cpu_number();
+		agtimer_hr_arm(p->p_sleepns);
+	}
 	if (pri & PCATCH)
 		p->p_flag |= P_SINTR;
 	else
@@ -1021,6 +1026,7 @@ sleep_interlocked(const volatile void *chan, int pri, const char *wmesg,
 	p->p_flag &= ~P_SINTR;
 	p->p_wchan = NULL;
 	p->p_sleepend = 0;
+	p->p_sleepns = 0;
 	if (p->p_slptimeo)
 		err = EWOULDBLOCK;
 	spin_unlock(&sched_lock);
@@ -1041,6 +1047,58 @@ signalled_unlock:
 			intr_restore(daif);
 	}
 	return err;
+}
+
+static void wake(struct proc *);
+
+/*
+ * Sleep until the absolute time deadline (nsecuptime) at the latest, with
+ * the timer interrupt programmed for it rather than the next tick: a 2 ms
+ * nanosleep woke ~1 ms late at hz 1000.  EWOULDBLOCK when it expired.
+ */
+int
+tsleep_until(const volatile void *chan, int pri, const char *wmesg,
+    uint64_t deadline)
+{
+	uint64_t now = nsecuptime();
+
+	if (deadline <= now)
+		return EWOULDBLOCK;
+	curproc->p_sleepns_req = deadline;
+	/* the tick timeout stays as a backstop, one tick past the deadline */
+	int err = tsleep_nsec(chan, pri, wmesg, deadline - now + tick_nsec);
+	curproc->p_sleepns_req = 0;
+	return err;
+}
+
+/*
+ * Timer interrupt on cpu: wake every sleeper whose exact deadline passed
+ * and return the earliest deadline still armed on this CPU (0: none).
+ */
+uint64_t
+sched_hrexpire(uint64_t now, int cpu)
+{
+	struct proc *q, *nq;
+	uint64_t next = 0;
+	int woke = 0;
+
+	spin_lock(&sched_lock);
+	for (q = TAILQ_FIRST(&sleepq); q; q = nq) {
+		nq = TAILQ_NEXT(q, p_runq);
+		if (q->p_sleepns == 0)
+			continue;
+		if (q->p_sleepns <= now) {
+			q->p_sleepns = 0;
+			q->p_slptimeo = 1;
+			wake(q);
+			woke = 1;
+		} else if (q->p_hrcpu == cpu && (next == 0 || q->p_sleepns < next))
+			next = q->p_sleepns;
+	}
+	if (woke)
+		curcpu()->ci_want_resched = 1;
+	spin_unlock(&sched_lock);
+	return next;
 }
 
 int

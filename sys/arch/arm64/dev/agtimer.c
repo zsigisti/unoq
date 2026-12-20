@@ -1,5 +1,6 @@
 /* ARM generic timer, EL1 virtual timer (PPI 27 = INTID 27). */
 #include <sys/systm.h>
+#include <sys/proc.h>
 #include <machine/cpufunc.h>
 #include <machine/intr.h>
 #include <machine/cpu.h>
@@ -31,12 +32,56 @@ delay(unsigned usec)
 		;
 }
 
+/*
+ * Each CPU's virtual timer is programmed with an absolute compare value
+ * (CVAL): the earlier of its next tick and its earliest exact sleep
+ * deadline (tsleep_until).  The tick keeps its own schedule, so deadline
+ * interrupts in between don't shift it.
+ */
+static uint64_t	next_tick[MAXCPUS];	/* counter value of the next tick */
+static uint64_t	hr_next[MAXCPUS];	/* counter value, 0 none */
+
+static uint64_t
+ns_to_cnt(uint64_t ns)
+{
+	return (ns / 1000000000ULL) * freq +
+	    (ns % 1000000000ULL) * freq / 1000000000ULL;
+}
+
+static void
+program(int c)
+{
+	uint64_t cval = next_tick[c];
+
+	if (hr_next[c] != 0 && hr_next[c] < cval)
+		cval = hr_next[c];
+	WRITE_SPECIALREG(cntv_cval_el0, cval);
+	WRITE_SPECIALREG(cntv_ctl_el0, 1);
+	isb();
+}
+
 static void
 arm_next(void)
 {
-	WRITE_SPECIALREG(cntv_tval_el0, interval);
-	WRITE_SPECIALREG(cntv_ctl_el0, 1);
-	isb();
+	int c = cpu_number();
+
+	next_tick[c] = READ_SPECIALREG(cntvct_el0) + interval;
+	program(c);
+}
+
+/* tsleep_until, under sched_lock: make sure this CPU fires by deadline */
+void
+agtimer_hr_arm(uint64_t deadline_ns)
+{
+	int c = cpu_number();
+	uint64_t cnt = ns_to_cnt(deadline_ns);
+
+	if (interval == 0)
+		return;
+	if (hr_next[c] == 0 || cnt < hr_next[c]) {
+		hr_next[c] = cnt;
+		program(c);
+	}
 }
 
 static int	phys_irq = -1;
@@ -57,8 +102,22 @@ agtimer_intr(void *arg, struct trapframe *tf)
 		WRITE_SPECIALREG(cntp_ctl_el0, 1);
 		isb();
 	} else {
+		int c = cpu_number();
+		uint64_t now = READ_SPECIALREG(cntvct_el0);
+
 		agtimer_virt_irqs++;
-		arm_next();
+		if (hr_next[c] != 0 && now >= hr_next[c]) {
+			uint64_t n = sched_hrexpire(nsecuptime(), c);
+			hr_next[c] = n ? ns_to_cnt(n) : 0;
+		}
+		if (now < next_tick[c]) {	/* only a deadline was due */
+			program(c);
+			return 1;
+		}
+		next_tick[c] += interval;
+		if (next_tick[c] <= now)	/* fell behind: no burst */
+			next_tick[c] = now + interval;
+		program(c);
 	}
 	last_tick_cnt = READ_SPECIALREG(cntvct_el0);
 	if (cpu_number() == 0)
