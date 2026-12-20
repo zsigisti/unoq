@@ -18,7 +18,7 @@
 #include <sys/fcntl.h>
 #include <sys/device.h>
 #include <machine/cpu.h>
-#include <machine/cpu.h>
+#include <uvm/uvm_extern.h>
 #include <machine/cpufunc.h>
 #include <uvm/uvm_extern.h>
 
@@ -115,6 +115,31 @@ mount_disk_root(void)
 	return mp;
 }
 
+/*
+ * The ramdisk is part of the kernel image, which stays reserved; once
+ * root is up (it was copied into tmpfs, or the root is on disk) nothing
+ * reads it again, so its frames go to the page pool.
+ */
+static void
+ramdisk_release(void)
+{
+	vaddr_t s = round_page((vaddr_t)ramdisk_start);
+	vaddr_t e = trunc_page((vaddr_t)ramdisk_end);
+	size_t n = 0;
+	paddr_t pa;
+
+	for (vaddr_t va = s; va < e; va += PAGE_SIZE) {
+		if (!pmap_kextract(va, &pa))
+			continue;
+		pmap_kremove(va, PAGE_SIZE);
+		uvm_page_donate(trunc_page(pa));
+		n++;
+	}
+	if (n)
+		printf("memory: %zu KiB of ramdisk returned to the pool\n",
+		    n * PAGE_SIZE / 1024);
+}
+
 static void
 vfs_init_root(void)
 {
@@ -138,6 +163,7 @@ vfs_init_root(void)
 		    (size_t)(ramdisk_end - ramdisk_start) / 1024);
 	} else
 		printf("root: empty tmpfs (no ramdisk)\n");
+	ramdisk_release();
 
 	mount_on("/dev", tmpfs_mount("dev", 0755));
 	make_node("/dev/console", VCHR, 0600, makedev(CDEV_CONS, 0));

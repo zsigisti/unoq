@@ -27,5 +27,6 @@ int	uvm_page_unref(paddr_t);	/* frees on last ref, returns new count */
 void	uvm_page_stats(size_t *total, size_t *free);
 size_t	uvm_page_nfree(void);
 paddr_t	uvm_page_alloc_wait(int flags);	/* sleeps for the pagedaemon; 0 = none */
+void	uvm_page_donate(paddr_t);	/* add an unmanaged frame to the pool */
 void	uvm_reserve(paddr_t, size_t);	/* before init: keep out of pool */
 #endif
