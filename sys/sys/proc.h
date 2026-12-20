@@ -337,6 +337,7 @@ void	 sched_kick(struct proc *);
 /* kern_fork.c */
 int	 fork1(struct proc *, int flags, pid_t *);
 struct proc *kthread_create(void (*)(void *), void *, const char *);
+void	 kthread_exit(void) __attribute__((noreturn));
 #define FORK_VFORK	0x1
 
 /* kern_exit.c */
