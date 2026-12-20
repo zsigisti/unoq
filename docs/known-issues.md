@@ -24,7 +24,8 @@ first within each section.
   panic=reboot), mutex spin report, loader log in \EFI\unoq\efiboot.log,
   loader claims /reserved-memory from UEFI.
 - Usable RAM on the board dropped from 1777 to 1639 MiB with the bigger
-  kernel/ramdisk image; not looked into.
+  kernel/ramdisk image. Mostly the ramdisk: since 24cbaee its frames go
+  back to the pool once root is up (board 1757 -> 1800 MiB).
 
 ## Hardware ports in progress
 - GENI UART (sys/dev/qcom/qcuart.c, port of OpenBSD qcuart + engine
@@ -181,7 +182,6 @@ first within each section.
   while the PC gets 12.8 MB/s from the same server; the receive window
   does grow (~360 KB) and there are no long stalls. Not found yet.
 - No sshd yet (net phase 4 in `docs/netport.md`).
-- No sshd yet.
 - DHCP (2026-11-19, QEMU only so far): /etc/rc runs resolvd and
   dhcpleased and sets `inet autoconf` on ecm0/vio0. An interface without
   a lease after 5 s gets a fallback: ecm0 10.0.0.2/24 plus a default
@@ -197,10 +197,11 @@ first within each section.
   Not run on the board: ecm0 reports its link as always up (above), so
   dhcpleased sends DISCOVERs into a closed link until the host opens it,
   and boot waits the full 5 s whenever the host side has no DHCP server.
-- resolvd uses kevent(2) directly; it is linked with userland/kqshim, a
-  poll(2)/fstat(2) emulation of kqueue. It sees /etc/resolv.conf being
-  written or deleted within a second, but not renamed away (NOTE_RENAME).
-  libevent programs (dhcpleased, tmux) fall back to poll by themselves.
+- resolvd and the libevent programs (dhcpleased, tmux) use the kernel's
+  kqueue (OpenBSD kern_event.c, 24da2fb); userland/kqshim is gone.
+- dhcpleased (and any program calling setproctitle) died of SIGSEGV
+  from 2026-12-19 until 87a35df: vm.psstrings pointed at a bare stack
+  top, so rc always used the static fallbacks. Fixed; QEMU leases again.
 - bpf: `/dev/bpf` is a cloning device (spec_open_clone in
   spec_vnops.c, 255 units). There is no vdevgone(): when an interface
   detaches its bpf descriptors are detached and wake with EIO instead of
@@ -210,8 +211,8 @@ first within each section.
 - Board over USB (ecm0, 2026-11-19): host->board 20 MB/s, board->host
   14-19 MB/s (100 MB nc). Fixed: board->host was 1.3 MB/s because
   poll(2) on a socket never got woken (TCP only wakes writers when
-  sb_notify() is true, which needs SB_WAIT or a kqueue knote; kqueue is
-  unported), so every full send buffer cost poll's 100 ms re-scan nap.
+  sb_notify() is true, which needs SB_WAIT or a kqueue knote; kqueue was
+  not ported yet), so every full send buffer cost poll's 100 ms re-scan nap.
   soo_poll now sets SB_WAIT on a buffer it found not ready.
 
 - tests/net/qemu-dhcp-test.sh passed 13/18 once out of four runs on
@@ -224,10 +225,6 @@ first within each section.
   installed (tools/build-locale.sh, LC_CTYPE set in /etc/profile); not
   tested interactively. Programs started outside a login shell have no
   LC_CTYPE and fall back to ASCII.
-- The ipc tests count fewer PASS lines when stdout is a file or pipe
-  (121 on a tty, 104 redirected): children that fork or die by a signal
-  lose their stdio buffer. No FAIL either way; the tests should fflush
-  before fork.
 - sysv_test prints `signal 11` on purpose (the SHM_RDONLY write test).
 
 ## Kernel
