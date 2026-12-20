@@ -15,6 +15,7 @@
 #include <sys/mutex.h>
 #include <sys/rwlock.h>
 #include <sys/refcnt.h>
+#include <sys/witness.h>
 
 /* ---- mutex ---- */
 
@@ -26,7 +27,14 @@ _mtx_init(struct mutex *m, int ipl)
 	m->mtx_lock.owner = -1;
 	m->mtx_name = NULL;
 	m->mtx_caller = NULL;
+	m->mtx_wkey = __builtin_return_address(0);
 }
+
+/* witness classes: a mutex by name, else init site, else itself */
+#define MTX_WKEY(m)	((m)->mtx_name ? (const void *)(m)->mtx_name :	\
+			    (m)->mtx_wkey ? (m)->mtx_wkey : (const void *)(m))
+#define RW_WKEY(r)	((r)->rwl_name ? (const void *)(r)->rwl_name :	\
+			    (const void *)(r))
 
 /*
  * spin_lock() with a report: a mutex is only held for short stretches,
@@ -54,6 +62,7 @@ mtx_enter(struct mutex *m)
 	l->saved_daif = daif;
 	l->owner = cpu_number();
 	m->mtx_caller = __builtin_return_address(0);
+	WITNESS_ACQ(WIT_MUTEX, MTX_WKEY(m), m->mtx_name, 0);
 }
 
 int
@@ -62,6 +71,7 @@ mtx_enter_try(struct mutex *m)
 	if (!spin_trylock(&m->mtx_lock))
 		return 0;
 	m->mtx_caller = __builtin_return_address(0);
+	WITNESS_ACQ(WIT_MUTEX, MTX_WKEY(m), m->mtx_name, 1);
 	return 1;
 }
 
@@ -69,6 +79,7 @@ void
 mtx_leave(struct mutex *m)
 {
 	KASSERT(spin_held(&m->mtx_lock));
+	WITNESS_REL(WIT_MUTEX, MTX_WKEY(m));
 	spin_unlock(&m->mtx_lock);
 }
 
@@ -95,6 +106,7 @@ msleep(const volatile void *chan, struct mutex *m, int pri, const char *wmesg,
 	int err;
 
 	KASSERT(mtx_owned(m));
+	WITNESS_REL(WIT_MUTEX, MTX_WKEY(m));	/* let go for the sleep */
 	err = sleep_interlocked(chan, pri, wmesg, timo, mtx_release_for_sleep,
 	    m);
 	if (!(pri & PNORELOCK))
@@ -167,6 +179,8 @@ rw_enter(struct rwlock *rwl, int flags)
 			if (rwl->rwl_owner == NULL && rwl->rwl_readers == 0) {
 				rwl->rwl_owner = p;
 				spin_unlock(&rwl->rwl_spin);
+				WITNESS_ACQ(WIT_RWLOCK, RW_WKEY(rwl),
+				    rwl->rwl_name, (flags & RW_NOSLEEP) != 0);
 				return 0;
 			}
 			break;
@@ -179,6 +193,8 @@ rw_enter(struct rwlock *rwl, int flags)
 			if (rwl->rwl_owner == NULL) {
 				rwl->rwl_readers++;
 				spin_unlock(&rwl->rwl_spin);
+				WITNESS_ACQ(WIT_RWLOCK, RW_WKEY(rwl),
+				    rwl->rwl_name, (flags & RW_NOSLEEP) != 0);
 				return 0;
 			}
 			break;
@@ -237,6 +253,7 @@ rw_exit(struct rwlock *rwl)
 	wake = rwl->rwl_waiters && rwl->rwl_owner == NULL &&
 	    rwl->rwl_readers == 0;
 	spin_unlock(&rwl->rwl_spin);
+	WITNESS_REL(WIT_RWLOCK, RW_WKEY(rwl));
 	if (wake)
 		wakeup(rwl);
 }
@@ -302,6 +319,7 @@ rwsleep(const volatile void *chan, struct rwlock *rwl, int pri,
 	int st = rw_status(rwl), err;
 
 	KASSERT(st == RW_WRITE || st == RW_READ);
+	WITNESS_REL(WIT_RWLOCK, RW_WKEY(rwl));	/* let go for the sleep */
 	spin_lock(&rwl->rwl_spin);
 	err = sleep_interlocked(chan, pri, wmesg, timo, rw_release_for_sleep,
 	    rwl);

@@ -170,6 +170,8 @@ struct proc {
 	u_char			p_priority;	/* ps: 50 + 2 * (nice + score) */
 	u_char			p_usrpri;	/* same */
 	int			p_cpticks;	/* ticks run in this second */
+	int			p_wit_n;	/* witness: classes held */
+	uint16_t		p_wit_held[16];
 	uint32_t		p_pctcpu;	/* %cpu, decaying, FSCALE fixed point */
 	int			p_glsite;	/* giant-lock stats: syscall+1, P_GLSITE_* */
 

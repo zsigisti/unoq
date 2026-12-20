@@ -12,10 +12,11 @@ struct mutex {
 	struct spinlock	mtx_lock;
 	const char	*mtx_name;
 	void		*mtx_caller;	/* who took it (spin report) */
+	void		*mtx_wkey;	/* witness class: init site */
 };
 
-#define MUTEX_INITIALIZER(ipl)		{ { 0, 0, -1 }, NULL, NULL }
-#define MUTEX_INITIALIZER_FLAGS(ipl, name, flags) { { 0, 0, -1 }, (name), NULL }
+#define MUTEX_INITIALIZER(ipl)		{ { 0, 0, -1 }, NULL, NULL, NULL }
+#define MUTEX_INITIALIZER_FLAGS(ipl, name, flags) { { 0, 0, -1 }, (name), NULL, NULL }
 #define mtx_init(m, ipl)		_mtx_init((m), (ipl))
 #define mtx_init_flags(m, ipl, name, flags) _mtx_init((m), (ipl))
 #define mtx_owned(m)			spin_held(&(m)->mtx_lock)
