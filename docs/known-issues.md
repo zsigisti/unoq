@@ -233,10 +233,9 @@ first within each section.
 - sysv_test prints `signal 11` on purpose (the SHM_RDONLY write test).
 
 ## Kernel
-- top(1) shows no CPU-state percentages and no memory line: the kernel
-  lacks the `kern.cpustats` and `vm.uvmexp` sysctls, so there is no way
-  to read free memory or idle time from userland. sysctl(8) itself is not
-  in the image either.
+- top(1)'s memory line has no active/inactive split (there are no page
+  queues): every used page counts as active. CPU states come from the
+  clock tick (kern.cpustats); spin time is never counted.
 - One giant lock, partly reduced (faults and the pagedaemon run under the
   per-vmspace `vm_lock`; softnet without it is opt-in, `softnet=mp`); see
   giant-lock.md. kqueue, ptrace and ktrace are implemented.

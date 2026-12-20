@@ -581,3 +581,13 @@ sys_swapctl(struct proc *p, uint64_t *args, register_t *retval)
 	}
 	return EINVAL;
 }
+
+/* vm.uvmexp: swap size and use in pages (0 when swap is off) */
+void
+uvm_swap_counts(int *total, int *used)
+{
+	spin_lock(&swap_slk);
+	*total = swap_vp ? (int)swap_nslots : 0;
+	*used = swap_vp ? (int)swap_used : 0;
+	spin_unlock(&swap_slk);
+}

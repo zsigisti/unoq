@@ -16,6 +16,7 @@ struct vm_map_entry;
 
 void	uvm_swap_init(void);
 int	uvm_swap_enabled(void);
+void	uvm_swap_counts(int *, int *);
 void	uvm_swap_free(uint32_t slot);
 void	uvm_swap_ref(uint32_t slot);
 int	uvm_swap_in(struct vmspace *, vaddr_t, struct vm_map_entry *, uint64_t);

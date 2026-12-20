@@ -10,6 +10,8 @@
 #include <machine/cpu.h>
 #include <uvm/uvm_page.h>
 #include <uvm/uvm_extern.h>
+#include <uvm/uvmexp.h>
+#include <uvm/uvm_swap.h>
 #include <dev/ofw/openfirm.h>
 
 #define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
@@ -37,6 +39,8 @@
 #define KERN_MSGBUFSIZE	38
 #define KERN_MSGBUF	48
 #define KERN_SECURELVL	9
+#define KERN_CPTIME	40
+#define KERN_CPUSTATS	85
 #define KERN_MAXCLUSTERS 67
 #define KERN_CONSDEV	75
 #define VM_LOADAVG	2
@@ -289,6 +293,28 @@ sys_sysctl(SYSARGS)
 		case KERN_SAVED_IDS:
 			err = out_int(uold, &oldlen, 1);
 			break;
+		case KERN_CPTIME: {	/* long[6], summed over CPUs */
+			long t[6] = { 0 };
+
+			for (int i = 0; i < ncpus; i++)
+				for (int j = 0; j < 6; j++)
+					t[j] += cpu_info[i].ci_cp_time[j];
+			err = out_data(uold, &oldlen, t, sizeof(t));
+			break;
+		}
+		case KERN_CPUSTATS: {	/* kern.cpustats.N: struct cpustats */
+			struct { uint64_t cs_time[6]; uint64_t cs_flags; } cs;
+
+			if (namelen != 3 || mib[2] < 0 || mib[2] >= ncpus) {
+				err = ENOENT;
+				break;
+			}
+			memcpy(cs.cs_time, cpu_info[mib[2]].ci_cp_time,
+			    sizeof(cs.cs_time));
+			cs.cs_flags = 1;	/* CPUSTATS_ONLINE */
+			err = out_data(uold, &oldlen, &cs, sizeof(cs));
+			break;
+		}
 		case KERN_SECURELVL: {
 			/*
 			 * As OpenBSD: root may raise it, only init lowers it.
@@ -426,6 +452,18 @@ sys_sysctl(SYSARGS)
 		    newlen, p);
 		break;
 	}
+	case 10:	/* CTL_VFS */
+		/* vfs.generic.bcachestat (3): struct bcachestats, top(1) */
+		if (namelen == 3 && mib[1] == 0 && mib[2] == 3) {
+			int64_t bc[13];		/* struct bcachestats */
+			void buf_bcstats(int64_t *, int64_t *, int64_t *);
+
+			memset(bc, 0, sizeof(bc));
+			buf_bcstats(&bc[0], &bc[1], &bc[2]);
+			err = out_data(uold, &oldlen, bc, sizeof(bc));
+		} else
+			err = EOPNOTSUPP;
+		break;
 	case CTL_VM:
 		if (mib[1] == 10 /* VM_MAXSLP */) {
 			err = out_int(uold, &oldlen, 20);
@@ -437,6 +475,20 @@ sys_sysctl(SYSARGS)
 			 */
 			struct { void *val; } ps = { (void *)USRSTACK };
 			err = out_data(uold, &oldlen, &ps, sizeof(ps));
+		} else if (mib[1] == 4 /* VM_UVMEXP */) {
+			struct uvmexp ux;
+			extern int physmem;
+
+			memset(&ux, 0, sizeof(ux));
+			ux.pagesize = PAGE_SIZE;
+			ux.pagemask = PAGE_MASK;
+			ux.pageshift = PAGE_SHIFT;
+			ux.npages = physmem;
+			ux.free = (int)uvm_page_nfree();
+			/* no active/inactive queues: every used page is active */
+			ux.active = ux.npages - ux.free;
+			uvm_swap_counts(&ux.swpages, &ux.swpginuse);
+			err = out_data(uold, &oldlen, &ux, sizeof(ux));
 		} else if (mib[1] == VM_LOADAVG) {
 			struct { uint32_t ldavg[3]; long fscale; } la =
 			    { { sched_loadavg[0], sched_loadavg[1],

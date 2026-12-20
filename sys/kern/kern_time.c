@@ -2,6 +2,7 @@
 #include <sys/systm.h>
 #include <sys/timeout.h>
 #include <sys/proc.h>
+#include <sys/syslimits.h>
 #include <sys/time.h>
 #include <sys/resource.h>
 #include <sys/lock.h>
@@ -69,6 +70,19 @@ void
 hardclock(struct trapframe *tf)
 {
 	struct proc *p = curproc;
+	struct cpu_info *ci = curcpu();
+	int cp;
+
+	/* kern.cpustats: user, nice, sys, spin, intr, idle (OpenBSD order) */
+	if (p == NULL || p == ci->ci_idleproc)
+		cp = 5;
+	else if (TRAPF_USERMODE(tf))
+		cp = p->p_p->ps_nice > NZERO ? 1 : 0;
+	else if (ci->ci_idepth > 1)
+		cp = 4;		/* the tick interrupted another handler */
+	else
+		cp = 2;
+	ci->ci_cp_time[cp]++;
 
 	if (p && !(p->p_flag & P_SYSTEM)) {
 		/* the process total is shared by threads on other CPUs */
