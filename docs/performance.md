@@ -194,6 +194,64 @@ both ends (`tests/net/ncm-bench.sh`); USB 2.0 high speed carries about 45-53 MiB
 endpoints use 16-TRB rings (from 24/12 MiB/s with single TRBs). SuperSpeed is blocked by the
 board's ANX7625 (no OCM firmware), see `known-issues.md`.
 
+## Compared with stock Linux (2026-12-20)
+
+Same board, same crux source, back to back. Linux is Arduino's own kernel
+(7.0.0-g122c2c22d838, `PREEMPT`, transparent huge pages `always`), booted once from the ESP
+by `tools/linux-bench.sh` with udev, the NCM gadget and a RAM-only root; crux is the static
+musl build. Neither system loads a cpufreq driver here, so both run at the firmware's clock;
+the equal CPU scores (131-132) confirm it. Two runs each; ranges are run 1-run 2.
+
+| Measurement | unoq | Linux | Ahead |
+|---|---|---|---|
+| ST / MT score | 131 / 426-430 | 132 / 428-430 | tie |
+| STREAM add / triad | 3.27-3.30 / 3.07-3.10 GB/s | 3.67-3.70 / 3.46-3.49 GB/s | Linux 1.12× |
+| syscall (getppid) | 293 ns | 333-352 ns | unoq 1.15× |
+| pipe round trip | 6.3 us | 16.9-17.0 us | unoq 2.7× |
+| fork + wait (crux) | 734-770 us | 239-244 us | Linux 3.1× |
+| fork + wait, 256 MiB touched | 10.5-10.7 ms | 0.67 ms | Linux 16× |
+| fork + exec + wait | 1025-1100 us | 1990-1995 us | unoq 1.9× |
+| page fault, anonymous | 1071-1081 ns | 434-435 ns | Linux 2.5× |
+| page fault, file, cached | 22.2-22.7 us | 0.79 us | Linux 28× |
+| mmap + munmap 64 KiB | 3.7-3.8 us | 13.6-14.2 us | unoq 3.7× |
+| wake lateness, 2 ms sleep, p50 | 1002 us (tick) | 59 us | Linux 17× |
+| pipe round trip, 8 hogs | 7.9-8.1 us | 16.2-16.4 us | unoq 2.0× |
+| UI frame (6 ms every 16 ms), 8 hogs | 6.5 ms, 0 of 300 missed | 12.6-14.1 ms, 80-96 missed | unoq |
+| nice 10 vs nice 0 CPU share | 17% | 10% | Linux matches the nice weights |
+| raw eMMC seq read / with hogs | 248-249 / 248-250 MB/s | 245 / 208-218 MB/s | unoq 1.0× / 1.15× |
+| raw random 4K read p50 | 177-180 us | 213 us | unoq 1.2× |
+| raw seq read, 64 KiB requests | 249 MB/s | 130 MB/s | unoq 1.9× |
+| TCP board → host / host → board | 38.6-39.0 / 33.1-33.2 MiB/s | 42.8-43.5 / 29.4 MiB/s | Linux 1.11× / unoq 1.13× |
+| 4 processes: getppid ops/s | 4.89 M | 4.63-4.67 M | unoq 1.05× |
+| 4 processes: 1 MiB anon fault rounds/s | 8025-8033 | 2708-2720 | unoq 3.0× |
+| 4 threads: 1 MiB anon fault rounds/s | 1348-1361 | 2042-2069 | Linux 1.5× |
+| 4 processes: mmap + munmap ops/s | 301-305 k | 337-338 k | Linux 1.1× |
+| 4 processes: fork + wait ops/s | 1169-1204 | 9887-9912 | Linux 8.3× |
+
+Not comparable, so left out: file create/unlink, file write + `fsync`, 4K `fsync` and cached
+64 KiB file reads ran on Linux's RAM root (`/tmp`) but on FFS on the eMMC under unoq. (The
+cached read still says something: 178 MB/s from unoq's buffer cache against a 4.8 GB/s
+memcpy is slow on any file system.)
+
+Where Linux is ahead, and why:
+- **File faults (28×), cached reads:** Linux maps page-cache pages straight into the process;
+  unoq copies each page out of the buffer cache on every fault.
+- **fork (3-16×), anonymous faults (2.5×), STREAM (1.12×):** transparent huge pages. A 256 MiB
+  region is 128 2 MiB entries for Linux to copy at fork and 65 536 4 KiB entries for unoq;
+  huge pages also zero 2 MiB per fault and miss the TLB less. Where crux maps and unmaps
+  1 MiB at a time (no huge page fits), unoq is 3× faster.
+- **Wake lateness (17×):** Linux programs the timer for the next deadline (high-resolution
+  timers); unoq wakes sleepers on the next 1 ms tick.
+- **SMP fork and threads:** fork runs under the giant lock, and threads of one process share
+  one `vm_lock`.
+
+How to rerun: `tools/linux-bench.sh <bench.sh> <outdir> crux libcomposite.ko u_ether.ko
+usb_f_ncm.ko` with `tools/lxbench/crux-bench.sh` as the bench script (the modules come from
+Arduino's linux-image package). Two traps found doing it: unoq's watchdog
+stays armed into Linux (`bench-init` now loads `qcom-wdt`, which keeps petting it), and a
+static musl crux pinned itself to one core after its single-thread tests (fixed in crux:
+musl's `sysconf(_SC_NPROCESSORS_ONLN)` follows the affinity mask).
+
 ## SMP scaling
 
 `crux unoq`'s [SMP] rows run the same operation in 1 and in 4 processes (or threads) and

@@ -39,9 +39,14 @@ for f in "$@"; do cp "$f" $W/root/; done
 cat > $W/root/bench-init <<'EOF'
 #!/bin/sh
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# the unpacked Debian initrd has no mount points (its /init makes them)
+mkdir -p /proc /sys /dev /run
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
+# unoq arms the Qualcomm watchdog (30 s bite) and it can survive the reboot into
+# Linux; qcom-wdt sees it running and the watchdog core keeps petting it
+modprobe qcom-wdt 2>/dev/null || modprobe qcom_wdt 2>/dev/null
 mkdir -p /esp /tmp
 i=0
 while [ ! -b /dev/mmcblk0p67 ] && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done
