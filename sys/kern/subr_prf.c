@@ -255,6 +255,10 @@ panic(const char *fmt, ...)
 	va_list ap;
 
 	intr_disable();
+	{
+		extern int cons_polled;
+		cons_polled = 1;	/* no more ticks: write through */
+	}
 	printf("\npanic: ");
 	va_start(ap, fmt);
 	vprintf(fmt, ap);

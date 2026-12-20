@@ -28,6 +28,7 @@ uint64_t	autoreboot_tick;	/* reset at this tick (0 = off) */
 
 void	rnd_tick(void);
 void	dwc3_tick(void);
+void	qcgeni_tick(void);
 void	qcwdt_pet(void);
 void	led_tick(void);
 
@@ -85,6 +86,7 @@ hardclock(struct trapframe *tf)
 	if (cpu_number() == 0) {
 		rnd_tick();
 		dwc3_tick();
+		qcgeni_tick();
 		{
 			void biglock_watch(void);
 			biglock_watch();
