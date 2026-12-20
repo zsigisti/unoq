@@ -2,15 +2,17 @@
 #define _SYS_RWLOCK_H_
 /*
  * rwlock(9) on unoq: a sleeping reader/writer lock.  Its state is guarded
- * by the giant kernel lock, which every caller holds (network code,
- * syscalls and kernel threads all run under it); waiters sleep and so
- * drop the giant lock.  Never use from interrupt context.
+ * by its own spinlock (rwl_spin), so callers need not hold the giant
+ * lock; waiters sleep with the spinlock as interlock.  Never use from
+ * interrupt context.
  */
 #include <sys/types.h>
+#include <sys/lock.h>
 
 struct proc;
 
 struct rwlock {
+	struct spinlock	 rwl_spin;	/* guards the fields below */
 	struct proc	*rwl_owner;	/* writer, or NULL */
 	unsigned	 rwl_readers;
 	unsigned	 rwl_waiters;
@@ -29,7 +31,7 @@ struct rwlock {
 #define RW_DUPOK		0x0100UL
 #define RW_WRITE_OTHER		0x0100UL	/* rw_status() */
 
-#define RWLOCK_INITIALIZER(name)	{ NULL, 0, 0, (name) }
+#define RWLOCK_INITIALIZER(name)	{ { 0, 0, -1 }, NULL, 0, 0, (name) }
 #define rw_init(rwl, name)		_rw_init_flags((rwl), (name), 0, NULL)
 #define rw_init_flags(rwl, name, f)	_rw_init_flags((rwl), (name), (f), NULL)
 

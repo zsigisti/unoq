@@ -12,6 +12,7 @@ struct taskq {
 	TAILQ_HEAD(, task)	 tq_worklist;
 	unsigned int		 tq_nthreads;
 	void			*tq_running;	/* t_func now (hang report) */
+	unsigned int		 tq_flags;
 };
 
 static struct taskq *taskq_all[16];	/* for the hang report */
@@ -36,7 +37,9 @@ taskq_thread(void *arg)
 	struct taskq *tq = arg;
 	struct task *t;
 
-	KERNEL_LOCK();
+	/* TASKQ_UNLOCKED: tasks take the giant lock themselves if needed */
+	if (!(tq->tq_flags & TASKQ_UNLOCKED))
+		KERNEL_LOCK();
 	mtx_enter(&tq->tq_mtx);
 	for (;;) {
 		while ((t = TAILQ_FIRST(&tq->tq_worklist)) == NULL)
@@ -77,7 +80,16 @@ taskq_create(const char *name, unsigned int nthreads, int ipl,
 {
 	struct taskq *tq = malloc(sizeof(*tq), M_DEVBUF, M_WAITOK | M_ZERO);
 
-	(void)ipl; (void)flags;
+	(void)ipl;
+	/*
+	 * Opt-in (boot option softnet=mp): with it on, swaptest on the
+	 * board segfaults, so some code on the packet path still relies on
+	 * the giant lock.  Not found yet.
+	 */
+	if ((flags & TASKQ_UNLOCKED) && (cmdline_get("softnet") == NULL ||
+	    strcmp(cmdline_get("softnet"), "mp") != 0))
+		flags &= ~TASKQ_UNLOCKED;
+	tq->tq_flags = flags;
 	taskq_start(tq, name, nthreads);
 	return tq;
 }

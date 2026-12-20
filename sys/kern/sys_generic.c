@@ -445,6 +445,21 @@ pollscan(struct proc *p, struct pollfd *pfd, int n)
 	return ready;
 }
 
+/*
+ * Remember the wakeup generation before a scan: softnet and other threads
+ * that run without the giant lock may wake selchan between the scan and
+ * the sleep, and the sleep must not then wait for the next one (that
+ * cost a whole nap).  sleep_interlocked compares under sched_lock.
+ */
+static void
+selsnap(struct proc *p)
+{
+	extern volatile u_int selgen;
+
+	p->p_selseen = __atomic_load_n(&selgen, __ATOMIC_ACQUIRE);
+	p->p_selcheck = 1;
+}
+
 /* Sleep until something happens or the deadline (ns uptime, 0 = never). */
 static int
 pollsleep(uint64_t deadline)
@@ -461,6 +476,7 @@ pollsleep(uint64_t deadline)
 	if (timo == 0 || timo > hz / 10)
 		timo = hz / 10;
 	int err = tsleep(&selchan, PCATCH, "poll", timo);
+	curproc->p_selcheck = 0;
 	return err == EWOULDBLOCK ? 0 : err;
 }
 
@@ -481,6 +497,7 @@ dopoll(struct proc *p, struct pollfd *upfd, u_int nfds, uint64_t deadline,
 	if (umask)
 		p->p_sigmask = *umask & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
 	for (;;) {
+		selsnap(p);
 		ready = pollscan(p, pfd, nfds);
 		if (ready || nowait)
 			break;
@@ -570,6 +587,7 @@ doselect(struct proc *p, int nd, fd_set *uin, fd_set *uou, fd_set *uex,
 	if (umask)
 		p->p_sigmask = *umask & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
 	for (;;) {
+		selsnap(p);
 		n = 0;
 		FD_ZERO(&rin);
 		FD_ZERO(&rou);

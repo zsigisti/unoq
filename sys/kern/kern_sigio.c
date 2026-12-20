@@ -127,12 +127,18 @@ sigio_setown(struct sigio_ref *sir, u_long cmd, caddr_t data)
 void
 pgsigio(struct sigio_ref *sir, int sig, int checkctty)
 {
-	struct sigio *sigio = sir->sir_sigio;
+	struct sigio *sigio;
 
-	if (sigio == NULL)
-		return;
-	if (sigio->sio_u.siu_proc != NULL)
-		prsignal(sigio->sio_u.siu_proc, sig);
-	else
-		pgsignal(sigio->sio_u.siu_pgrp, sig, checkctty);
+	/*
+	 * Process and group state is under the giant lock, and softnet
+	 * (sowakeup) calls this without it.  The lock is recursive.
+	 */
+	KERNEL_LOCK();
+	if ((sigio = sir->sir_sigio) != NULL) {
+		if (sigio->sio_u.siu_proc != NULL)
+			prsignal(sigio->sio_u.siu_proc, sig);
+		else
+			pgsignal(sigio->sio_u.siu_pgrp, sig, checkctty);
+	}
+	KERNEL_UNLOCK();
 }

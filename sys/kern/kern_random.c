@@ -75,7 +75,7 @@ arc4random_buf(void *buf, size_t n)
 	spin_lock(&rnd_lock);
 	while (n > 0) {
 		if (rshave == 0)
-			rs_rekey(NULL, 0);
+			rs_rekey(pool, sizeof(pool));	/* tick + event mixes */
 		size_t m = MIN(n, rshave);
 		u8 *ks = rsbuf + RSBUFSZ - rshave;
 		memcpy(b, ks, m);
@@ -93,6 +93,26 @@ arc4random(void)
 	uint32_t v;
 	arc4random_buf(&v, sizeof(v));
 	return v;
+}
+
+/*
+ * Event entropy (network input batches: enqueue_randomness): mix the
+ * value and the cycle counter into the seed pool, like the clock tick.
+ * It used to rekey the whole generator (a ChaCha pass over 1 KiB with
+ * interrupts off) for every received batch.  The pool reaches the
+ * generator at the next rekey.
+ */
+void
+rnd_mix(unsigned int v)
+{
+	static unsigned k;
+	uint64_t t = READ_SPECIALREG(cntvct_el0);
+	unsigned i = __atomic_fetch_add(&k, 4, __ATOMIC_RELAXED);
+
+	pool[i % sizeof(pool)] ^= (u8)(v ^ t);
+	pool[(i + 1) % sizeof(pool)] ^= (u8)(v >> 8);
+	pool[(i + 2) % sizeof(pool)] ^= (u8)(v >> 16 ^ t >> 8);
+	pool[(i + 3) % sizeof(pool)] ^= (u8)(v >> 24);
 }
 
 /* Mix interrupt timing in, cheaply, from the clock tick. */

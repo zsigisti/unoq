@@ -3,10 +3,11 @@
  * rwsleep(9), shaped like OpenBSD's so its network code runs unchanged.
  *
  * Mutexes are spinlocks that mask interrupts (safe from interrupt
- * handlers).  Rwlocks sleep; their state is guarded by the giant kernel
- * lock, which all their users hold.  A waiter goes on the sleep queue
- * before it drops the giant lock (tsleep), so the rw_exit() that will wake
- * it can only run afterwards: no wakeup is lost.
+ * handlers).  Rwlocks sleep; their state is guarded by their own
+ * spinlock, so they work with or without the giant lock.  A waiter goes
+ * on the sleep queue before it lets go of that spinlock
+ * (sleep_interlocked), so the rw_exit() that will wake it can only run
+ * afterwards: no wakeup is lost.
  */
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -127,23 +128,37 @@ void
 _rw_init_flags(struct rwlock *rwl, const char *name, int flags, void *type)
 {
 	(void)flags; (void)type;
+	rwl->rwl_spin.locked = 0;
+	rwl->rwl_spin.owner = -1;
 	rwl->rwl_owner = NULL;
 	rwl->rwl_readers = 0;
 	rwl->rwl_waiters = 0;
 	rwl->rwl_name = name;
 }
 
+static uint64_t
+rw_spin_release(void *arg)
+{
+	struct spinlock *l = arg;
+	uint64_t daif = l->saved_daif;
+
+	l->owner = -1;
+	__atomic_store_n(&l->locked, 0, __ATOMIC_RELEASE);
+	return daif;
+}
+
 int
 rw_enter(struct rwlock *rwl, int flags)
 {
 	struct proc *p = curproc;
-	int op = flags & RW_OPMASK, err;
+	int op = flags & RW_OPMASK, err, wake;
 
-	KASSERT(KERNEL_LOCKED());
+	spin_lock(&rwl->rwl_spin);
 	for (;;) {
 		switch (op) {
 		case RW_WRITE:
 			if (rwl->rwl_owner == p) {
+				spin_unlock(&rwl->rwl_spin);
 				if (flags & RW_RECURSEFAIL)
 					return EDEADLK;
 				panic("rw_enter: %s locked against myself",
@@ -151,15 +166,19 @@ rw_enter(struct rwlock *rwl, int flags)
 			}
 			if (rwl->rwl_owner == NULL && rwl->rwl_readers == 0) {
 				rwl->rwl_owner = p;
+				spin_unlock(&rwl->rwl_spin);
 				return 0;
 			}
 			break;
 		case RW_READ:
-			if (rwl->rwl_owner == p)
+			if (rwl->rwl_owner == p) {
+				spin_unlock(&rwl->rwl_spin);
 				panic("rw_enter: %s read while write-locked",
 				    rwl->rwl_name ? rwl->rwl_name : "rwlock");
+			}
 			if (rwl->rwl_owner == NULL) {
 				rwl->rwl_readers++;
+				spin_unlock(&rwl->rwl_spin);
 				return 0;
 			}
 			break;
@@ -167,50 +186,58 @@ rw_enter(struct rwlock *rwl, int flags)
 			KASSERT(rwl->rwl_owner == p);
 			rwl->rwl_owner = NULL;
 			rwl->rwl_readers = 1;
-			if (rwl->rwl_waiters)
+			wake = rwl->rwl_waiters != 0;
+			spin_unlock(&rwl->rwl_spin);
+			if (wake)
 				wakeup(rwl);
 			return 0;
 		case RW_UPGRADE:
 			KASSERT(rwl->rwl_owner == NULL && rwl->rwl_readers > 0);
-			if (rwl->rwl_readers != 1)
+			if (rwl->rwl_readers != 1) {
+				spin_unlock(&rwl->rwl_spin);
 				return EBUSY;
+			}
 			rwl->rwl_readers = 0;
 			rwl->rwl_owner = p;
+			spin_unlock(&rwl->rwl_spin);
 			return 0;
 		default:
+			spin_unlock(&rwl->rwl_spin);
 			panic("rw_enter: bad flags %#x", flags);
 		}
-		if (flags & RW_NOSLEEP)
+		if (flags & RW_NOSLEEP) {
+			spin_unlock(&rwl->rwl_spin);
 			return EBUSY;
+		}
 		rwl->rwl_waiters++;
-		err = tsleep(rwl, (flags & RW_INTR) ? PCATCH : 0,
-		    rwl->rwl_name ? rwl->rwl_name : "rwlock", 0);
+		err = sleep_interlocked(rwl, (flags & RW_INTR) ? PCATCH : 0,
+		    rwl->rwl_name ? rwl->rwl_name : "rwlock", 0,
+		    rw_spin_release, &rwl->rwl_spin);
+		spin_lock(&rwl->rwl_spin);
 		rwl->rwl_waiters--;
-		if (err)
-			return err;
-		if (flags & RW_SLEEPFAIL)
-			return EAGAIN;
-	}
-}
-
-static void
-rw_release(struct rwlock *rwl)
-{
-	if (rwl->rwl_owner == curproc)
-		rwl->rwl_owner = NULL;
-	else {
-		KASSERT(rwl->rwl_owner == NULL && rwl->rwl_readers > 0);
-		rwl->rwl_readers--;
+		if (err || (flags & RW_SLEEPFAIL)) {
+			spin_unlock(&rwl->rwl_spin);
+			return err ? err : EAGAIN;
+		}
 	}
 }
 
 void
 rw_exit(struct rwlock *rwl)
 {
-	KASSERT(KERNEL_LOCKED());
-	rw_release(rwl);
-	if (rwl->rwl_waiters && rwl->rwl_owner == NULL &&
-	    rwl->rwl_readers == 0)
+	int wake;
+
+	spin_lock(&rwl->rwl_spin);
+	if (rwl->rwl_owner == curproc)
+		rwl->rwl_owner = NULL;
+	else {
+		KASSERT(rwl->rwl_owner == NULL && rwl->rwl_readers > 0);
+		rwl->rwl_readers--;
+	}
+	wake = rwl->rwl_waiters && rwl->rwl_owner == NULL &&
+	    rwl->rwl_readers == 0;
+	spin_unlock(&rwl->rwl_spin);
+	if (wake)
 		wakeup(rwl);
 }
 
@@ -241,17 +268,31 @@ rw_assert_anylock(struct rwlock *rwl)
 	KASSERT(st == RW_WRITE || st == RW_READ);
 }
 
-/* Interlock release for rwsleep: runs under sched_lock, so wake directly. */
+/*
+ * Interlock release for rwsleep.  rwsleep takes rwl_spin first (the same
+ * order as rw_enter: rwl_spin -> sched_lock); this runs with both held
+ * on the normal path (wake directly), or only rwl_spin when a signal was
+ * already pending.  Returns the interrupt mask spin_lock saved.
+ */
 static uint64_t
 rw_release_for_sleep(void *arg)
 {
 	struct rwlock *rwl = arg;
+	int wake;
 
-	rw_release(rwl);
-	if (rwl->rwl_waiters && rwl->rwl_owner == NULL &&
-	    rwl->rwl_readers == 0)
+	if (rwl->rwl_owner == curproc)
+		rwl->rwl_owner = NULL;
+	else {
+		KASSERT(rwl->rwl_owner == NULL && rwl->rwl_readers > 0);
+		rwl->rwl_readers--;
+	}
+	wake = rwl->rwl_waiters && rwl->rwl_owner == NULL &&
+	    rwl->rwl_readers == 0;
+	if (wake && sched_lock_held())
 		wakeup_locked(rwl);
-	return INTR_KEEP;
+	else if (wake)
+		wakeup(rwl);	/* signalled path: sched_lock not held */
+	return rw_spin_release(&rwl->rwl_spin);
 }
 
 int
@@ -261,6 +302,7 @@ rwsleep(const volatile void *chan, struct rwlock *rwl, int pri,
 	int st = rw_status(rwl), err;
 
 	KASSERT(st == RW_WRITE || st == RW_READ);
+	spin_lock(&rwl->rwl_spin);
 	err = sleep_interlocked(chan, pri, wmesg, timo, rw_release_for_sleep,
 	    rwl);
 	if (!(pri & PNORELOCK))
