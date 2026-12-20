@@ -140,6 +140,10 @@ extra_glocktest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/glocktest tests/glock/glocktest.c -lpthread
 }
 # scheduler: latency under load, fairness, nice, SMP scaling (tests/sched)
+# every CPU in fault/mmap/fork paths at once (tests/smp)
+extra_smpstress() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/smpstress tests/smp/smpstress.c -lpthread
+}
 extra_schedtest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/schedtest tests/sched/schedtest.c
 }
