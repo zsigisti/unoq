@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>unoq console</title>
+<link rel="stylesheet" href="/static/xterm.css">
+<style>
+:root {
+  --bg: #f4f4f2; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #d9d9d4;
+  --term: #fbfbf9; --term-ink: #1d1d1b; --accent: #2b6cb0;
+  --ok: #2f7d4f; --warn: #a86b00; --bad: #b3261e;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #161615; --panel: #1f1f1d; --ink: #e8e8e3; --muted: #9a9a93; --line: #34342f;
+    --term: #121211; --term-ink: #e0e0da; --accent: #7aa7e0;
+    --ok: #6cc08f; --warn: #e0a84a; --bad: #ef7b72;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #161615; --panel: #1f1f1d; --ink: #e8e8e3; --muted: #9a9a93; --line: #34342f;
+  --term: #121211; --term-ink: #e0e0da; --accent: #7aa7e0;
+  --ok: #6cc08f; --warn: #e0a84a; --bad: #ef7b72;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--bg); color: var(--ink);
+  font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+  display: flex; flex-direction: column;
+}
+header {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line);
+}
+h1 { font-size: 15px; margin: 0 8px 0 0; font-weight: 600; }
+.pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px;
+  border: 1px solid var(--line); border-radius: 999px; font-size: 13px; color: var(--muted);
+}
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.pill[data-s="open"] .dot { background: var(--ok); }
+.pill[data-s="yielded"] .dot, .pill[data-s="released"] .dot { background: var(--warn); }
+.pill[data-s="waiting"] .dot, .pill[data-s="offline"] .dot { background: var(--bad); }
+.spacer { flex: 1; }
+button, a.btn {
+  font: inherit; font-size: 13px; color: var(--ink); background: transparent;
+  border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer;
+  text-decoration: none;
+}
+button:hover, a.btn:hover { border-color: var(--accent); color: var(--accent); }
+button:focus-visible, a.btn:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#who { font-size: 13px; color: var(--warn); }
+main { flex: 1; min-height: 0; padding: 12px 16px 0; display: flex; }
+#term { flex: 1; min-width: 0; background: var(--term); border: 1px solid var(--line); border-radius: 6px; padding: 6px; }
+form { display: flex; gap: 8px; padding: 10px 16px 14px; }
+form input {
+  flex: 1; min-width: 0; font: 13px ui-monospace, "JetBrains Mono", monospace;
+  color: var(--ink); background: var(--panel); border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 10px;
+}
+.hint { color: var(--muted); font-size: 12px; padding: 0 16px 10px; margin: 0; }
+@media (max-width: 600px) { .wide { display: none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>unoq console</h1>
+  <span class="pill" id="pill" data-s="offline"><span class="dot"></span><span id="state">connecting</span></span>
+  <span id="who"></span>
+  <span class="spacer"></span>
+  <button id="ctrlc" title="Send Ctrl-C">Ctrl-C</button>
+  <button id="fit" title="Tell the board's shell this window's size (stty)">Set size</button>
+  <button id="toggle" title="Give the port to board.sh / con.py, or take it back">Release port</button>
+  <button id="clear" class="wide" title="Clear the screen and the saved scrollback">Clear</button>
+  <button id="reboot" title="Run reboot on the board">Reboot</button>
+  <a class="btn" id="docs" href="#" target="_blank" rel="noopener">Docs</a>
+</header>
+<main><div id="term"></div></main>
+<form id="line" autocomplete="off">
+  <input id="cmd" placeholder="Command, then Enter" spellcheck="false" autocapitalize="off">
+  <button type="submit">Send</button>
+</form>
+<p class="hint">Shared session: every open page sees the same console. No login: anyone on this network can use it.</p>
+<script src="/static/xterm.js"></script>
+<script src="/static/addon-fit.js"></script>
+<script>
+"use strict";
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const term = new Terminal({
+  fontFamily: 'ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", monospace',
+  fontSize: 13, scrollback: 10000, convertEol: false, cursorBlink: true,
+  theme: { background: css("--term"), foreground: css("--term-ink"), cursor: css("--accent"),
+           selectionBackground: "rgba(122,167,224,.35)" },
+});
+const fit = new FitAddon.FitAddon();
+term.loadAddon(fit);
+term.open(document.getElementById("term"));
+fit.fit();
+addEventListener("resize", () => fit.fit());
+
+const $ = id => document.getElementById(id);
+const labels = {
+  open: "connected", waiting: "board not on USB", yielded: "port in use elsewhere",
+  released: "port released", idle: "idle", offline: "server unreachable",
+};
+let ws, state = "offline", retry = 500;
+const enc = new TextEncoder();
+
+function show(st) {
+  state = st.state;
+  $("pill").dataset.s = state;
+  $("state").textContent = labels[state] || state;
+  const o = (st.others || [])[0];
+  $("who").textContent = state === "yielded" && o ? `pid ${o.pid}: ${o.cmd.slice(0, 50)}` : "";
+  $("toggle").textContent = state === "released" ? "Take port back" : "Release port";
+  if (st.docs_port) $("docs").href = `${location.protocol}//${location.hostname}:${st.docs_port}/p/unoq/web-console`;
+}
+function send(data) {
+  if (ws && ws.readyState === 1) ws.send(typeof data === "string" ? enc.encode(data) : data);
+}
+function ctl(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+
+function connect() {
+  ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => { retry = 500; };
+  ws.onmessage = ev => {
+    if (typeof ev.data === "string") show(JSON.parse(ev.data));
+    else term.write(new Uint8Array(ev.data));
+  };
+  ws.onclose = () => {
+    show({ state: "offline" });
+    term.reset();  // the server replays its scrollback on reconnect
+    setTimeout(connect, retry);
+    retry = Math.min(retry * 2, 8000);
+  };
+}
+term.onData(d => send(d));
+term.onBinary(d => send(Uint8Array.from(d, c => c.charCodeAt(0))));
+
+$("ctrlc").onclick = () => { send("\x03"); term.focus(); };
+$("fit").onclick = () => { fit.fit(); send(`stty rows ${term.rows} columns ${term.cols}\r`); term.focus(); };
+$("toggle").onclick = () => ctl({ t: state === "released" ? "attach" : "release" });
+$("clear").onclick = () => { term.clear(); ctl({ t: "clear" }); term.focus(); };
+$("reboot").onclick = () => { if (confirm("Reboot the board?")) send("reboot\r"); };
+$("line").onsubmit = ev => {
+  ev.preventDefault();
+  send($("cmd").value + "\r");
+  $("cmd").value = "";
+};
+connect();
+term.focus();
+</script>
+</body>
+</html>

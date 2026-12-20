@@ -1,0 +1,12 @@
+[Unit]
+Description=webcon: UNO Q USB console in the browser (LAN, http://<this-host>:8098/)
+
+[Service]
+WorkingDirectory=%h/projects/ardu_q/os
+ExecStart=/usr/bin/uv run --quiet --script %h/projects/ardu_q/os/tools/webcon/webcon.py
+Environment=WEBCON_BIND=0.0.0.0 WEBCON_PORT=8098 WEBCON_DOCS_PORT=8097
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

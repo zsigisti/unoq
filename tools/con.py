@@ -6,7 +6,7 @@
   con.py get <remote> <local>     copy a file from the board, verified by hassh64
   con.py wait [timeout]           wait until the console answers
 """
-import base64, glob, gzip, os, re, select, subprocess, sys, time, tty
+import base64, glob, gzip, os, re, select, subprocess, sys, termios, time, tty
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -28,6 +28,10 @@ def opendev(timeout=0):
             try:
                 fd = os.open(devs[0], os.O_RDWR | os.O_NOCTTY)
                 tty.setraw(fd)
+                # tools/webcon lets go of the port when it sees this open;
+                # give it a moment, then drop anything read in between
+                time.sleep(0.2)
+                termios.tcflush(fd, termios.TCIFLUSH)
                 return fd
             except OSError:
                 pass
