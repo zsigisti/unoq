@@ -36,6 +36,7 @@
 #define KERN_ARND	37
 #define KERN_MSGBUFSIZE	38
 #define KERN_MSGBUF	48
+#define KERN_SECURELVL	9
 #define KERN_MAXCLUSTERS 67
 #define KERN_CONSDEV	75
 #define VM_LOADAVG	2
@@ -288,6 +289,32 @@ sys_sysctl(SYSARGS)
 		case KERN_SAVED_IDS:
 			err = out_int(uold, &oldlen, 1);
 			break;
+		case KERN_SECURELVL: {
+			/*
+			 * As OpenBSD: root may raise it, only init lowers it.
+			 * Above 0, gpio(4) pins not set up by rc are off
+			 * limits (sys/dev/gpio/gpio.c).
+			 */
+			extern int securelevel;
+			int lvl;
+
+			err = out_int(uold, &oldlen, securelevel);
+			if (err || unew == NULL)
+				break;
+			if (newlen != sizeof(int)) {
+				err = EINVAL;
+				break;
+			}
+			if ((err = suser(p)) != 0 ||
+			    (err = copyin(unew, &lvl, sizeof(lvl))) != 0)
+				break;
+			if (lvl < securelevel && p->p_p->ps_pid != 1) {
+				err = EPERM;
+				break;
+			}
+			__atomic_store_n(&securelevel, lvl, __ATOMIC_RELAXED);
+			break;
+		}
 		case KERN_HOSTNAME:
 			err = rw_str(p, uold, &oldlen, unew, newlen, hostname,
 			    sizeof(hostname));

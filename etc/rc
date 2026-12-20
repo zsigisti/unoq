@@ -29,6 +29,17 @@ if yes "$mcu_reset" && [ -c /dev/gpio0 ] && [ -x /usr/sbin/gpioctl ]; then
 	gpioctl -q gpio0 38 set out; gpioctl -q gpio0 38 0
 	sleep 1; gpioctl -q gpio0 38 1
 fi
+# the pins that stay usable once the securelevel is raised: the level
+# first, then the direction, so an output never glitches
+if [ -n "$gpio_pins" ] && [ -c /dev/gpio0 ] && [ -x /usr/sbin/gpioctl ]; then
+	for g in $gpio_pins; do
+		pin=${g%%:*} dir=${g#*:} lvl=
+		case $dir in *:*) lvl=${dir#*:} dir=${dir%%:*};; esac
+		[ "$dir" = "$g" ] && dir=in
+		[ -n "$lvl" ] && gpioctl -q gpio0 $pin $lvl
+		gpioctl -q gpio0 $pin set $dir
+	done
+fi
 # programs installed by duo (the app platform) live here
 PATH=$PATH:/usr/local/bin
 
@@ -202,4 +213,7 @@ mkdir -p /tmp/vi.recover && chmod 1777 /tmp/vi.recover
 # the duo app chosen with "duo enable APP" (writes this script)
 yes "$duo" && [ -x /usr/local/duo/autostart ] && /usr/local/duo/autostart
 [ -f /etc/rc.local ] && . /etc/rc.local
+# last: from here on gpio(4) only reaches the gpio_pins above
+[ "${securelevel:-0}" -gt 0 ] && [ -x /sbin/sysctl ] &&
+    sysctl -q kern.securelevel=$securelevel
 echo "rc: $(uname -sr) ($(cat /etc/unoq.profile 2>/dev/null)) up, $(date)"
