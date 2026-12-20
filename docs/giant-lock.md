@@ -68,9 +68,11 @@ cost for threaded programs: 40% of acquisitions spun in the test suite,
 
 What the long ones are:
 
-- **Block I/O is polled under the lock.** Both disk drivers busy-wait for
-  completion while holding it: `vioblk` polls the used ring, `sdhc`
-  (eMMC, the board) polls the interrupt status for up to 2 s per command
+- **Block I/O is synchronous.** `vioblk` (QEMU) still polls the used
+  ring under the lock. `sdhc` (eMMC, the board) sleeps on its interrupt
+  with the giant lock dropped since 44cecee, but the transfer still runs
+  in the caller, one request per disk (`dk_busy`), so nothing overlaps.
+  Before that it polled the interrupt status for up to 2 s per command
   (`wait_status`). Every `bread`/`bwrite`, and every swap page (two
   half-page `vn_rdwr` writes per evicted page), keeps all other CPUs out
   for the whole device time. The pagedaemon evicts up to 256 pages between

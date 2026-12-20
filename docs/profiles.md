@@ -103,5 +103,6 @@ the exit, pf's NAT mapping, and refusals for private ranges and the relay
 itself.
 
 Limits: one exit relay per edge interface and port; the edge resolves DNS
-itself (socks5h on the edge), so lookups don't go through the relay; no
-IPv6 (the stack is v4-only); pf logs nothing (no pflog yet).
+itself (socks5h on the edge), so lookups don't go through the relay; the
+relay tunnels and NATs IPv4 only (the stack has IPv6, link-local by
+default); pf logs nothing (no pflog yet).

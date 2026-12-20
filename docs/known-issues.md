@@ -237,8 +237,9 @@ first within each section.
   lacks the `kern.cpustats` and `vm.uvmexp` sysctls, so there is no way
   to read free memory or idle time from userland. sysctl(8) itself is not
   in the image either.
-- One giant lock; kqueue, ptrace/ktrace not implemented (wave 2);
-  see userland/kqshim for the userland stopgap.
+- One giant lock, partly reduced (faults and the pagedaemon run under the
+  per-vmspace `vm_lock`; softnet without it is opt-in, `softnet=mp`); see
+  giant-lock.md. kqueue, ptrace and ktrace are implemented.
 - `taskq_destroy` panics (never needed so far).
 
 ## Build
