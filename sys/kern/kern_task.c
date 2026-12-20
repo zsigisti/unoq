@@ -13,6 +13,7 @@ struct taskq {
 	unsigned int		 tq_nthreads;
 	void			*tq_running;	/* t_func now (hang report) */
 	unsigned int		 tq_flags;
+	int			 tq_dying;	/* taskq_destroy: drain, exit */
 };
 
 static struct taskq *taskq_all[16];	/* for the hang report */
@@ -42,8 +43,16 @@ taskq_thread(void *arg)
 		KERNEL_LOCK();
 	mtx_enter(&tq->tq_mtx);
 	for (;;) {
-		while ((t = TAILQ_FIRST(&tq->tq_worklist)) == NULL)
+		while ((t = TAILQ_FIRST(&tq->tq_worklist)) == NULL) {
+			if (tq->tq_dying) {
+				/* queue drained: the last one out wakes destroy */
+				if (--tq->tq_nthreads == 0)
+					wakeup(&tq->tq_nthreads);
+				mtx_leave(&tq->tq_mtx);
+				kthread_exit();
+			}
 			msleep(tq, &tq->tq_mtx, PWAIT, tq->tq_name, 0);
+		}
 		TAILQ_REMOVE(&tq->tq_worklist, t, t_entry);
 		t->t_flags &= ~TASK_ONQUEUE;
 		tq->tq_running = (void *)t->t_func;
@@ -97,8 +106,19 @@ taskq_create(const char *name, unsigned int nthreads, int ipl,
 void
 taskq_destroy(struct taskq *tq)
 {
-	(void)tq;
-	panic("taskq_destroy: not supported");
+	/* the queued tasks still run; then every thread exits */
+	mtx_enter(&tq->tq_mtx);
+	tq->tq_dying = 1;
+	wakeup(tq);
+	while (tq->tq_nthreads > 0)
+		msleep(&tq->tq_nthreads, &tq->tq_mtx, PWAIT, "tqdestroy", 0);
+	mtx_leave(&tq->tq_mtx);
+	for (int i = 0; i < taskq_nall; i++)
+		if (taskq_all[i] == tq) {
+			taskq_all[i] = taskq_all[--taskq_nall];
+			break;
+		}
+	free(tq, M_DEVBUF, sizeof(*tq));
 }
 
 void

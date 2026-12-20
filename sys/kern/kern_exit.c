@@ -151,8 +151,9 @@ process_teardown(struct proc *p)
 		pr->ps_flags &= ~PS_PPWAIT;	/* vfork parent resumes */
 		wakeup(pr->ps_pptr);
 	}
-	if (pr->ps_pptr->ps_sigacts->ps_flags & SAS_NOCLDWAIT) {
-		/* parent does not want zombies: init reaps */
+	if (pr->ps_pptr == &process0 ||
+	    (pr->ps_pptr->ps_sigacts->ps_flags & SAS_NOCLDWAIT)) {
+		/* parent does not want zombies (or is the kernel): init reaps */
 		struct process *ppr = pr->ps_pptr;
 		LIST_REMOVE(pr, ps_sibling);
 		pr->ps_pptr = initprocess;
@@ -210,6 +211,13 @@ exit1(struct proc *p, int xstat, int flags)
 	}
 	process_teardown(p);
 	thread_die(p);
+}
+
+/* A kernel thread ends itself (taskq_destroy); init reaps the process. */
+void
+kthread_exit(void)
+{
+	exit1(curproc, 0, EXIT_NORMAL);
 }
 
 /* ---------------- single-threading ---------------- */
