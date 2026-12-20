@@ -190,7 +190,7 @@ tr_page(struct vmspace *vm, vaddr_t va, int write)
 	if (write) {
 		struct vm_page *pg = PHYS_TO_VM_PAGE(pa);
 		if ((pg && pg->refs > 1) || (*pte & ATTR_SW_COW) ||
-		    !(e->e_prot & PROT_WRITE)) {
+		    (*pte & ATTR_SW_FCLEAN) || !(e->e_prot & PROT_WRITE)) {
 			paddr_t npa = uvm_page_alloc_pa(0);
 			memcpy((void *)PHYS_TO_DMAP(npa),
 			    (void *)PHYS_TO_DMAP(pa), PAGE_SIZE);

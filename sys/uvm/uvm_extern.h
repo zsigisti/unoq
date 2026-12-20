@@ -37,6 +37,7 @@ struct vm_map_entry {
 #define ME_IMMUTABLE	0x04
 #define ME_SIGCODE	0x08		/* global page, never freed */
 #define ME_GUARD	0x10
+#define ME_TEXT		0x20		/* file mapped executable: counted in v_textcount */
 
 /*
  * The address-space lock: map entries, page tables (PTEs, pm_resident)

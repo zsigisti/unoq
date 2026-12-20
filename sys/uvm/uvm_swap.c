@@ -76,7 +76,7 @@ static int		 swap_draining;	/* swapoff: no new evictions */
 
 size_t	swap_lowat, swap_hiwat;		/* pages; set by uvm_swap_init */
 int	pagedaemon_chan, uvm_freewait;
-uint64_t swap_pageouts, swap_pageins;
+uint64_t swap_pageouts, swap_pageins, swap_drops;
 
 #define BIT(m, i)	((m)[(i) >> 3] & (1 << ((i) & 7)))
 #define SET(m, i)	((m)[(i) >> 3] |= (1 << ((i) & 7)))
@@ -281,6 +281,24 @@ evict(struct vmspace *vm, vaddr_t va, uint64_t *pte)
 	return 1;
 }
 
+/* Unmap a clean file page; returns 1 if that freed its frame. */
+static size_t
+drop_clean(struct vmspace *vm, vaddr_t va, uint64_t *pte,
+    struct vm_page *pg)
+{
+	paddr_t pa = *pte & ATTR_ADDR_MASK;
+	int last = pg->refs == 1;
+
+	*pte = 0;
+	dsb_ish();
+	pmap_tlb_flush_va(vm->vm_pmap, va);
+	vm->vm_pmap->pm_resident--;
+	vm->vm_rss--;
+	uvm_page_unref(pa);
+	__atomic_add_fetch(&swap_drops, 1, __ATOMIC_RELAXED);
+	return last;
+}
+
 /*
  * One clock pass over one address space: clear the Access Flag of
  * recently used pages, evict the ones not used since the last pass.
@@ -324,16 +342,33 @@ scan_vmspace(struct vmspace *vm)
 				continue;
 			struct vm_page *pg = PHYS_TO_VM_PAGE(*pte &
 			    ATTR_ADDR_MASK);
+			/*
+			 * A page still equal to its file is dropped, not
+			 * swapped: the next touch reads it back (shared text
+			 * after fork too; the frame goes with its last user).
+			 */
+			if (pg != NULL && (*pte & ATTR_SW_FCLEAN) && e->e_vp) {
+				if (*pte & ATTR_AF) {
+					*pte &= ~ATTR_AF;
+					cleared = 1;
+					continue;
+				}
+				freed += drop_clean(vm, va, pte, pg);
+				if (uvm_page_nfree() >= swap_hiwat)
+					goto out;
+				continue;
+			}
 			if (pg == NULL || pg->refs != 1 || (*pte & ATTR_SW_COW))
 				continue;
+			if (!uvm_swap_enabled() || swap_used >= swap_nslots)
+				continue;	/* anon pages need swap space */
 			if (*pte & ATTR_AF) {
 				*pte &= ~ATTR_AF;	/* second chance */
 				cleared = 1;
 				continue;
 			}
 			freed += evict(vm, va, pte);
-			if (uvm_page_nfree() >= swap_hiwat ||
-			    swap_used >= swap_nslots)
+			if (uvm_page_nfree() >= swap_hiwat)
 				goto out;
 			if (vm->vm_gen != gen)	/* map changed while we slept */
 				goto out;
@@ -352,9 +387,8 @@ static void
 pagedaemon(void *arg)
 {
 	for (;;) {
-		if (swap_draining || uvm_page_nfree() >= swap_lowat ||
-		    !uvm_swap_enabled() ||
-		    swap_used >= swap_nslots) {
+		/* clean file pages can go even without swap space */
+		if (swap_draining || uvm_page_nfree() >= swap_lowat) {
 			wakeup(&uvm_freewait);
 			tsleep(&pagedaemon_chan, 0, "pgdaemon", hz);
 			continue;
@@ -382,8 +416,7 @@ pagedaemon(void *arg)
 		/* two passes: the first one may only clear Access Flags */
 		for (int pass = 0; pass < 2; pass++)
 			for (int i = 0; i < nvm; i++) {
-				if (uvm_page_nfree() >= swap_hiwat ||
-				    swap_used >= swap_nslots)
+				if (uvm_page_nfree() >= swap_hiwat)
 					break;
 				if (!vm_trylock(vms[i]))
 					continue;

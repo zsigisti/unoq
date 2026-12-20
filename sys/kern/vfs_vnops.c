@@ -295,6 +295,11 @@ vn_open(struct proc *p, int dirfd, const char *path, int fmode, mode_t cmode,
 	if ((fmode & (FWRITE | O_TRUNC)) &&
 	    (err = vn_access(vp, W_OK, p->p_ucred)) != 0)
 		goto bad;
+	/* a running program's file (pages of it are read back on demand) */
+	if ((fmode & (FWRITE | O_TRUNC)) && vp->v_textcount > 0) {
+		err = ETXTBSY;
+		goto bad;
+	}
 	if ((fmode & O_TRUNC) && vp->v_type == VREG) {
 		memset(&va, 0xff, sizeof(va));
 		va.va_size = 0;

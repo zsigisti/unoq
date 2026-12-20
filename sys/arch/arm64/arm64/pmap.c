@@ -292,6 +292,8 @@ pmap_enter(pmap_t pm, vaddr_t va, paddr_t pa, int prot, int flags)
 
 	if (flags & PMAP_COW)
 		e = (e & ~ATTR_AP_MASK) | ATTR_AP_URO | ATTR_SW_COW;
+	if (flags & PMAP_FCLEAN)
+		e = (e & ~ATTR_AP_MASK) | ATTR_AP_URO | ATTR_SW_FCLEAN;
 	if (!(old & 1))
 		pm->pm_resident++;
 	else if ((old & ATTR_ADDR_MASK) != (e & ATTR_ADDR_MASK)) {

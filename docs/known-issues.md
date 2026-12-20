@@ -234,6 +234,10 @@ first within each section.
 - One giant lock, partly reduced (faults and the pagedaemon run under the
   per-vmspace `vm_lock`; softnet without it is opt-in, `softnet=mp`); see
   giant-lock.md. kqueue, ptrace and ktrace are implemented.
+- No page cache: the pagedaemon drops clean file pages (read back on the
+  next touch) instead of sharing them. A private mapping of a non-executable
+  file sees later changes to the file in the pages it had dropped.
+  Executable mappings are protected by ETXTBSY instead.
 
 ## Build
 - Userland build prints ~8 warnings (libcurses fallback.c pointer-sign,

@@ -429,6 +429,10 @@ again:
 		err = EACCES;
 		goto bad;
 	}
+	if (vp->v_writecount > 0) {	/* open for writing somewhere */
+		err = ETXTBSY;
+		goto bad;
+	}
 	if ((err = vn_access(vp, X_OK, p->p_ucred)) != 0)
 		goto bad;
 	if ((err = VOP(vp, getattr)(vp, &va)) != 0)
