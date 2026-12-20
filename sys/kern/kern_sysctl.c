@@ -468,12 +468,8 @@ sys_sysctl(SYSARGS)
 		if (mib[1] == 10 /* VM_MAXSLP */) {
 			err = out_int(uold, &oldlen, 20);
 		} else if (mib[1] == 3 /* VM_PSSTRINGS */) {
-			/*
-			 * libc's pthread_stackseg_np() takes this as the top
-			 * of the main thread's stack (Rust's std needs it);
-			 * there is no struct ps_strings, so the stack top.
-			 */
-			struct { void *val; } ps = { (void *)USRSTACK };
+			/* the struct ps_strings exec put at the stack top */
+			struct { void *val; } ps = { (void *)PS_STRINGS };
 			err = out_data(uold, &oldlen, &ps, sizeof(ps));
 		} else if (mib[1] == 4 /* VM_UVMEXP */) {
 			struct uvmexp ux;
