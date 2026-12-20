@@ -177,8 +177,6 @@ first within each section.
 - ecm0 copies each frame twice on transmit (mbuf -> buffer -> dwc3 queue).
 - Rare duplicate frames on the ECM link (~1 in 10k) were seen with the
   old standalone responder (removed); not rechecked with ecm0.
-- `ps_rtableid` is not inherited on fork (always 0). Harmless while only
-  routing table 0 exists.
 - Internet downloads on the board reach ~2-2.5 MB/s (HTTP, 45 ms path)
   while the PC gets 12.8 MB/s from the same server; the receive window
   does grow (~360 KB) and there are no long stalls. Not found yet.
@@ -239,7 +237,6 @@ first within each section.
 - One giant lock, partly reduced (faults and the pagedaemon run under the
   per-vmspace `vm_lock`; softnet without it is opt-in, `softnet=mp`); see
   giant-lock.md. kqueue, ptrace and ktrace are implemented.
-- `taskq_destroy` panics (never needed so far).
 
 ## Build
 - Userland build prints ~8 warnings (libcurses fallback.c pointer-sign,

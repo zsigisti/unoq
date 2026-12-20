@@ -62,6 +62,7 @@ fill_kproc(struct process *pr, struct proc *t, struct kinfo_proc *kp)
 	kp->p_psflags = pr->ps_flags;
 	kp->p_flag = p ? p->p_flag : 0;
 	kp->p_nice = NZERO + pr->ps_nice;
+	kp->p_rtableid = pr->ps_rtableid;
 	kp->p_priority = kp->p_usrpri = 50;
 	if (p) {
 		kp->p_usrpri = p->p_usrpri;
