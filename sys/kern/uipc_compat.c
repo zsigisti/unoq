@@ -135,9 +135,9 @@ arc4random_uniform(uint32_t upper)
 void
 enqueue_randomness(unsigned int v)
 {
-	void rnd_add_entropy(const void *, size_t);
+	void rnd_mix(unsigned int);
 
-	rnd_add_entropy(&v, sizeof(v));
+	rnd_mix(v);
 }
 
 void *
@@ -442,10 +442,14 @@ counters_zero(struct cpumem *cm, unsigned int n)
 
 /*
  * ---- SMR ----
- * Every SMR reader runs under the giant lock and never sleeps inside its
- * read section, so whoever holds the giant lock sees no reader at all:
- * a grace period has always passed.  smr_call() still defers to a task,
- * because the caller may touch the object after queueing it.
+ * A reader counts its read sections in its CPU's ci_smr_depth and bumps
+ * ci_smr_seq when the outermost one ends.  Read sections never sleep and
+ * the kernel does not preempt kernel code, so a reader stays on its CPU.
+ * A grace period: after the writer's stores (barrier), every other CPU
+ * that is inside a section is waited for until it leaves that section
+ * (its depth reaches 0 or its seq moves).  Readers used to be serialised
+ * by the giant lock, and SMR was a no-op; softnet without the giant lock
+ * needs the real thing (route table, interface lists).
  */
 static struct smr_entry_list smr_pending = SIMPLEQ_HEAD_INITIALIZER(smr_pending);
 static struct mutex smr_mtx = MUTEX_INITIALIZER(IPL_HIGH);
@@ -455,11 +459,45 @@ static struct task smr_task = TASK_INITIALIZER(smr_dispatch, NULL);
 void
 smr_read_enter(void)
 {
+	struct cpu_info *ci = curcpu();
+
+	ci->ci_smr_depth++;
+	__asm volatile("dmb ish" ::: "memory");
 }
 
 void
 smr_read_leave(void)
 {
+	struct cpu_info *ci = curcpu();
+
+	KASSERT(ci->ci_smr_depth > 0);
+	__asm volatile("dmb ish" ::: "memory");
+	if (--ci->ci_smr_depth == 0)
+		ci->ci_smr_seq++;
+}
+
+static void
+smr_grace(void)
+{
+	uint64_t seq[MAXCPUS];
+	int busy[MAXCPUS], self = cpu_number();
+
+	__asm volatile("dmb ish" ::: "memory");
+	for (int i = 0; i < ncpus; i++) {
+		busy[i] = i != self && cpu_info[i].ci_smr_depth != 0;
+		seq[i] = cpu_info[i].ci_smr_seq;
+	}
+	for (int i = 0; i < ncpus; i++) {
+		unsigned long spins = 0;
+		while (busy[i] && cpu_info[i].ci_smr_depth != 0 &&
+		    cpu_info[i].ci_smr_seq == seq[i]) {
+			__asm volatile("yield");
+			if (++spins == (1UL << 30))
+				printf("smr: cpu%d stuck in a read section\n",
+				    i);
+		}
+	}
+	__asm volatile("dmb ish" ::: "memory");
 }
 
 static void
@@ -474,6 +512,7 @@ smr_dispatch(void *arg)
 	mtx_leave(&smr_mtx);
 	if (SIMPLEQ_EMPTY(&list))
 		return;
+	smr_grace();
 	/* SIMPLEQ copies keep a stale tail pointer: walk by next only */
 	smr = SIMPLEQ_FIRST(&list);
 	while (smr != NULL) {
@@ -498,7 +537,8 @@ smr_call_impl(struct smr_entry *smr, void (*func)(void *), void *arg,
 void
 smr_barrier_impl(int expedite)
 {
-	/* grace period: see above.  Run queued callbacks on a flush. */
+	/* wait out the current readers; a flush also runs the callbacks */
+	smr_grace();
 	if (expedite)
 		smr_dispatch(NULL);
 }

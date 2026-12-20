@@ -942,6 +942,9 @@ sched_tick(void)
 
 /* ---- sleep / wakeup ---- */
 
+extern int selchan;
+extern volatile u_int selgen;
+
 int
 tsleep(const volatile void *chan, int pri, const char *wmesg, int timo)
 {
@@ -984,6 +987,16 @@ sleep_interlocked(const volatile void *chan, int pri, const char *wmesg,
 		if ((err = sleep_signal_check(p)) != 0)
 			goto signalled_unlock;
 		spin_lock(&sched_lock);
+	}
+	if (chan == &selchan && p->p_selcheck) {
+		p->p_selcheck = 0;
+		if (p->p_selseen != selgen) {
+			/* woken between the scan and here: scan again */
+			spin_unlock(&sched_lock);
+			if (unlock && (daif = unlock(arg)) != INTR_KEEP)
+				intr_restore(daif);
+			return 0;
+		}
 	}
 	p->p_wchan = chan;
 	p->p_wmesg = wmesg;
@@ -1055,6 +1068,7 @@ wake(struct proc *p)
  * ready, so they are woken too and re-scan (cheap on a small system).
  */
 int selchan;
+volatile u_int selgen;		/* bumped by every wakeup (see selsnap) */
 
 /* wakeup() for callers already holding sched_lock (sleep interlocks) */
 void
@@ -1062,11 +1076,18 @@ wakeup_locked(const volatile void *chan)
 {
 	struct proc *p, *np;
 
+	selgen++;		/* under sched_lock */
 	for (p = TAILQ_FIRST(&sleepq); p; p = np) {
 		np = TAILQ_NEXT(p, p_runq);
 		if (p->p_wchan == chan || p->p_wchan == &selchan)
 			wake(p);
 	}
+}
+
+int
+sched_lock_held(void)
+{
+	return spin_held(&sched_lock);
 }
 
 void

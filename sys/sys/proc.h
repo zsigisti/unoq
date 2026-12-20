@@ -152,6 +152,8 @@ struct proc {
 	const char		*p_wmesg;
 	uint64_t		p_sleepend;	/* tick deadline, 0 none */
 	int			p_slptimeo;	/* set when timed out */
+	u_int			p_selseen;	/* poll: wakeup generation scanned */
+	int			p_selcheck;	/* poll: skip the sleep if it moved */
 	/* scheduler (kern_synch.c: EEVDF + BORE), under sched_lock */
 	uint64_t		p_vruntime;	/* virtual CPU time, ns */
 	uint64_t		p_deadline;	/* virtual deadline of the request */
@@ -375,5 +377,6 @@ void	 KERNEL_LOCK(void);
 void	 KERNEL_UNLOCK(void);
 int	 KERNEL_LOCKED(void);
 int	 kernel_lock_release_all(void);
+int	 sched_lock_held(void);
 void	 kernel_lock_reacquire(int);
 #endif

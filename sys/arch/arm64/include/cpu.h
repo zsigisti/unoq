@@ -19,6 +19,8 @@ struct cpu_info {
 	volatile int	ci_running;
 	struct pmap	*ci_curpm;	/* user pmap in TTBR0, or NULL */
 	int		ci_idepth;	/* inside intr_dispatch (lock checks) */
+	volatile int	ci_smr_depth;	/* SMR read sections entered */
+	volatile uint64_t ci_smr_seq;	/* bumped when the outermost one ends */
 };
 #define CPUF_PRESENT	0x1
 #define CPUF_RUNNING	0x2

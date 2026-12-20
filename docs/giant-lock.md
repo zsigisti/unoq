@@ -99,6 +99,31 @@ What the long ones are:
    handful) and run 2-3x faster; see the commit message of the syscall
    change for the numbers.
 
+3. 2026-12-20, measured on the board:
+   - Long holds bounded: bdiscard via a (dev, blkno) tree and bflush in
+     batches (unlink of 64 MiB 184 -> 3 ms); console output queued and
+     drained by the tick (4.6 ms -> 92 us); /dev/random and /dev/zero
+     reads without the lock. Max hold in a crux run 169 -> 4.7 ms.
+   - **Page faults without the giant lock.** Each vmspace has a sleepable,
+     recursive `vm_lock` (uvm_map.c); the lock order is giant -> vm_lock.
+     Faults take the giant lock only for swap-in and vnode reads. The
+     pagedaemon takes it only for the process walk and does a
+     `vm_trylock` per vmspace.
+     Trap: a fault that waits for memory **must drop its vm_lock**
+     (`uvm_fault_page_alloc`), otherwise the pagedaemon skips that
+     vmspace forever and the fault gets ENOMEM (swaptest SIGSEGV).
+   - Swap slot tables under their own spinlock.
+   - rwlock(9) is MP-safe (own spinlock); real SMR (per-CPU read depth
+     plus a grace period in uipc_compat.c); softnet taskqs run without
+     the giant lock only with the boot option `softnet=mp`
+     (`TASKQ_UNLOCKED`): with it, swaptest segfaults on the board, so
+     something on the packet path still relies on the giant lock. The
+     QEMU net test passes either way. pgsigio takes the giant lock itself.
+   - Not done: fork, munmap, mprotect and brk without the giant lock.
+     Swap-out drops the vm_lock around its disk write and relies on the
+     giant lock to keep those out; letting them run unlocked made swaptest
+     segfault. Needs a busy marker that fork/unmap wait on first.
+
 ## Plan: next slices, in order
 
 1. **Block I/O completion without the lock.** Biggest board payoff: the

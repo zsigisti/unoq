@@ -21,6 +21,12 @@ struct task {
 #define TASK_BARRIER		2
 #define TASKQ_MPSAFE		(1 << 0)
 #define TASKQ_MPSAFE_ALL	TASKQ_MPSAFE
+/*
+ * unoq: run the threads without the giant lock.  TASKQ_MPSAFE alone does
+ * not, because OpenBSD code sets it where it relies on locks unoq does
+ * not have yet; each user is switched over on its own (softnet first).
+ */
+#define TASKQ_UNLOCKED		(1 << 8)
 
 #define TASK_INITIALIZER(_f, _a)	{ { NULL, NULL }, (_f), (_a), 0 }
 #define task_pending(_t)		((_t)->t_flags & TASK_ONQUEUE)

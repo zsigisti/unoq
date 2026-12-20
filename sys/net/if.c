@@ -277,8 +277,9 @@ softnet_init(void)
 		struct softnet *sn = &softnets[i];
 
 		snprintf(sn->sn_name, sizeof(sn->sn_name), "softnet%u", i);
+		/* unoq: softnet runs without the giant lock */
 		sn->sn_taskq = taskq_create(sn->sn_name, 1, IPL_NET,
-		    TASKQ_MPSAFE);
+		    TASKQ_MPSAFE | TASKQ_UNLOCKED);
 		if (sn->sn_taskq == NULL)
 			panic("unable to create network taskq %d", i);
 	}
