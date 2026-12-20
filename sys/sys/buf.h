@@ -6,6 +6,7 @@
 #define _SYS_BUF_H_
 #include <sys/param.h>
 #include <sys/queue.h>
+#include <sys/tree.h>
 
 #define DEV_BSHIFT	9
 #define DEV_BSIZE	(1 << DEV_BSHIFT)
@@ -26,6 +27,8 @@ struct buf {
 	size_t		 b_resid;
 	void		*b_private;	/* driver use */
 	daddr_t		 b_rawblkno;	/* absolute sector, set by the disk layer */
+	RB_ENTRY(buf)	 b_rbnode;	/* hashed buffers, by (dev, blkno) */
+	int		 b_inrb;
 };
 
 #define B_BUSY		0x0001
