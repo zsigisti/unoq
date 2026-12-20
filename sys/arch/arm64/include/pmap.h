@@ -46,4 +46,5 @@ extern struct pmap kernel_pmap;
 
 #define PMAP_WIRED	0x1
 #define PMAP_COW	0x2
+#define PMAP_FCLEAN	0x4	/* file page, unwritten: read-only until written */
 #endif

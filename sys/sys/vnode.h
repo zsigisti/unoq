@@ -81,6 +81,7 @@ struct vnode {
 	enum vtype	 v_type;
 	int		 v_usecount;
 	int		 v_writecount;
+	int		 v_textcount;	/* executable mappings (ETXTBSY) */
 	const struct vops *v_op;
 	void		*v_data;
 	struct mount	*v_mount;	/* fs this vnode lives on */

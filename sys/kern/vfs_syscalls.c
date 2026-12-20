@@ -951,6 +951,8 @@ sys_truncate(SYSARGS)
 		if ((err = namei(&nd)) == 0) {
 			if (nd.ni_vp->v_type == VDIR)
 				err = EISDIR;
+			else if (nd.ni_vp->v_textcount > 0)
+				err = ETXTBSY;
 			else if ((err = vn_access(nd.ni_vp, W_OK,
 			    p->p_ucred)) == 0) {
 				va_null(&va);
@@ -977,6 +979,8 @@ sys_ftruncate(SYSARGS)
 		return err;
 	if (!(fp->f_flag & FWRITE) || (off_t)args[1] < 0)
 		return EINVAL;
+	if (((struct vnode *)fp->f_data)->v_textcount > 0)
+		return ETXTBSY;
 	va_null(&va);
 	va.va_size = (off_t)args[1];
 	if ((err = VOP((struct vnode *)fp->f_data, setattr)(fp->f_data,

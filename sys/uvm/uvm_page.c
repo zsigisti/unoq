@@ -326,24 +326,25 @@ uvm_page_alloc_wait(int flags)
 {
 	extern int pagedaemon_chan, uvm_freewait;
 	extern size_t swap_lowat;
-	extern uint64_t swap_pageouts;
-	uint64_t outs = swap_pageouts;
+	extern uint64_t swap_pageouts, swap_drops;
+	uint64_t outs = swap_pageouts + swap_drops;
 	size_t lastfree = nfree;
 	paddr_t pa;
 
 	for (int idle = 0; idle < 100; idle++) {
-		if (uvm_swap_enabled() && nfree < swap_lowat)
+		/*
+		 * The pagedaemon frees memory with or without swap: it drops
+		 * clean file pages, and pages anonymous ones out to swap.
+		 */
+		if (nfree < swap_lowat)
 			wakeup(&pagedaemon_chan);
 		/* keep a reserve for the kernel's own mallocs (swap I/O) */
-		if (!uvm_swap_enabled() || nfree > swap_lowat / 4) {
-			if ((pa = uvm_pages_alloc(0, flags)) != 0)
-				return pa;
-			if (!uvm_swap_enabled())
-				return 0;
-		}
+		if (nfree > swap_lowat / 4 &&
+		    (pa = uvm_pages_alloc(0, flags)) != 0)
+			return pa;
 		tsleep(&uvm_freewait, 0, "pgwait", hz / 10);
-		if (swap_pageouts != outs || nfree > lastfree) {
-			outs = swap_pageouts;
+		if (swap_pageouts + swap_drops != outs || nfree > lastfree) {
+			outs = swap_pageouts + swap_drops;
 			idle = 0;
 		}
 		lastfree = nfree;

@@ -43,6 +43,8 @@
 #define ATTR_UXN	(_U(1) << 54)
 #define ATTR_SW_COW	(_U(1) << 55)	/* software: copy-on-write */
 #define ATTR_SW_WIRED	(_U(1) << 56)
+/* software: unchanged since it was read from its file (droppable) */
+#define ATTR_SW_FCLEAN	(_U(1) << 57)
 
 /* MAIR_EL1 slots */
 #define MAIR_IDX_DEVICE	0	/* Device-nGnRE */

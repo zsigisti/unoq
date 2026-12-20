@@ -157,11 +157,19 @@ entry_alloc(void)
  * not (munmap, mprotect, brk run without it, fork drops it).  The lock is
  * recursive, and taking it under the address-space lock is allowed.
  */
+/*
+ * An entry's vnode reference.  An executable file mapping (ME_TEXT) is
+ * also counted in v_textcount: while any exists the file can't be
+ * opened for writing or truncated (ETXTBSY), because the pagedaemon
+ * drops clean pages of it and reads them back from the file.
+ */
 static void
-e_vref(struct vnode *vp)
+e_vref(struct vm_map_entry *e)
 {
 	KERNEL_LOCK();
-	vref(vp);
+	vref(e->e_vp);
+	if (e->e_flags & ME_TEXT)
+		e->e_vp->v_textcount++;
 	KERNEL_UNLOCK();
 }
 
@@ -170,6 +178,8 @@ entry_free(struct vm_map_entry *e)
 {
 	if (e->e_vp) {
 		KERNEL_LOCK();
+		if (e->e_flags & ME_TEXT)
+			e->e_vp->v_textcount--;
 		vrele(e->e_vp);
 		KERNEL_UNLOCK();
 	}
@@ -336,7 +346,7 @@ clip(struct vmspace *vm, vaddr_t va)
 	*n = *e;
 	n->e_start = va;
 	if (n->e_vp) {
-		e_vref(n->e_vp);
+		e_vref(n);
 		off_t adv = va - e->e_start;
 		n->e_off += adv;
 		n->e_filesz = n->e_filesz > adv ? n->e_filesz - adv : 0;
@@ -446,8 +456,10 @@ uvm_map_locked(struct vmspace *vm, vaddr_t *vap, size_t len, int prot, int flags
 	n->e_maxprot = PROT_READ | PROT_WRITE | PROT_EXEC;
 	n->e_flags = flags;
 	n->e_vp = vp;
+	if (vp && (prot & PROT_EXEC))
+		n->e_flags |= ME_TEXT;
 	if (vp)
-		e_vref(vp);
+		e_vref(n);
 	n->e_off = off;
 	n->e_filesz = filesz;
 	TAILQ_FOREACH(ent, &vm->vm_entries, e_list)
@@ -491,13 +503,14 @@ uvm_protect_locked(struct vmspace *vm, vaddr_t s, vaddr_t e, int prot)
 				continue;
 			paddr_t pa = *pte & ATTR_ADDR_MASK;
 			int cow = (*pte & ATTR_SW_COW) != 0;
+			int fclean = (*pte & ATTR_SW_FCLEAN) != 0;
 			/*
 			 * Keep the COW mark however prot changes: dropping it
 			 * for a read-only prot would let a later write-protect
 			 * expose the still-shared page as writable.
 			 */
 			pmap_enter(vm->vm_pmap, va, pa, prot,
-			    cow ? PMAP_COW : 0);
+			    (cow ? PMAP_COW : 0) | (fclean ? PMAP_FCLEAN : 0));
 		}
 	}
 	return 0;
@@ -616,7 +629,7 @@ uvm_fault_page_alloc(struct vmspace *vm, int flags)
 	extern size_t swap_lowat;
 
 	/* no memory pressure: the plain allocator, no lock juggling */
-	if ((!uvm_swap_enabled() || uvm_page_nfree() > swap_lowat) &&
+	if (uvm_page_nfree() > swap_lowat &&
 	    (pa = uvm_pages_alloc(0, flags)) != 0)
 		return pa;
 	if (vm->vm_lock.vl_depth != 1)
@@ -658,7 +671,7 @@ fault_around(struct vmspace *vm, struct vm_map_entry *e, vaddr_t va)
 
 	/* under memory pressure read only what was asked for */
 	if (!fault_around_on ||
-	    (uvm_swap_enabled() && uvm_page_nfree() < 2 * swap_lowat))
+	    uvm_page_nfree() < 2 * swap_lowat)
 		return -1;
 	if (ws < e->e_start)
 		ws = e->e_start;
@@ -703,7 +716,7 @@ fault_around(struct vmspace *vm, struct vm_map_entry *e, vaddr_t va)
 			uvm_page_free_pa(pa);
 			continue;
 		}
-		pmap_enter(vm->vm_pmap, pva, pa, e->e_prot, 0);
+		pmap_enter(vm->vm_pmap, pva, pa, e->e_prot, PMAP_FCLEAN);
 		vm->vm_rss++;
 		fault_around_maps++;
 	}
@@ -744,6 +757,12 @@ fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
 			*pte |= ATTR_AF;
 			dsb_ish();
 			pmap_tlb_flush_va(vm->vm_pmap, va);
+		}
+		/* a clean file page written for the first time: now dirty */
+		if (write && (*pte & ATTR_SW_FCLEAN) && !(*pte & ATTR_SW_COW)) {
+			pmap_enter(vm->vm_pmap, va, *pte & ATTR_ADDR_MASK,
+			    e->e_prot, 0);
+			return 0;
 		}
 		/* otherwise it must be a write to a COW page */
 		if (!write || !(*pte & ATTR_SW_COW))
@@ -834,7 +853,10 @@ fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
 	}
 	if (t0)
 		t0 = fp_now();
-	pmap_enter(vm->vm_pmap, va, npa, e->e_prot, 0);
+	/* a page read from the file stays droppable until written */
+	pmap_enter(vm->vm_pmap, va, npa, e->e_prot,
+	    e->e_vp && va - e->e_start < (vaddr_t)e->e_filesz ?
+	    PMAP_FCLEAN : 0);
 	if (t0)
 		FP_ADD(fp_enter, fp_now() - t0);
 	vm->vm_rss++;
@@ -919,7 +941,7 @@ uvmspace_fork(struct vmspace *old)
 		n = entry_alloc();
 		*n = *e;
 		if (n->e_vp)
-			e_vref(n->e_vp);
+			e_vref(n);
 		TAILQ_INSERT_TAIL(&vm->vm_entries, n, e_list);
 		if (e->e_flags & ME_SIGCODE) {
 			uvm_page_ref(sigcode_pa);
