@@ -871,7 +871,13 @@ fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
  * TLB per table that changed: per page this was two table walks and a
  * broadcast TLB invalidate (0.8 us a page, 79 ms for 384 MiB).
  */
-int fork_skip_clean = 1;	/* debug knob: 0 copies clean file pages too */
+/*
+ * Off by default: on the board a fork + exit child faults its text back in
+ * at ~2.2 us a page (file faults still copy out of the buffer cache), which
+ * made fork + wait 752 -> 912 us.  Turn it on once file faults map buffer
+ * pages directly.  1 leaves clean file pages out of the child.
+ */
+int fork_skip_clean = 0;
 
 static void
 fork_private(pmap_t opm, pmap_t npm, struct vm_map_entry *e)
