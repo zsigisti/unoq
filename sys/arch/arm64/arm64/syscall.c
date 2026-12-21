@@ -111,7 +111,9 @@ syscall(struct trapframe *tf)
 		/* OpenBSD stub: skip the svc and the dsb (see below) */
 		tf->tf_elr += 8;
 		glockstat_syscall_unlocked();
-		err = sysent[code](p, args, rval);
+		do
+			err = sysent[code](p, args, rval);
+		while (err == ERELOOKUP);
 		p->p_glsite = 0;
 		goto out;
 	}
@@ -126,7 +128,9 @@ syscall(struct trapframe *tf)
 		 * Linux stub expects to resume (Linux stubs have no
 		 * dsb/isb barrier, unlike the OpenBSD ones below). */
 		if (code < (uint64_t)linux_nsysent)
-			err = linux_sysent[code](p, args, rval);
+			do
+				err = linux_sysent[code](p, args, rval);
+			while (err == ERELOOKUP);
 		else
 			err = ENOSYS;
 		if (err == ERESTART)
@@ -163,7 +167,9 @@ syscall(struct trapframe *tf)
 		ktrsyscall(p, code, sysent_nargs[code] * sizeof(register_t),
 		    (register_t *)args);
 	if (code < (uint64_t)nsysent) {
-		err = sysent[code](p, args, rval);
+		do	/* ERELOOKUP: see vfs_vops.c */
+			err = sysent[code](p, args, rval);
+		while (err == ERELOOKUP);
 		if (err == ENOSYS && strace_on)
 			printf("pid %d (%s): unimplemented syscall %s\n",
 			    p->p_p->ps_pid, p->p_p->ps_comm, syscallnames[code]);

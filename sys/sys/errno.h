@@ -179,4 +179,5 @@
 /* pseudo-errors returned inside kernel to modify return to process */
 #define ERESTART	-1	/* restart syscall */
 #define EJUSTRETURN	-2	/* don't modify regs, just return */
+#define ERELOOKUP	-3	/* a name moved since lookup: run the syscall again */
 #endif

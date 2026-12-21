@@ -13,8 +13,7 @@
 struct vnode	*rootvnode;
 struct rwlock	 vn_klock = RWLOCK_INITIALIZER("vnklist");
 struct mntlist	 mountlist = TAILQ_HEAD_INITIALIZER(mountlist);
-struct srwlock	 vfs_mountlock = { .sl_spin = { .owner = -1 },
-		    .sl_name = "mountlist" };
+struct srwlock	 vfs_mountlock = SRWLOCK_INITIALIZER("mountlist");
 
 void
 mount_init(struct mount *mp)

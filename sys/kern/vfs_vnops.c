@@ -289,6 +289,7 @@ vn_open(struct proc *p, int dirfd, const char *path, int fmode, mode_t cmode,
 	int err, wheld = 0;
 
 	if (fmode & O_CREAT) {
+again:
 		ndinit(&nd, CREATE, (fmode & O_NOFOLLOW) ? 0 : FOLLOW, p, dirfd,
 		    path);
 		if ((err = namei(&nd)) != 0)
@@ -309,6 +310,8 @@ vn_open(struct proc *p, int dirfd, const char *path, int fmode, mode_t cmode,
 			    &nd.ni_vp);
 			if (err) {
 				nddone(&nd);
+				if (err == ERELOOKUP)	/* created meanwhile */
+					goto again;
 				return err;
 			}
 			VN_KNOTE(nd.ni_dvp, NOTE_WRITE);
