@@ -35,27 +35,75 @@ vl_unlock_spin(void *arg)
 	return daif;
 }
 
-static void
-vl_enter(struct vmlock *l, int depth)
+/* curproc's shared-hold record for l, or -1 */
+static int
+vl_rdslot(struct proc *p, struct vmspace *vm)
 {
+	if (p->p_vmrd[0] == vm)
+		return 0;
+	if (p->p_vmrd[1] == vm)
+		return 1;
+	return -1;
+}
+
+static void
+vl_enter(struct vmspace *vm, int depth)
+{
+	struct vmlock *l = &vm->vm_lock;
 	struct proc *p = curproc;
 
+	if (vl_rdslot(p, vm) >= 0)
+		panic("vm_lock: exclusive asked while holding it shared");
 	spin_lock(&l->vl_spin);
 	if (l->vl_owner == p) {
 		l->vl_depth += depth;
 		spin_unlock(&l->vl_spin);
 		return;
 	}
-	while (l->vl_owner != NULL) {
-		l->vl_waiters++;
+	while (l->vl_owner != NULL || l->vl_readers != 0) {
+		l->vl_wwaiting++;
 		sleep_interlocked(l, 0, "vmlock", 0, vl_unlock_spin,
 		    &l->vl_spin);
 		spin_lock(&l->vl_spin);
-		l->vl_waiters--;
+		l->vl_wwaiting--;
 	}
 	l->vl_owner = p;
 	l->vl_depth = depth;
 	spin_unlock(&l->vl_spin);
+}
+
+static void
+vl_enter_shared(struct vmspace *vm, int depth)
+{
+	struct vmlock *l = &vm->vm_lock;
+	struct proc *p = curproc;
+	int i = vl_rdslot(p, vm);
+
+	if (i >= 0) {			/* nested: never waits */
+		p->p_vmrdn[i] += depth;
+		return;
+	}
+	spin_lock(&l->vl_spin);
+	if (l->vl_owner == p) {		/* exclusive owner: just nests */
+		l->vl_depth += depth;
+		spin_unlock(&l->vl_spin);
+		return;
+	}
+	/* queued writers go first, so a stream of faults can't starve them */
+	while (l->vl_owner != NULL || l->vl_wwaiting != 0) {
+		l->vl_waiters++;
+		sleep_interlocked(l, 0, "vmlockr", 0, vl_unlock_spin,
+		    &l->vl_spin);
+		spin_lock(&l->vl_spin);
+		l->vl_waiters--;
+	}
+	l->vl_readers++;
+	spin_unlock(&l->vl_spin);
+	i = p->p_vmrd[0] == NULL ? 0 : 1;
+	if (p->p_vmrd[i] != NULL)
+		panic("vm_lock_shared: more than two address spaces");
+	p->p_vmrd[i] = vm;
+	p->p_vmrdn[i] = depth;
 }
 
 /* witness: every vmspace's lock is one class */
@@ -64,7 +112,14 @@ static char vm_lock_class;
 void
 vm_lock(struct vmspace *vm)
 {
-	vl_enter(&vm->vm_lock, 1);
+	vl_enter(vm, 1);
+	WITNESS_ACQ(WIT_VMLOCK, &vm_lock_class, NULL, 0);
+}
+
+void
+vm_lock_shared(struct vmspace *vm)
+{
+	vl_enter_shared(vm, 1);
 	WITNESS_ACQ(WIT_VMLOCK, &vm_lock_class, NULL, 0);
 }
 
@@ -74,10 +129,12 @@ vm_trylock(struct vmspace *vm)
 	struct vmlock *l = &vm->vm_lock;
 	int ok = 1;
 
+	if (vl_rdslot(curproc, vm) >= 0)
+		return 0;
 	spin_lock(&l->vl_spin);
 	if (l->vl_owner == curproc)
 		l->vl_depth++;
-	else if (l->vl_owner == NULL) {
+	else if (l->vl_owner == NULL && l->vl_readers == 0) {
 		l->vl_owner = curproc;
 		l->vl_depth = 1;
 	} else
@@ -88,33 +145,68 @@ vm_trylock(struct vmspace *vm)
 	return ok;
 }
 
+/* the last shared hold went: let a writer (or more readers) in */
+static void
+vl_drop_reader(struct vmlock *l)
+{
+	int wake;
+
+	spin_lock(&l->vl_spin);
+	KASSERT(l->vl_readers > 0);
+	wake = --l->vl_readers == 0 && l->vl_wwaiting != 0;
+	spin_unlock(&l->vl_spin);
+	if (wake)
+		wakeup(l);
+}
+
 void
 vm_unlock(struct vmspace *vm)
 {
 	struct vmlock *l = &vm->vm_lock;
-	int wake = 0;
+	struct proc *p = curproc;
+	int i, wake = 0;
 
-	spin_lock(&l->vl_spin);
-	KASSERT(l->vl_owner == curproc && l->vl_depth > 0);
 	WITNESS_REL(WIT_VMLOCK, &vm_lock_class);
+	if ((i = vl_rdslot(p, vm)) >= 0) {
+		if (--p->p_vmrdn[i] == 0) {
+			p->p_vmrd[i] = NULL;
+			vl_drop_reader(l);
+		}
+		return;
+	}
+	spin_lock(&l->vl_spin);
+	KASSERT(l->vl_owner == p && l->vl_depth > 0);
 	if (--l->vl_depth == 0) {
 		l->vl_owner = NULL;
-		wake = l->vl_waiters != 0;
+		wake = l->vl_waiters != 0 || l->vl_wwaiting != 0;
 	}
 	spin_unlock(&l->vl_spin);
 	if (wake)
 		wakeup(l);
 }
 
-/* drop it however deep it is held (around a long sleep); returns depth */
+/*
+ * Drop it however deep it is held (around a long sleep).  Returns the
+ * depth, negative for a shared hold; vm_lock_reacquire takes it back in
+ * the same mode.
+ */
 int
 vm_lock_release_all(struct vmspace *vm)
 {
 	struct vmlock *l = &vm->vm_lock;
-	int depth, wake;
+	struct proc *p = curproc;
+	int i, depth, wake;
 
+	if ((i = vl_rdslot(p, vm)) >= 0) {
+		depth = p->p_vmrdn[i];
+		p->p_vmrd[i] = NULL;
+		p->p_vmrdn[i] = 0;
+		WITNESS_REL_ALL(WIT_VMLOCK, &vm_lock_class);
+		vl_drop_reader(l);
+		return -depth;
+	}
 	spin_lock(&l->vl_spin);
-	if (l->vl_owner != curproc) {
+	if (l->vl_owner != p) {
 		spin_unlock(&l->vl_spin);
 		return 0;
 	}
@@ -122,7 +214,7 @@ vm_lock_release_all(struct vmspace *vm)
 	WITNESS_REL_ALL(WIT_VMLOCK, &vm_lock_class);
 	l->vl_depth = 0;
 	l->vl_owner = NULL;
-	wake = l->vl_waiters != 0;
+	wake = l->vl_waiters != 0 || l->vl_wwaiting != 0;
 	spin_unlock(&l->vl_spin);
 	if (wake)
 		wakeup(l);
@@ -132,18 +224,37 @@ vm_lock_release_all(struct vmspace *vm)
 void
 vm_lock_reacquire(struct vmspace *vm, int depth)
 {
-	if (depth) {
-		vl_enter(&vm->vm_lock, depth);
-		for (int i = 0; i < depth; i++)
-			WITNESS_ACQ(WIT_VMLOCK, &vm_lock_class, NULL, i > 0);
-	}
+	int n = depth < 0 ? -depth : depth;
+
+	if (n == 0)
+		return;
+	if (depth < 0)
+		vl_enter_shared(vm, n);
+	else
+		vl_enter(vm, n);
+	for (int i = 0; i < n; i++)
+		WITNESS_ACQ(WIT_VMLOCK, &vm_lock_class, NULL, i > 0);
 }
 
+/* held by curproc, in either mode */
 int
 vm_locked(struct vmspace *vm)
 {
-	return vm->vm_lock.vl_owner == curproc;
+	return vm->vm_lock.vl_owner == curproc ||
+	    vl_rdslot(curproc, vm) >= 0;
 }
+
+/* how deep curproc holds it (either mode), 0 if not */
+int
+vm_lock_depth(struct vmspace *vm)
+{
+	int i = vl_rdslot(curproc, vm);
+
+	if (i >= 0)
+		return curproc->p_vmrdn[i];
+	return vm->vm_lock.vl_owner == curproc ? vm->vm_lock.vl_depth : 0;
+}
+
 extern char	sigcode[], esigcode[];
 
 static struct vm_map_entry *
@@ -233,7 +344,8 @@ fp_now(void)
 struct vm_map_entry *
 uvm_lookup(struct vmspace *vm, vaddr_t va)
 {
-	struct vm_map_entry *e = vm->vm_hint;
+	/* faults share the lock and all set the hint: one atomic word */
+	struct vm_map_entry *e = __atomic_load_n(&vm->vm_hint, __ATOMIC_RELAXED);
 	uint64_t walked = 0;
 
 	if (e != NULL && faultprof.fp_on != 2 && va >= e->e_start &&
@@ -244,7 +356,7 @@ uvm_lookup(struct vmspace *vm, vaddr_t va)
 		if (va < e->e_start)
 			break;
 		if (va < e->e_end) {
-			vm->vm_hint = e;
+			__atomic_store_n(&vm->vm_hint, e, __ATOMIC_RELAXED);
 			if (faultprof.fp_on)
 				FP_ADD(fp_walked, walked);
 			return e;
@@ -583,7 +695,7 @@ uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
 
 	if (faultprof.fp_on)
 		t0 = fp_now();
-	vm_lock(vm);
+	vm_lock_shared(vm);
 	if (t0) {
 		t1 = fp_now();
 		FP_ADD(fp_lock, t1 - t0);
@@ -632,7 +744,7 @@ uvm_fault_page_alloc(struct vmspace *vm, int flags)
 	if (uvm_page_nfree() > swap_lowat &&
 	    (pa = uvm_pages_alloc(0, flags)) != 0)
 		return pa;
-	if (vm->vm_lock.vl_depth != 1)
+	if (vm_lock_depth(vm) != 1)
 		return uvm_page_alloc_wait(flags);
 	depth = vm_lock_release_all(vm);
 	pa = uvm_page_alloc_wait(flags);
@@ -706,11 +818,17 @@ fault_around(struct vmspace *vm, struct vm_map_entry *e, vaddr_t va)
 	if (err == 0)
 		memset((char *)PHYS_TO_DMAP(blk) + (bytes - resid), 0,
 		    n * PAGE_SIZE - (bytes - resid));
+	if (err == 0)
+		pmap_prepare(vm->vm_pmap, s);	/* one L3 table: s..end is 64 KiB aligned */
+	spin_lock(&vm->vm_pmap->pm_lock);
 	for (size_t i = 0; i < (1UL << order); i++) {
 		paddr_t pa = blk + i * PAGE_SIZE;
 		vaddr_t pva = s + i * PAGE_SIZE;
 
-		/* the read may sleep: map only what is still empty */
+		/*
+		 * The read slept and other threads fault beside us (the
+		 * address-space lock is shared): map only what is still empty.
+		 */
 		pte = i < n ? pmap_pte_raw(vm->vm_pmap, pva) : NULL;
 		if (err || i >= n || (pte && *pte != 0)) {
 			uvm_page_free_pa(pa);
@@ -720,6 +838,7 @@ fault_around(struct vmspace *vm, struct vm_map_entry *e, vaddr_t va)
 		vm->vm_rss++;
 		fault_around_maps++;
 	}
+	spin_unlock(&vm->vm_pmap->pm_lock);
 	fault_around_runs++;
 	return err ? err : 0;
 }
@@ -752,42 +871,69 @@ fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
 		return uvm_swap_in(vm, va, e, *pte);
 	}
 	if (pte && (*pte & 1)) {
+		pmap_t pm = vm->vm_pmap;
+		uint64_t v;
+
+		/*
+		 * Other threads fault beside us: read the PTE and change it
+		 * under pm_lock only.
+		 */
+		spin_lock(&pm->pm_lock);
+		v = *pte;
+		if (!(v & 1)) {
+			spin_unlock(&pm->pm_lock);
+			return 0;	/* changed under us: retry the access */
+		}
 		/* the pagedaemon clears the Access Flag to see use */
-		if (!(*pte & ATTR_AF)) {
-			*pte |= ATTR_AF;
+		if (!(v & ATTR_AF)) {
+			v |= ATTR_AF;
+			*pte = v;
 			dsb_ish();
-			pmap_tlb_flush_va(vm->vm_pmap, va);
+			pmap_tlb_flush_va(pm, va);
 		}
 		/* a clean file page written for the first time: now dirty */
-		if (write && (*pte & ATTR_SW_FCLEAN) && !(*pte & ATTR_SW_COW)) {
-			pmap_enter(vm->vm_pmap, va, *pte & ATTR_ADDR_MASK,
-			    e->e_prot, 0);
+		if (write && (v & ATTR_SW_FCLEAN) && !(v & ATTR_SW_COW)) {
+			pmap_enter(pm, va, v & ATTR_ADDR_MASK, e->e_prot, 0);
+			spin_unlock(&pm->pm_lock);
 			return 0;
 		}
 		/* otherwise it must be a write to a COW page */
-		if (!write || !(*pte & ATTR_SW_COW))
+		if (!write || !(v & ATTR_SW_COW)) {
+			spin_unlock(&pm->pm_lock);
 			return 0;	/* spurious (another CPU fixed it) */
-		pa = *pte & ATTR_ADDR_MASK;
+		}
+		pa = v & ATTR_ADDR_MASK;
 		struct vm_page *pg = PHYS_TO_VM_PAGE(pa);
 		if (pg && pg->refs == 1) {
-			pmap_enter(vm->vm_pmap, va, pa, e->e_prot, 0);
+			pmap_enter(pm, va, pa, e->e_prot, 0);
+			spin_unlock(&pm->pm_lock);
 			return 0;
 		}
+		/* our own reference: the frame stays while we copy it */
+		uvm_page_ref(pa);
+		spin_unlock(&pm->pm_lock);
 		u_int cgen = vm->vm_gen;
-		if ((npa = uvm_fault_page_alloc(vm, 0)) == 0)
+		if ((npa = uvm_fault_page_alloc(vm, 0)) == 0) {
+			uvm_page_unref(pa);
 			return ENOMEM;
-		/* the wait may have slept: the page may have moved on */
-		pte = pmap_pte(vm->vm_pmap, va);
-		if (vm->vm_gen != cgen || pte == NULL ||
-		    (*pte & ATTR_ADDR_MASK) != pa ||
-		    !(*pte & ATTR_SW_COW)) {
-			uvm_page_free_pa(npa);
-			return 0;
 		}
 		memcpy((void *)PHYS_TO_DMAP(npa), (void *)PHYS_TO_DMAP(pa),
 		    PAGE_SIZE);
-		pmap_enter(vm->vm_pmap, va, npa, e->e_prot, 0);
-		uvm_page_unref(pa);
+		/* the wait may have slept, other threads ran: recheck */
+		spin_lock(&pm->pm_lock);
+		pte = pmap_pte_raw(pm, va);
+		if (vm->vm_gen != cgen || pte == NULL || !(*pte & 1) ||
+		    (*pte & ATTR_ADDR_MASK) != pa ||
+		    !(*pte & ATTR_SW_COW)) {
+			spin_unlock(&pm->pm_lock);
+			uvm_page_free_pa(npa);
+			uvm_page_unref(pa);
+			return 0;
+		}
+		pmap_enter(pm, va, npa, e->e_prot, 0);
+		spin_unlock(&pm->pm_lock);
+		uvm_page_unref(pa);	/* the PTE's */
+		uvm_page_unref(pa);	/* ours */
 		return 0;
 	}
 
@@ -853,13 +999,23 @@ fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
 	}
 	if (t0)
 		t0 = fp_now();
+	pmap_prepare(vm->vm_pmap, va);	/* may sleep: before pm_lock */
+	spin_lock(&vm->vm_pmap->pm_lock);
+	pte = pmap_pte_raw(vm->vm_pmap, va);
+	if (vm->vm_gen != gen || (pte && *pte != 0)) {
+		/* another thread of the process got there first */
+		spin_unlock(&vm->vm_pmap->pm_lock);
+		uvm_page_free_pa(npa);
+		return 0;
+	}
 	/* a page read from the file stays droppable until written */
 	pmap_enter(vm->vm_pmap, va, npa, e->e_prot,
 	    e->e_vp && va - e->e_start < (vaddr_t)e->e_filesz ?
 	    PMAP_FCLEAN : 0);
+	vm->vm_rss++;
+	spin_unlock(&vm->vm_pmap->pm_lock);
 	if (t0)
 		FP_ADD(fp_enter, fp_now() - t0);
-	vm->vm_rss++;
 	return 0;
 }
 
