@@ -14,6 +14,14 @@
  * A write from user space is copied into the kernel before the lock is
  * taken: a page fault under an exclusive hold could wait for a file
  * system whose holder waits for this one.
+ *
+ * namei() runs under the shared lock, so by the time a name-changing
+ * operation holds it exclusive, what it looked up may have moved: two
+ * open(O_CREAT)s of one new name both found nothing, or the file to
+ * remove was renamed.  Those wrappers look the names up again under the
+ * exclusive lock and return ERELOOKUP when anything changed; the
+ * syscall dispatcher then runs the whole syscall again (nothing was
+ * done yet).
  */
 #include <sys/systm.h>
 #include <sys/malloc.h>
@@ -62,6 +70,26 @@ vfs_fslocked(void)
 	return curproc->p_fsdepth > 0;
 }
 
+/*
+ * Under the exclusive lock: is cn in dvp still want (NULL: absent)?
+ * 0 if so, ERELOOKUP if not, or the lookup's own error.
+ */
+static int
+name_is(struct vnode *dvp, struct componentname *cn, struct vnode *want)
+{
+	struct vnode *vp = NULL;
+	int err;
+
+	err = dvp->v_op->vop_lookup(dvp, cn, &vp);
+	if (err == ENOENT)
+		vp = NULL;
+	else if (err)
+		return err;
+	if (vp != NULL)
+		vrele(vp);	/* deferred: we hold the mount lock */
+	return vp == want ? 0 : ERELOOKUP;
+}
+
 int
 vopw_lookup(struct vnode *dvp, struct componentname *cn, struct vnode **vpp)
 {
@@ -77,8 +105,10 @@ vopw_create(struct vnode *dvp, struct componentname *cn, struct vattr *va,
     struct vnode **vpp)
 {
 	struct mount *mp = fs_lock(dvp, LK_EX);
-	int err = dvp->v_op->vop_create(dvp, cn, va, vpp);
+	int err = name_is(dvp, cn, NULL);
 
+	if (err == 0)
+		err = dvp->v_op->vop_create(dvp, cn, va, vpp);
 	fs_unlock(mp);
 	return err;
 }
@@ -87,7 +117,10 @@ int
 vopw_remove(struct vnode *dvp, struct componentname *cn, struct vnode *vp)
 {
 	struct mount *mp = fs_lock(dvp, LK_EX);
-	int err = dvp->v_op->vop_remove(dvp, cn, vp);
+	int err = name_is(dvp, cn, vp);
+
+	if (err == 0)
+		err = dvp->v_op->vop_remove(dvp, cn, vp);
 
 	fs_unlock(mp);
 	return err;
@@ -97,7 +130,10 @@ int
 vopw_rmdir(struct vnode *dvp, struct componentname *cn, struct vnode *vp)
 {
 	struct mount *mp = fs_lock(dvp, LK_EX);
-	int err = dvp->v_op->vop_rmdir(dvp, cn, vp);
+	int err = name_is(dvp, cn, vp);
+
+	if (err == 0)
+		err = dvp->v_op->vop_rmdir(dvp, cn, vp);
 
 	fs_unlock(mp);
 	return err;
@@ -112,7 +148,17 @@ vopw_link(struct vnode *dvp, struct componentname *cn, struct vnode *vp)
 	if (vp->v_mount != dvp->v_mount)
 		return EXDEV;
 	mp = fs_lock(dvp, LK_EX);
-	err = dvp->v_op->vop_link(dvp, cn, vp);
+	err = name_is(dvp, cn, NULL);
+	if (err == 0) {
+		struct vattr va;
+
+		/* not unlinked meanwhile (a link would bring it back) */
+		if ((err = vp->v_op->vop_getattr(vp, &va)) == 0 &&
+		    va.va_nlink == 0)
+			err = ENOENT;
+	}
+	if (err == 0)
+		err = dvp->v_op->vop_link(dvp, cn, vp);
 	fs_unlock(mp);
 	return err;
 }
@@ -129,7 +175,11 @@ vopw_rename(struct vnode *fdvp, struct componentname *fcn, struct vnode *fvp,
 	    (tvp && tvp->v_mount != tdvp->v_mount))
 		return EXDEV;
 	mp = fs_lock(fdvp, LK_EX);
-	err = fdvp->v_op->vop_rename(fdvp, fcn, fvp, tdvp, tcn, tvp);
+	err = name_is(fdvp, fcn, fvp);
+	if (err == 0)
+		err = name_is(tdvp, tcn, tvp);
+	if (err == 0)
+		err = fdvp->v_op->vop_rename(fdvp, fcn, fvp, tdvp, tcn, tvp);
 	fs_unlock(mp);
 	return err;
 }
@@ -139,7 +189,10 @@ vopw_symlink(struct vnode *dvp, struct componentname *cn, struct vattr *va,
     const char *target, struct vnode **vpp)
 {
 	struct mount *mp = fs_lock(dvp, LK_EX);
-	int err = dvp->v_op->vop_symlink(dvp, cn, va, target, vpp);
+	int err = name_is(dvp, cn, NULL);
+
+	if (err == 0)
+		err = dvp->v_op->vop_symlink(dvp, cn, va, target, vpp);
 
 	fs_unlock(mp);
 	return err;

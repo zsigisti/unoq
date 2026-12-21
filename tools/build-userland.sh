@@ -160,6 +160,10 @@ extra_strtest() {
 extra_flocktest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/flocktest tests/flock/flocktest.c
 }
+# racing create/link/rename/unlink of the same names (tests/namerace)
+extra_nameracetest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/nameracetest tests/namerace/nameracetest.c
+}
 # fcntl(2) POSIX record locks (tests/fcntl)
 extra_fcntltest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/fcntltest tests/fcntl/fcntltest.c
