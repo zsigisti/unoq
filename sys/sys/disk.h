@@ -30,6 +30,10 @@ struct disk {
 	u_int		 dk_secsize;	/* must be 512 for now */
 	uint64_t	 dk_nsecs;
 	void		(*dk_strategy)(struct disk *, struct buf *);
+	/* optional: up to MAXRUN bytes of adjacent buffers in one command */
+	void		(*dk_strategyv)(struct disk *, struct buf **, int);
+	/* optional: empty the device's volatile write cache */
+	int		(*dk_flush)(struct disk *);
 	void		*dk_softc;
 	struct disklabel dk_label;
 	int		 dk_native;	/* label read from disk (not spoofed) */

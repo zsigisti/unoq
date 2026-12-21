@@ -172,6 +172,10 @@ extra_reaptest() {
 extra_churntest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/churntest tests/fs/churntest.c
 }
+# merged disk I/O against sync, delete and truncate (tests/fs)
+extra_storetest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/storetest tests/fs/storetest.c
+}
 # fcntl(2) POSIX record locks (tests/fcntl)
 extra_fcntltest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/fcntltest tests/fcntl/fcntltest.c

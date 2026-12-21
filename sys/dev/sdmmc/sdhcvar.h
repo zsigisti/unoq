@@ -14,6 +14,7 @@ struct sdhc {
 	int		writable;
 	int		opt_pio;	/* never try DMA */
 	int		opt_verify;	/* read back every DMA write */
+	int		opt_nocache;	/* leave the card's write cache off */
 	int		opt_failcheck;	/* test: make the self-check fail */
 	int		opt_speed;	/* fastest bus mode to try */
 #define	SPEED_KEEP	0	/* the firmware's (HS, 8-bit SDR) */
@@ -23,6 +24,9 @@ struct sdhc {
 	int		sdcc;		/* 1 or 2: which Qualcomm SDCC */
 	/* front end: move the bus to the fastest mode up to opt_speed */
 	void		(*bus_speed)(struct sdhc *, const uint8_t *ext);
+
+	int		cache;		/* the card's write cache is on */
+	int		unflushed;	/* written since the last flush */
 
 	/* DMA state */
 	int		dma;		/* transfers use DMA now */

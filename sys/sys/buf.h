@@ -29,7 +29,12 @@ struct buf {
 	daddr_t		 b_rawblkno;	/* absolute sector, set by the disk layer */
 	RB_ENTRY(buf)	 b_rbnode;	/* hashed buffers, by (dev, blkno) */
 	int		 b_inrb;
+	RB_ENTRY(buf)	 b_dnode;	/* B_DELWRI buffers, same order */
 };
+
+/* neighbouring blocks moved by one disk command, in bytes and buffers */
+#define MAXRUN		(256 * 1024)
+#define MAXRUNBUFS	32
 
 #define B_BUSY		0x0001
 #define B_DONE		0x0002
@@ -54,17 +59,19 @@ void		 bufinit(void);
 struct buf	*getblk(dev_t, daddr_t, size_t);
 struct buf	*geteblk(size_t);
 int		 bread(dev_t, daddr_t, size_t, struct buf **);
+int		 bread_more(struct buf *, int);
 int		 bwrite(struct buf *);
 void		 bdwrite(struct buf *);
 void		 bawrite(struct buf *);
 void		 brelse(struct buf *);
 int		 biowait(struct buf *);
 void		 biodone(struct buf *);
-void		 bflush(dev_t);		/* write all dirty buffers of dev */
+int		 bflush(dev_t);		/* dirty buffers of dev to stable storage */
 void		 binval(dev_t);		/* forget all buffers of dev */
 void		 bdiscard(dev_t, daddr_t, size_t); /* freed extent */
 void		 bufsync(void);
 void		 bstrategy(struct buf *);
+void		 bstrategy_run(struct buf **, int);
 size_t		 buf_stats(char *, size_t);
 int		 buf_drain(void);
 size_t		 buf_shrink(size_t);	/* pagedaemon: free clean buffers */

@@ -56,11 +56,23 @@ RB_PROTOTYPE_STATIC(buftree, buf, b_rbnode, bufcmp)
 RB_GENERATE_STATIC(buftree, buf, b_rbnode, bufcmp)
 static struct buftree	 bufrb = RB_INITIALIZER(&bufrb);
 
+/*
+ * The delayed writes (B_DELWRI), in disk order: flushing goes over the
+ * disk once, front to back, and adjacent blocks leave as one command.
+ * A buffer stays here, busy, until its write is done, so a flush that
+ * comes across somebody else's write in progress can wait for it.
+ */
+RB_HEAD(dirtytree, buf);
+RB_PROTOTYPE_STATIC(dirtytree, buf, b_dnode, bufcmp)
+RB_GENERATE_STATIC(dirtytree, buf, b_dnode, bufcmp)
+static struct dirtytree	 dirtyrb = RB_INITIALIZER(&dirtyrb);
+
 static LIST_HEAD(, buf)	 bufinval;	/* invalid buffers: no bucket */
 static TAILQ_HEAD(freelist_head, buf) freelist = TAILQ_HEAD_INITIALIZER(freelist);
 static int		 nbufs, ndirty;
 static size_t		 bufbytes;	/* b_bufsize summed over all buffers */
 extern int		 physmem;
+static int		 bwrite_run(struct buf **, int);
 static struct mutex	 bcache_mtx = MUTEX_INITIALIZER_FLAGS(IPL_HIGH,
 			    "bcache", 0);
 #define BC_ASSERT()	MUTEX_ASSERT_LOCKED(&bcache_mtx)
@@ -108,6 +120,45 @@ bremhash(struct buf *bp)
 		RB_REMOVE(buftree, &bufrb, bp);
 		bp->b_inrb = 0;
 	}
+}
+
+static void
+bundirty(struct buf *bp)
+{
+	BC_ASSERT();
+	if (bp->b_flags & B_DELWRI) {
+		BUF_CLR(bp, B_DELWRI);
+		RB_REMOVE(dirtytree, &dirtyrb, bp);
+		CNT_ADD(ndirty, -1);
+	}
+}
+
+/*
+ * bp is busy and dirty: also take the idle dirty buffers right behind it
+ * on the disk, up to MAXRUN bytes.  Returns the number in run[].
+ */
+static int
+bgather(struct buf *bp, struct buf **run)
+{
+	size_t len = bp->b_bcount;
+	int n = 1;
+
+	BC_ASSERT();
+	run[0] = bp;
+	while (n < MAXRUNBUFS) {
+		struct buf *nb = RB_NEXT(dirtytree, &dirtyrb, bp);
+
+		if (nb == NULL || nb->b_dev != bp->b_dev ||
+		    nb->b_blkno != bp->b_blkno + (daddr_t)btodb(bp->b_bcount) ||
+		    (nb->b_flags & (B_BUSY | B_INVAL)) ||
+		    len + nb->b_bcount > MAXRUN)
+			break;
+		TAILQ_REMOVE(&freelist, nb, b_lru);
+		BUF_SET(nb, B_BUSY);
+		len += nb->b_bcount;
+		run[n++] = bp = nb;
+	}
+	return n;
 }
 
 /*
@@ -229,8 +280,11 @@ getnewbuf(size_t size)
 		TAILQ_REMOVE(&freelist, bp, b_lru);
 		BUF_SET(bp, B_BUSY);
 		if (bp->b_flags & B_DELWRI) {
+			struct buf *run[MAXRUNBUFS];
+			int n = bgather(bp, run);
+
 			mtx_leave(&bcache_mtx);
-			bwrite(bp);	/* releases it; try again */
+			bwrite_run(run, n);	/* releases them; try again */
 			mtx_enter(&bcache_mtx);
 			continue;
 		}
@@ -242,6 +296,20 @@ getnewbuf(size_t size)
 		bsetsize(bp, size);
 		return bp;
 	}
+}
+
+/* A new buffer becomes the (still empty) cached copy of a block. */
+static void
+bassign(struct buf *bp, dev_t dev, daddr_t blkno)
+{
+	BC_ASSERT();
+	bremhash(bp);
+	bp->b_dev = dev;
+	bp->b_blkno = blkno;
+	bp->b_flags = B_BUSY;
+	LIST_INSERT_HEAD(&bufhash[bhash(dev, blkno)], bp, b_hash);
+	RB_INSERT(buftree, &bufrb, bp);
+	bp->b_inrb = 1;
 }
 
 struct buf *
@@ -283,16 +351,34 @@ getblk(dev_t dev, daddr_t blkno, size_t size)
 			continue;	/* someone may have made ours meanwhile */
 		}
 		bp = nbp;
-		bremhash(bp);
-		bp->b_dev = dev;
-		bp->b_blkno = blkno;
-		bp->b_flags = B_BUSY;
-		LIST_INSERT_HEAD(&bufhash[bhash(dev, blkno)], bp, b_hash);
-		RB_INSERT(buftree, &bufrb, bp);
-		bp->b_inrb = 1;
+		bassign(bp, dev, blkno);
 		mtx_leave(&bcache_mtx);
 		return bp;
 	}
+}
+
+/* As getblk, but only if the block is not cached (or busy): never waits
+ * for another buffer, so it may be called with some held. */
+static struct buf *
+getblk_new(dev_t dev, daddr_t blkno, size_t size)
+{
+	struct buf *bp;
+
+	mtx_enter(&bcache_mtx);
+	bp = incore(dev, blkno);
+	mtx_leave(&bcache_mtx);
+	if (bp != NULL)
+		return NULL;
+	bp = getnewbuf(size);
+	mtx_enter(&bcache_mtx);
+	if (incore(dev, blkno) != NULL) {	/* someone was faster */
+		mtx_leave(&bcache_mtx);
+		brelse(bp);
+		return NULL;
+	}
+	bassign(bp, dev, blkno);
+	mtx_leave(&bcache_mtx);
+	return bp;
 }
 
 struct buf *
@@ -301,6 +387,23 @@ geteblk(size_t size)
 	struct buf *bp = getnewbuf(size);
 	bp->b_flags = B_BUSY | B_INVAL;
 	return bp;
+}
+
+/* Whatever dev (NODEV: any device) was given is on stable storage. */
+static int
+bdev_flush(dev_t dev)
+{
+	int err = 0, e;
+
+	for (int m = 0; m < NBDEV; m++) {
+		const struct bdevsw *bs = bdevsw[m];
+
+		if (bs != NULL && bs->d_flush != NULL &&
+		    (dev == NODEV || (int)major(dev) == m) &&
+		    (e = bs->d_flush(dev)) != 0)
+			err = e;
+	}
+	return err;
 }
 
 /* Hand to the driver; completion arrives through biodone(). */
@@ -319,6 +422,25 @@ bstrategy(struct buf *bp)
 		return;
 	}
 	bs->d_strategy(bp);
+}
+
+/* The same for n adjacent buffers, all reads or all writes. */
+void
+bstrategy_run(struct buf **run, int n)
+{
+	const struct bdevsw *bs = bdevsw_lookup(run[0]->b_dev);
+
+	if (n == 1 || bs == NULL || bs->d_strategyv == NULL) {
+		for (int i = 0; i < n; i++)
+			bstrategy(run[i]);
+		return;
+	}
+	for (int i = 0; i < n; i++) {
+		BUF_CLR(run[i], B_DONE | B_ERROR);
+		run[i]->b_error = 0;
+		run[i]->b_resid = run[i]->b_bcount;
+	}
+	bs->d_strategyv(run, n);
 }
 
 static int
@@ -368,23 +490,78 @@ bread(dev_t dev, daddr_t blkno, size_t size, struct buf **bpp)
 	return err;
 }
 
+/*
+ * bp came from getblk() without its contents (no B_DONE).  Read it and,
+ * in the same command, up to `more' blocks of the same size behind it:
+ * the caller knows they belong to the same file.  Those are left in the
+ * cache; blocks already cached end the run.  bp stays with the caller.
+ */
+int
+bread_more(struct buf *bp, int more)
+{
+	struct buf *run[MAXRUNBUFS];
+	int n = 1, err;
+
+	run[0] = bp;
+	more = MIN(more, (int)MIN(MAXRUNBUFS, MAXRUN / bp->b_bcount) - 1);
+	while (n <= more) {
+		struct buf *nb = getblk_new(bp->b_dev, bp->b_blkno +
+		    n * (daddr_t)btodb(bp->b_bcount), bp->b_bcount);
+		if (nb == NULL)
+			break;
+		run[n++] = nb;
+	}
+	for (int i = 0; i < n; i++) {
+		BUF_SET(run[i], B_READ);
+		BUF_CLR(run[i], B_ASYNC);
+	}
+	bstrategy_run(run, n);
+	for (int i = 1; i < n; i++) {
+		biowait(run[i]);	/* a failed one is dropped by brelse */
+		BUF_CLR(run[i], B_READ);
+		brelse(run[i]);
+	}
+	err = biowait(bp);
+	BUF_CLR(bp, B_READ);
+	return err;
+}
+
+/*
+ * Write n busy, adjacent buffers and release them.  They stay B_DELWRI
+ * until the data is out: see dirtyrb.
+ */
+static int
+bwrite_run(struct buf **run, int n)
+{
+	int err = 0, e;
+
+	for (int i = 0; i < n; i++)
+		BUF_CLR(run[i], B_READ | B_ASYNC);
+	bstrategy_run(run, n);
+	for (int i = 0; i < n; i++) {
+		struct buf *bp = run[i];
+
+		/* delayed writes have no caller to tell: never silent */
+		if ((e = biowait(bp)) != 0) {
+			err = e;
+			printf("bio: write error %d, dev %#x blk %lld size %ld\n",
+			    e, (unsigned)bp->b_dev, (long long)bp->b_blkno,
+			    (long)bp->b_bcount);
+		}
+		if (bp->b_flags & B_DELWRI) {
+			mtx_enter(&bcache_mtx);
+			bundirty(bp);
+			mtx_leave(&bcache_mtx);
+		}
+		brelse(bp);
+	}
+	return err;
+}
+
 int
 bwrite(struct buf *bp)
 {
-	int err;
-
-	if (__atomic_fetch_and(&bp->b_flags, ~B_DELWRI, __ATOMIC_ACQ_REL) &
-	    B_DELWRI)
-		CNT_ADD(ndirty, -1);
-	BUF_CLR(bp, B_READ | B_ASYNC);
-	bstrategy(bp);
-	err = biowait(bp);
-	if (err)	/* delayed writes have no caller to tell: never silent */
-		printf("bio: write error %d, dev %#x blk %lld size %ld\n",
-		    err, (unsigned)bp->b_dev, (long long)bp->b_blkno,
-		    (long)bp->b_bcount);
-	brelse(bp);
-	return err;
+	return bwrite_run(&bp, 1);
 }
 
 void
@@ -397,9 +574,13 @@ bawrite(struct buf *bp)
 void
 bdwrite(struct buf *bp)
 {
-	if (!(__atomic_fetch_or(&bp->b_flags, B_DELWRI, __ATOMIC_ACQ_REL) &
-	    B_DELWRI))
+	if (!(bp->b_flags & B_DELWRI)) {
+		mtx_enter(&bcache_mtx);
+		BUF_SET(bp, B_DELWRI);
+		RB_INSERT(dirtytree, &dirtyrb, bp);
 		CNT_ADD(ndirty, 1);
+		mtx_leave(&bcache_mtx);
+	}
 	BUF_SET(bp, B_DONE);
 	brelse(bp);
 }
@@ -418,9 +599,7 @@ brelse(struct buf *bp)
 	mtx_enter(&bcache_mtx);
 	if (bp->b_flags & B_INVAL) {
 		/* an invalidated buffer has nothing left to write */
-		if (__atomic_fetch_and(&bp->b_flags, ~B_DELWRI,
-		    __ATOMIC_ACQ_REL) & B_DELWRI)
-			CNT_ADD(ndirty, -1);
+		bundirty(bp);
 		bremhash(bp);
 		LIST_INSERT_HEAD(&bufinval, bp, b_hash);
 		bp->b_dev = NODEV;
@@ -434,46 +613,64 @@ brelse(struct buf *bp)
 	mtx_leave(&bcache_mtx);
 }
 
-/*
- * Write the dirty buffers of dev (NODEV: all).  They are taken off the
- * free list a batch at a time in one pass, then written: restarting the
- * walk from the head after every write (bwrite sleeps and the list
- * changes) cost a pass over every clean buffer per dirty one.
- */
-#define BFLUSH_BATCH	64
+/* The first dirty buffer at or behind blkno of dev, in disk order. */
+static struct buf *
+dirty_from(dev_t dev, daddr_t blkno)
+{
+	struct buf key, *bp;
 
-void
+	/* one block early: addresses break ties between equal keys */
+	key.b_dev = dev;
+	key.b_blkno = blkno - 1;
+	bp = RB_NFIND(dirtytree, &dirtyrb, &key);
+	while (bp != NULL && bp->b_dev == dev && bp->b_blkno < blkno)
+		bp = RB_NEXT(dirtytree, &dirtyrb, bp);
+	return bp;
+}
+
+/*
+ * Write the dirty buffers of dev (NODEV: all) in one pass over the disk,
+ * then empty the device's write cache.  On return everything that was
+ * dirty is on stable storage, including blocks the syncer or a reader
+ * short of buffers was writing at the time: fsync() depends on that, so
+ * a busy one is waited for.  Its holder can't be waiting for us: fsync
+ * holds the mount lock exclusively, and the others hold no lock.
+ */
+int
 bflush(dev_t dev)
 {
-	struct buf *batch[BFLUSH_BATCH], *bp, *nbp;
-	int n;
+	struct buf *run[MAXRUNBUFS], *bp;
+	dev_t cdev = dev;
+	daddr_t cblk = 0;
+	int n, err = 0, e, first = dev == NODEV;
 
-	do {
-		n = 0;
-		/*
-		 * From the MRU end, where delayed writes were just released,
-		 * and only until every dirty buffer has been seen: fsync calls
-		 * this, and a pass over a cache of thousands of clean buffers
-		 * per fsync is what it used to cost.
-		 */
-		int seen = 0, want = ndirty;
-		mtx_enter(&bcache_mtx);
-		for (bp = TAILQ_LAST(&freelist, freelist_head);
-		    bp != NULL && n < BFLUSH_BATCH && seen < want; bp = nbp) {
-			nbp = TAILQ_PREV(bp, freelist_head, b_lru);
-			if (bp->b_flags & B_DELWRI)
-				seen++;
-			if ((bp->b_flags & B_DELWRI) &&
-			    (dev == NODEV || bp->b_dev == dev)) {
-				TAILQ_REMOVE(&freelist, bp, b_lru);
-				BUF_SET(bp, B_BUSY);
-				batch[n++] = bp;
-			}
+	mtx_enter(&bcache_mtx);
+	for (;;) {
+		bp = first ? RB_MIN(dirtytree, &dirtyrb) :
+		    dirty_from(cdev, cblk);
+		if (bp == NULL || (dev != NODEV && bp->b_dev != dev))
+			break;
+		first = 0;
+		cdev = bp->b_dev;
+		cblk = bp->b_blkno;
+		if (bp->b_flags & B_BUSY) {
+			BUF_SET(bp, B_WANTED);
+			msleep(bp, &bcache_mtx, 0, "bflush", 0);
+			continue;	/* gone, or dirty again: look */
 		}
+		TAILQ_REMOVE(&freelist, bp, b_lru);
+		BUF_SET(bp, B_BUSY);
+		n = bgather(bp, run);
+		cblk = run[n - 1]->b_blkno + 1;
 		mtx_leave(&bcache_mtx);
-		for (int i = 0; i < n; i++)
-			bwrite(batch[i]);
-	} while (n == BFLUSH_BATCH);
+		if ((e = bwrite_run(run, n)) != 0)
+			err = e;
+		mtx_enter(&bcache_mtx);
+	}
+	mtx_leave(&bcache_mtx);
+	if ((e = bdev_flush(dev)) != 0)
+		err = e;
+	return err;
 }
 
 /*
@@ -488,9 +685,7 @@ static void
 binvalidate(struct buf *bp)
 {
 	BC_ASSERT();
-	if (__atomic_fetch_and(&bp->b_flags, ~B_DELWRI,
-	    __ATOMIC_ACQ_REL) & B_DELWRI)
-		CNT_ADD(ndirty, -1);
+	bundirty(bp);
 	BUF_SET(bp, B_INVAL);
 	bremhash(bp);
 	LIST_INSERT_HEAD(&bufinval, bp, b_hash);
@@ -525,13 +720,25 @@ bdiscard(dev_t dev, daddr_t blkno, size_t size)
 	key.b_dev = dev;
 	key.b_blkno = blkno - btodb(MAXBSIZE);
 	mtx_enter(&bcache_mtx);
+again:
 	bp = RB_NFIND(buftree, &bufrb, &key);
 	for (; bp != NULL && bp->b_dev == dev && bp->b_blkno < end; bp = nbp) {
 		nbp = RB_NEXT(buftree, &bufrb, bp);
-		if (bp->b_flags & (B_INVAL | B_BUSY))
-			continue;
 		daddr_t bend = bp->b_blkno + (daddr_t)(bp->b_bcount / DEV_BSIZE);
-		if (bend > blkno)
+		if (bend <= blkno || (bp->b_flags & B_INVAL))
+			continue;
+		if ((bp->b_flags & (B_BUSY | B_DELWRI)) ==
+		    (B_BUSY | B_DELWRI)) {
+			/*
+			 * Being written (the syncer).  Wait: once the block
+			 * is someone else's, that write could land on top
+			 * of the new owner's.
+			 */
+			BUF_SET(bp, B_WANTED);
+			msleep(bp, &bcache_mtx, 0, "bdisc", 0);
+			goto again;
+		}
+		if (!(bp->b_flags & B_BUSY))
 			binvalidate(bp);
 	}
 	mtx_leave(&bcache_mtx);
