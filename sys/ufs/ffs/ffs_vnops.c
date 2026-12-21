@@ -839,6 +839,7 @@ const struct vops ffs_vops = {
 	.vop_poll = ffs_poll,
 	.vop_fsync = ffs_fsync,
 	.vop_inactive = ffs_inactive,
+	.vop_bmap = ffs_vbmap,
 };
 
 /* device nodes on FFS: device I/O, FFS attributes */
