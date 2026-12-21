@@ -13,9 +13,16 @@
 #include <sys/lock.h>
 #include <sys/hash.h>
 #include <uvm/uvm_page.h>
+#include <machine/bootinfo.h>
 
-#define NBUFHASH	1024		/* power of two */
-#define MAXBUFS		2048		/* cap on cached buffers */
+#define NBUFHASH	16384		/* power of two */
+/*
+ * Cap on cached buffers.  The byte budget (BUFMEM_FRAC) is the real limit;
+ * at 2048 a 16 KiB-block FFS could cache only 32 MiB, so reading a 32 MiB
+ * file twice missed on every block (LRU evicts what the next pass needs):
+ * 180 MB/s "cached" reads.
+ */
+#define MAXBUFS		32768
 #define BUFMEM_FRAC	8		/* cache data <= 1/8 of RAM */
 #define BUFFREE_FRAC	16		/* only grow while > 1/16 of RAM is free */
 
@@ -45,11 +52,12 @@ RB_GENERATE_STATIC(buftree, buf, b_rbnode, bufcmp)
 static struct buftree	 bufrb = RB_INITIALIZER(&bufrb);
 
 static LIST_HEAD(, buf)	 bufinval;	/* invalid buffers: no bucket */
-static TAILQ_HEAD(, buf) freelist = TAILQ_HEAD_INITIALIZER(freelist);
+static TAILQ_HEAD(freelist_head, buf) freelist = TAILQ_HEAD_INITIALIZER(freelist);
 static int		 nbufs, ndirty;
 static size_t		 bufbytes;	/* b_bufsize summed over all buffers */
 extern int		 physmem;
-static struct spinlock	 biolock;	/* b_flags vs. interrupt completion */
+static struct spinlock	 biolock;
+extern int		 pagedaemon_chan, uvm_freewait;	/* uvm_swap.c */	/* b_flags vs. interrupt completion */
 
 /*
  * FFS block numbers are multiples of 4 (fragments) or 32 (blocks), so a
@@ -92,17 +100,82 @@ bremhash(struct buf *bp)
 	}
 }
 
+/*
+ * Buffer data is whole buddy blocks, 2^order pages, and b_bufsize is the
+ * block's real size.  malloc() put a 16-byte header in front of large
+ * requests, so every 16 KiB FFS block took a 32 KiB block and the cache
+ * used twice the memory its budget counted.
+ */
+static int
+bdata_order(size_t size)
+{
+	int o = 0;
+	while (((size_t)PAGE_SIZE << o) < size)
+		o++;
+	return o;
+}
+
+static void
+bdata_free(struct buf *bp)
+{
+	if (bp->b_bufsize == 0)
+		return;
+	uvm_pages_free(DMAP_TO_PHYS(bp->b_data), bdata_order(bp->b_bufsize));
+	bufbytes -= bp->b_bufsize;
+	bp->b_data = NULL;
+	bp->b_bufsize = 0;
+}
+
 static void
 bsetsize(struct buf *bp, size_t size)
 {
 	if (bp->b_bufsize < size) {
-		free(bp->b_data, M_DEVBUF, bp->b_bufsize);
-		bufbytes -= bp->b_bufsize;
-		bp->b_data = malloc(size, M_DEVBUF, M_WAITOK);
-		bp->b_bufsize = size;
-		bufbytes += size;
+		int o = bdata_order(size);
+		paddr_t pa;
+
+		bdata_free(bp);
+		for (int t = 0; (pa = uvm_pages_alloc(o, 0)) == 0; t++) {
+			/* clean buffers go first, then the pagedaemon */
+			if (buf_shrink((size_t)1 << o) == 0)
+				wakeup(&pagedaemon_chan);
+			if (t == 600)
+				panic("bio: no memory for a %zu-byte buffer", size);
+			tsleep(&uvm_freewait, 0, "bufmem", hz / 10);
+		}
+		bp->b_data = (void *)PHYS_TO_DMAP(pa);
+		bp->b_bufsize = (size_t)PAGE_SIZE << o;
+		bufbytes += bp->b_bufsize;
 	}
 	bp->b_bcount = size;
+}
+
+/*
+ * Free idle clean buffers, oldest first, until npages pages are back with
+ * the page allocator; never below BUFMIN_BYTES of cache.  Called by the
+ * pagedaemon under memory pressure (the cache otherwise only grows while
+ * memory is plentiful and then keeps what it has) and by bsetsize.
+ * Giant lock held.  Returns the pages freed.
+ */
+#define BUFMIN_BYTES	(8UL << 20)
+size_t
+buf_shrink(size_t npages)
+{
+	struct buf *bp, *nbp;
+	size_t freed = 0;
+
+	for (bp = TAILQ_FIRST(&freelist); bp != NULL && freed < npages &&
+	    bufbytes > BUFMIN_BYTES; bp = nbp) {
+		nbp = TAILQ_NEXT(bp, b_lru);
+		if (bp->b_flags & (B_BUSY | B_DELWRI | B_WANTED))
+			continue;
+		TAILQ_REMOVE(&freelist, bp, b_lru);
+		bremhash(bp);
+		freed += bp->b_bufsize / PAGE_SIZE;
+		bdata_free(bp);
+		nbufs--;
+		free(bp, M_DEVBUF, sizeof(*bp));
+	}
+	return freed;
 }
 
 /* Take a clean or flushed buffer off the free list, or make a new one. */
@@ -332,9 +405,18 @@ bflush(dev_t dev)
 
 	do {
 		n = 0;
-		for (bp = TAILQ_FIRST(&freelist); bp != NULL && n < BFLUSH_BATCH;
-		    bp = nbp) {
-			nbp = TAILQ_NEXT(bp, b_lru);
+		/*
+		 * From the MRU end, where delayed writes were just released,
+		 * and only until every dirty buffer has been seen: fsync calls
+		 * this, and a pass over a cache of thousands of clean buffers
+		 * per fsync is what it used to cost.
+		 */
+		int seen = 0, want = ndirty;
+		for (bp = TAILQ_LAST(&freelist, freelist_head);
+		    bp != NULL && n < BFLUSH_BATCH && seen < want; bp = nbp) {
+			nbp = TAILQ_PREV(bp, freelist_head, b_lru);
+			if (bp->b_flags & B_DELWRI)
+				seen++;
 			if ((bp->b_flags & B_DELWRI) &&
 			    (dev == NODEV || bp->b_dev == dev)) {
 				TAILQ_REMOVE(&freelist, bp, b_lru);
@@ -432,9 +514,8 @@ buf_drain(void)
 			continue;
 		TAILQ_REMOVE(&freelist, bp, b_lru);
 		bremhash(bp);
-		bufbytes -= bp->b_bufsize;
 		nbufs--;
-		free(bp->b_data, M_DEVBUF, bp->b_bufsize);
+		bdata_free(bp);
 		free(bp, M_DEVBUF, sizeof(*bp));
 		n++;
 	}
