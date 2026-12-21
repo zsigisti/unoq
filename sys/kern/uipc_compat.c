@@ -447,9 +447,8 @@ counters_zero(struct cpumem *cm, unsigned int n)
  * the kernel does not preempt kernel code, so a reader stays on its CPU.
  * A grace period: after the writer's stores (barrier), every other CPU
  * that is inside a section is waited for until it leaves that section
- * (its depth reaches 0 or its seq moves).  Readers used to be serialised
- * by the giant lock, and SMR was a no-op; softnet without the giant lock
- * needs the real thing (route table, interface lists).
+ * (its depth reaches 0 or its seq moves).  Readers run on every CPU at
+ * once (route table, interface lists), so this is the real thing.
  */
 static struct smr_entry_list smr_pending = SIMPLEQ_HEAD_INITIALIZER(smr_pending);
 static struct mutex smr_mtx = MUTEX_INITIALIZER(IPL_HIGH);

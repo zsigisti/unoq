@@ -102,7 +102,6 @@ static void
 rw_thread(void *arg)
 {
 	(void)arg;
-	KERNEL_LOCK();
 	rw_enter_write(&st_rw);		/* blocks until the tester lets go */
 	rw_stage = 2;
 	rw_exit_write(&st_rw);
@@ -134,7 +133,7 @@ test_rwlock(void)
 
 /*
  * ---- msleep: a wakeup sent between the check and the sleep (from
- * another CPU, without the giant lock) must not be lost ----
+ * another CPU) must not be lost ----
  */
 static struct mutex st_mtx = MUTEX_INITIALIZER(IPL_NET);
 static volatile int ms_flag, ms_round, ms_done;
@@ -143,7 +142,7 @@ static void
 ms_thread(void *arg)
 {
 	(void)arg;
-	/* no giant lock: a real race with the sleeper */
+	/* a real race with the sleeper */
 	for (int r = 1; r <= 2000; r++) {
 		while (ms_round != r)
 			__asm volatile("yield");
@@ -222,7 +221,6 @@ static void
 ref_thread(void *arg)
 {
 	(void)arg;
-	KERNEL_LOCK();
 	st_pause(hz / 10);
 	refcnt_rele_wake(&st_ref);
 	for (;;)
@@ -248,7 +246,6 @@ static void
 selftest_thread(void *arg)
 {
 	(void)arg;
-	KERNEL_LOCK();
 	test_pool();
 	test_timeout();
 	test_task();

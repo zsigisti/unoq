@@ -16,7 +16,7 @@
 #include <machine/frame.h>
 #include <machine/cpufunc.h>
 #include <uvm/uvm_extern.h>
-#include <sys/glockstat.h>
+#include <sys/unoq_sysctl.h>
 #include <sys/shm.h>		/* wave1-ipc: shmfork, shmexit */
 
 static paddr_t	sigcode_pa;
@@ -264,9 +264,8 @@ entry_alloc(void)
 }
 
 /*
- * Vnode references are under the giant lock; the map code itself is
- * not (munmap, mprotect, brk run without it, fork drops it).  The lock is
- * recursive, and taking it under the address-space lock is allowed.
+ * Vnode references are atomic (v_usecount); the map code is under the
+ * address-space lock.
  */
 /*
  * An entry's vnode reference.  An executable file mapping (ME_TEXT) is

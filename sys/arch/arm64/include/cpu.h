@@ -22,6 +22,9 @@ struct cpu_info {
 	int		ci_idepth;	/* inside intr_dispatch (lock checks) */
 	volatile int	ci_smr_depth;	/* SMR read sections entered */
 	volatile uint64_t ci_smr_seq;	/* bumped when the outermost one ends */
+	uint64_t	ci_nswitch;	/* mi_switch() calls (stall watchdog) */
+	uint64_t	ci_stall_seen;	/* ci_nswitch at the last tick */
+	uint32_t	ci_stall_ticks;	/* ticks in the kernel since then */
 };
 #define CPUF_PRESENT	0x1
 #define CPUF_RUNNING	0x2

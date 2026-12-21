@@ -274,12 +274,11 @@ extern struct pf_state_tree_id tree_id;
  * the lock ordering for pf_state_list locks and the rest of the pf
  * locks are:
  *
- * 1. KERNEL_LOCK
- * 2. NET_LOCK
- * 3. pf_state_list.pfs_rwl
- * 4. PF_LOCK
- * 5. PF_STATE_LOCK
- * 6. pf_state_list.pfs_mtx
+ * 1. NET_LOCK
+ * 2. pf_state_list.pfs_rwl
+ * 3. PF_LOCK
+ * 4. PF_STATE_LOCK
+ * 5. pf_state_list.pfs_mtx
  */
 
 struct pf_state_list {

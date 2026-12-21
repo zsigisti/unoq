@@ -2,7 +2,7 @@
 #ifndef _SYS_WITNESS_H_
 #define _SYS_WITNESS_H_
 
-#define WIT_GIANT	1
+/* 1 was the giant lock (docs/nogiant.md) */
 #define WIT_VMLOCK	2
 #define WIT_RWLOCK	3
 #define WIT_MUTEX	4

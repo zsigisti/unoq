@@ -1,7 +1,7 @@
 /*
  * Terminal line discipline (termios).  Interrupt handlers only append
  * raw bytes to t_rawq; a kernel thread runs the discipline under the
- * giant lock: canonical editing, echo, ISIG signals, input mapping.
+ * terminal's t_lock: canonical editing, echo, ISIG signals, input mapping.
  */
 #include <sys/systm.h>
 #include <sys/malloc.h>

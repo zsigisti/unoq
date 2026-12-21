@@ -54,7 +54,6 @@ static __dead void
 thread_die(struct proc *p)
 {
 	cpu_user_detach();
-	kernel_lock_release_all();
 	spin_lock(&sched_lock);
 	p->p_stat = SDEAD;
 	TAILQ_INSERT_TAIL(&deadproc, p, p_runq);
@@ -337,13 +336,12 @@ single_thread_clear(struct proc *p)
 /*
  * Another thread is single-threading us.  Deep in the kernel (an
  * interruptible sleep) that means unwinding with EINTR; at the kernel
- * boundary (userret, giant lock held) it means exiting or parking.
+ * boundary (userret, no lock held) it means exiting or parking.
  */
 int
 single_thread_check(struct proc *p, int deep)
 {
 	struct process *pr = p->p_p;
-	int depth;
 
 	while (pr->ps_single != NULL && pr->ps_single != p) {
 		if (deep)
@@ -358,10 +356,8 @@ single_thread_check(struct proc *p, int deep)
 		mtx_leave(&pr->ps_mtx);	/* sched_lock keeps clear's wakeup out */
 		if (p->p_flag & P_SUSPSINGLE) {
 			p->p_stat = SSTOP;
-			depth = kernel_lock_release_all();
 			mi_switch();
 			spin_unlock(&sched_lock);
-			kernel_lock_reacquire(depth);
 		} else
 			spin_unlock(&sched_lock);
 	}

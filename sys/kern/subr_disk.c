@@ -53,11 +53,10 @@ disk_lookup(dev_t dev, int *part)
 }
 
 /*
- * One request per disk: the driver may sleep (or drop the giant lock)
- * while the device works, so the giant lock alone no longer keeps a
- * second request away from the controller.  Callers may or may not hold
- * the giant lock (boot-time label reads, the pagedaemon), so dk_busy is
- * guarded by its own mutex.
+ * One request per disk: the driver may sleep while the device works,
+ * and requests come from any CPU (boot-time label reads, the buffer
+ * cache, the pagedaemon), so dk_busy, guarded by its own mutex, keeps a
+ * second request away from the controller.
  */
 static struct mutex disk_busy_mtx = MUTEX_INITIALIZER(IPL_BIO);
 
@@ -101,24 +100,6 @@ disk_io_can_sleep(void)
 
 	return ci->ci_idepth == 0 && ci->ci_curproc != NULL &&
 	    ci->ci_curproc != ci->ci_idleproc;
-}
-
-/*
- * A driver about to wait for its device: drop the giant lock if this
- * context may sleep (returns what disk_io_wait_end needs back).  In
- * between, the driver touches only its own device and memory; it may
- * msleep() and yield().
- */
-int
-disk_io_wait_begin(void)
-{
-	return disk_io_can_sleep() ? kernel_lock_release_all() : 0;
-}
-
-void
-disk_io_wait_end(int depth)
-{
-	kernel_lock_reacquire(depth);
 }
 
 /* ---- sector I/O used by the label code (bypasses the cache) ---- */

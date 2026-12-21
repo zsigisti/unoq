@@ -189,7 +189,6 @@ struct proc {
 	int			p_faultio;	/* in a page fault's file read */
 	uint16_t		p_wit_held[16];
 	uint32_t		p_pctcpu;	/* %cpu, decaying, FSCALE fixed point */
-	int			p_glsite;	/* giant-lock stats: syscall+1, P_GLSITE_* */
 
 	struct pcb		p_pcb;
 	vaddr_t			p_kstack;	/* base of kernel stack */
@@ -220,10 +219,6 @@ struct proc {
 };
 
 #define THREAD_PID_OFFSET	100000
-
-/* p_glsite, besides syscall number + 1 (0: none) */
-#define P_GLSITE_FAULT		(-2)	/* user page fault */
-#define P_GLSITE_LINUX		(-5)	/* Linux-ABI syscall */
 
 /* p_flag: per thread */
 #define P_INKTR		0x00000001	/* in a ktrace op: don't recurse */
@@ -430,11 +425,5 @@ void	 sendsig(struct proc *, int sig, sigset_t mask, siginfo_t *);
 void	 proc_trampoline(void);
 void	 userret(struct trapframe *);
 
-/* giant kernel lock */
-void	 KERNEL_LOCK(void);
-void	 KERNEL_UNLOCK(void);
-int	 KERNEL_LOCKED(void);
-int	 kernel_lock_release_all(void);
 int	 sched_lock_held(void);
-void	 kernel_lock_reacquire(int);
 #endif

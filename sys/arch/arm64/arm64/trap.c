@@ -74,9 +74,8 @@ trap_el1_sync(struct trapframe *tf)
 
 		/*
 		 * copyin/copyout touching a user page.  uvm_fault takes the
-		 * address-space lock, and the giant lock itself where it
-		 * needs it (file and swap I/O), so this works from lock-free
-		 * syscalls too.  A kernel address is never resolved here.
+		 * address-space lock (shared) and whatever file or swap I/O
+		 * needs.  A kernel address is never resolved here.
 		 */
 		bad = uvm_fault_trap(tf, 0);
 		if (bad == 0)
@@ -113,10 +112,7 @@ trap_el0_sync(struct trapframe *tf)
 	case EC_DABT_EL0:
 	case EC_IABT_EL0: {
 		int bad;
-		/* no giant lock: uvm_fault takes what it needs */
-		curproc->p_glsite = P_GLSITE_FAULT;
 		bad = uvm_fault_trap(tf, 1);
-		curproc->p_glsite = 0;
 		if (bad)
 			trapsignal_fault(tf, 11 /* SIGSEGV */, 0);
 		break;

@@ -225,3 +225,23 @@ hour of mixed load, `fsck` of root and /home.
   (exclusive for writes).  Trap: `tools/mksyscalls.py` finds `sys_*` by
   their definitions in the source text, so a macro-generated `sys_*` is
   wired to ENOSYS (it broke ping once); compare the generated table.
+- **Step 9, the giant lock deleted**: `KERNEL_LOCK`/`KERNEL_UNLOCK`/
+  `KERNEL_LOCKED`, `kernel_lock_release_all`/`reacquire`, the syscall-entry
+  acquisition and the lock-free table (`sys_nolock[]`, `syscall=giant`,
+  `kern.1001`), glockstat (`kern.1000`, `userland/glockstat`,
+  sys/glockstat.h, `p_glsite`), `TASKQ_UNLOCKED` and `softnet=giant`,
+  witness's giant class, and the drop-the-lock helpers
+  (`disk_io_wait_begin/end`, /dev/zero and /dev/random, sleep, stop,
+  single-thread parking, thread exit).  `KERNEL_*` is left undefined on
+  purpose, so vendored code that relies on it does not build (the
+  MROUTING/IPsec blocks in ip_input/ip_output still name it; both are
+  compiled out).  kqueue: every filter is `FILTEROP_MPSAFE` and every
+  klist has lock ops; both are now asserted instead of falling back.
+  qcrpm requests take `rpm_lock` (they ran at attach only; Bluetooth will
+  switch supplies at runtime).  The giant-lock watchdog became a stall
+  watchdog: hardclock counts, per CPU, ticks spent in the kernel without a
+  context switch (`ci_nswitch`), and CPU 0 reports a CPU stuck for 5 s, or
+  one whose clock stopped (interrupts off), then resets after 15 s with
+  `panic=reboot`.  sys/unoq_sysctl.h keeps the two private sysctls still
+  in use (`kern.1002` BORE, `kern.1003` faultprof).  glocktest keeps its
+  stress checks; `bench` reports calls/s only.

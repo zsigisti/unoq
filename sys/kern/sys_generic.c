@@ -473,7 +473,7 @@ pollscan(struct proc *p, struct pollfd *pfd, int n)
 
 /*
  * Remember the wakeup generation before a scan: softnet and other threads
- * that run without the giant lock may wake selchan between the scan and
+ * on other CPUs may wake selchan between the scan and
  * the sleep, and the sleep must not then wait for the next one (that
  * cost a whole nap).  sleep_interlocked compares under sched_lock.
  */

@@ -1,7 +1,7 @@
 /*
  * Secondary CPUs: found in /cpus, started with PSCI CPU_ON, each gets
- * an idle thread and joins the shared run queue.  The kernel stays
- * serialised by the giant lock; the scheduler is SMP-safe.
+ * an idle thread and joins the shared run queue.  Every CPU runs kernel
+ * code at once: each subsystem has its own locks (docs/nogiant.md).
  */
 #include <sys/systm.h>
 #include <sys/malloc.h>

@@ -2,8 +2,7 @@
  * SDHCI eMMC core: PIO and ADMA2 transfers on a card that firmware (or
  * a front end) has already brought to transfer state with 512-byte
  * blocks.  Short waits poll; long ones (a DMA transfer, a busy card)
- * sleep until the controller interrupts, with the giant lock released,
- * or poll while yielding the CPU when the front end has no interrupt.
+ * sleep until the controller interrupts, or poll while yielding the CPU when the front end has no interrupt.
  *
  * DMA is fail-safe by construction:
  *  - every DMA transfer goes through one physically contiguous bounce
@@ -528,7 +527,6 @@ sdhc_strategy(struct disk *dk, struct buf *bp)
 	int nblk = bp->b_bcount / 512, err = 0;
 	char *data = bp->b_data;
 	uint32_t sec = (uint32_t)bp->b_rawblkno;
-	int depth = disk_io_wait_begin();
 
 	s->sleepok = disk_io_can_sleep();
 	if (writing && !s->writable) {
@@ -554,7 +552,6 @@ sdhc_strategy(struct disk *dk, struct buf *bp)
 	}
 done:
 	s->sleepok = 0;
-	disk_io_wait_end(depth);
 	if (err) {
 		bp->b_error = err;
 		BUF_SET(bp, B_ERROR);

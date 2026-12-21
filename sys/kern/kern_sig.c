@@ -295,26 +295,23 @@ prsignal(struct process *pr, int sig)
 
 /*
  * Stop the calling thread for a job-control stop of its process.
- * Returns with the giant lock held again after SIGCONT.
+ * Returns after SIGCONT.
  */
 static void
 thread_stop_self(struct proc *p)
 {
 	struct process *pr = p->p_p;
-	int depth;
 
 	spin_lock(&sched_lock);
 	if (!(pr->ps_flags & PS_STOPPED)) {
 		spin_unlock(&sched_lock);
 		return;
 	}
-	/* stopped before the giant lock goes, as in tsleep: no lost SIGCONT */
+	/* stopped under sched_lock, as in tsleep: no lost SIGCONT */
 	PFLAG_SET(p, P_SUSPSIG | P_WASSTOPPED);
 	p->p_stat = SSTOP;
-	depth = kernel_lock_release_all();
 	mi_switch();
 	spin_unlock(&sched_lock);
-	kernel_lock_reacquire(depth);
 	PFLAG_CLR(p, P_SUSPSIG);
 }
 

@@ -2,8 +2,8 @@
 #define _SYS_RWLOCK_H_
 /*
  * rwlock(9) on unoq: a sleeping reader/writer lock.  Its state is guarded
- * by its own spinlock (rwl_spin), so callers need not hold the giant
- * lock; waiters sleep with the spinlock as interlock.  Never use from
+ * by its own spinlock (rwl_spin); waiters sleep with the spinlock as
+ * interlock.  Never use from
  * interrupt context.
  */
 #include <sys/types.h>

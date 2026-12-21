@@ -6,7 +6,7 @@
  * Output is buffered: geni_putc() only queues the byte, and the clock
  * tick (qcgeni_tick, cpu0) hands the engine one transaction of up to a
  * FIFO's worth at a time.  Waiting for the wire instead cost ~87 us a
- * byte with interrupts off and usually the giant lock held: every line
+ * byte with interrupts off: every line
  * written to the console stalled the kernel (4.6 ms for a short echo).
  * Before the tick runs, and from panic() on (cons_polled), output is
  * synchronous again, the queue drained first so nothing is reordered.

@@ -20,8 +20,9 @@ first within each section.
   PIO, injected error falls back to PIO with correct data. The earlier
   `1 failed` was the test capturing the kernel's "sdhc0: injecting" line
   from the shared console; tools/emmc-test.sh now filters sdhc0 lines.
-- Diagnostics added: giant-lock hang report (and reset after 15 s with
-  panic=reboot), mutex spin report, loader log in \EFI\unoq\efiboot.log,
+- Diagnostics added: stall report (a CPU stuck in the kernel for 5 s, or
+  without clock ticks; reset after 15 s with panic=reboot; it replaced the
+  giant-lock hang report), mutex spin report, loader log in \EFI\unoq\efiboot.log,
   loader claims /reserved-memory from UEFI.
 - Usable RAM on the board dropped from 1777 to 1639 MiB with the bigger
   kernel/ramdisk image. Mostly the ramdisk: since 24cbaee its frames go
@@ -231,9 +232,10 @@ first within each section.
 - top(1)'s memory line has no active/inactive split (there are no page
   queues): every used page counts as active. CPU states come from the
   clock tick (kern.cpustats); spin time is never counted.
-- One giant lock, partly reduced (faults and the pagedaemon run under the
-  per-vmspace `vm_lock`; softnet without it is opt-in, `softnet=mp`); see
-  giant-lock.md. kqueue, ptrace and ktrace are implemented.
+- No giant lock since nogiant step 9: every subsystem has its own locks
+  (docs/nogiant.md has the lock map). Board-only drivers (qcuart, gpio,
+  SPMI RTC, qcgcc, qcrpm) were checked by reading, not tested on SMP
+  hardware yet. kqueue, ptrace and ktrace are implemented.
 - No page cache: the pagedaemon drops clean file pages (read back on the
   next touch) instead of sharing them. A private mapping of a non-executable
   file sees later changes to the file in the pages it had dropped.

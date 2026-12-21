@@ -2,9 +2,9 @@
 #define _SYS_TIMEOUT_H_
 /*
  * timeout(9) on unoq: a tick-based list checked from hardclock on CPU 0;
- * due callbacks run in the softclock kernel thread with the giant lock
- * held (as if every timeout were TIMEOUT_PROC), so they may sleep and
- * take rwlocks.
+ * due callbacks run in the softclock kernel thread (as if every timeout
+ * were TIMEOUT_PROC), so they may sleep and take rwlocks.  No lock is
+ * held around a callback: each locks what it touches.
  */
 #include <sys/types.h>
 #include <sys/queue.h>

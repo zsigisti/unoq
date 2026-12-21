@@ -1,5 +1,11 @@
 # The giant lock: state, hot spots, plan
 
+**Historical.** The giant lock was deleted on branch `nogiant` (step 9,
+docs/nogiant.md): `KERNEL_LOCK`, glockstat, `kern.1000`/`kern.1001`, the
+lock-free syscall table and the `syscall=giant`/`softnet=giant` options no
+longer exist. What follows is the record of how it was measured and taken
+apart.
+
 Status 2026-12-11. The kernel still runs almost everything under one
 spinning, per-CPU-recursive giant lock (`KERNEL_LOCK`, sys/kern/kern_synch.c).
 This file records where it is taken, what holds it longest, what has been
