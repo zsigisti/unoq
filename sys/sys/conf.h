@@ -40,6 +40,10 @@ struct bdevsw {
 	void	(*d_strategy)(struct buf *);
 	int	(*d_ioctl)(dev_t, u_long, void *, int fflag, struct proc *);
 	int64_t	(*d_size)(dev_t);	/* DEV_BSIZE blocks */
+	/* optional: buffers of adjacent blocks, one direction, as one I/O */
+	void	(*d_strategyv)(struct buf **, int);
+	/* optional: what was written is on stable storage (NODEV: all) */
+	int	(*d_flush)(dev_t);
 };
 #define NBDEV		8
 #define BDEV_DISK	0

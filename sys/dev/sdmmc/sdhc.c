@@ -70,6 +70,7 @@ sdhc_parse_opts(struct sdhc *s)
 	s->writable = opt_has(m, "rw");
 	s->opt_pio = opt_has(m, "pio");
 	s->opt_verify = opt_has(m, "verify");
+	s->opt_nocache = opt_has(m, "nocache");
 	s->opt_failcheck = opt_has(m, "failcheck");
 	/* bus speed: best the card and host manage (default), or a cap */
 	s->opt_speed = opt_has(m, "keep") ? SPEED_KEEP :
@@ -338,7 +339,10 @@ rw_cmd(int writing, int n)
 static int
 rw_pio(struct sdhc *s, int writing, uint32_t sec, void *data, int n)
 {
-	int err = pio_cmd(s, rw_cmd(writing, n), sec, data, n, writing);
+	int err;
+
+	s->unflushed |= writing;
+	err = pio_cmd(s, rw_cmd(writing, n), sec, data, n, writing);
 
 	if (err)
 		recover(s);
@@ -405,6 +409,7 @@ dma_cmd(struct sdhc *s, int cmd, uint32_t arg, size_t off, int nblk,
 
 	if (off + len > BOUNCE_SIZE || nblk == 0)
 		return EINVAL;
+	s->unflushed |= writing;
 	for (size_t o = 0; o < len; o += SEG_MAX) {
 		size_t l = MIN(SEG_MAX, len - o);
 		uint16_t attr = ADMA2_VALID | ADMA2_TRAN;
@@ -765,6 +770,129 @@ sdhc_ioctl(struct disk *dk, u_long cmd, void *data, int fflag,
 	}
 	return ENOTTY;
 }
+/*
+ * Adjacent buffers as one command.  Only the plain path is here: without
+ * DMA, with writes still being read back, or for a run that does not
+ * fit, the buffers go one by one.
+ */
+static void
+sdhc_strategyv(struct disk *dk, struct buf **bufs, int n)
+{
+	struct sdhc *s = dk->dk_softc;
+	int writing = !(bufs[0]->b_flags & B_READ), err;
+	uint32_t sec = (uint32_t)bufs[0]->b_rawblkno;
+	size_t len = 0;
+
+	for (int i = 0; i < n; i++) {
+		if (bufs[i]->b_bcount % 512 ||
+		    bufs[i]->b_rawblkno != (daddr_t)(sec + len / 512))
+			goto single;
+		len += bufs[i]->b_bcount;
+	}
+	if (n == 1 || !s->dma || len > BOUNCE_SIZE ||
+	    (writing && (!s->writable || s->verify_left != 0)))
+		goto single;
+
+	s->sleepok = disk_io_can_sleep();
+	if (writing) {
+		size_t o = 0;
+		for (int i = 0; i < n; o += bufs[i++]->b_bcount)
+			memcpy(s->bounce + o, bufs[i]->b_data,
+			    bufs[i]->b_bcount);
+	}
+	err = dma_cmd(s, rw_cmd(writing, len / 512), sec, 0, len / 512,
+	    writing);
+	if (err == 0 && s->iommu_fault && s->iommu_fault(s, 1)) {
+		printf("%s: IOMMU fault during DMA\n", s->name);
+		err = EIO;
+	}
+	if (err) {
+		s->st.dma_errors++;
+		printf("%s: DMA %s of %d blocks at %u failed (%d), "
+		    "retrying by PIO\n", s->name, writing ? "write" : "read",
+		    (int)(len / 512), sec, err);
+		recover(s);
+		dma_off(s, "runtime DMA error", 1);
+		goto single;
+	}
+	s->sleepok = 0;
+	for (size_t i = 0, o = 0; i < (size_t)n; i++) {
+		struct buf *bp = bufs[i];
+
+		if (!writing)
+			memcpy(bp->b_data, s->bounce + o, bp->b_bcount);
+		o += bp->b_bcount;
+		bp->b_resid = 0;
+		biodone(bp);
+	}
+	return;
+single:
+	for (int i = 0; i < n; i++)
+		sdhc_strategy(dk, bufs[i]);
+}
+
+/* EXT_CSD bytes of the volatile write cache (eMMC 4.5 on) */
+#define EXT_FLUSH_CACHE		32
+#define EXT_CACHE_CTRL		33
+#define EXT_CACHE_SIZE		249	/* 4 bytes, KiB */
+
+/* CMD6 write-byte; busy on DAT0 until done. */
+static int
+ext_write(struct sdhc *s, int index, int value)
+{
+	return sdhc_cmd(s, MMC_SWITCH, (3U << 24) | ((uint32_t)index << 16) |
+	    ((uint32_t)value << 8) | 1, CMD_RESP_48_BUSY | CMD_CRC |
+	    CMD_INDEX, NULL);
+}
+
+/*
+ * Let the card cache writes, if it can: it acknowledges them before the
+ * flash is programmed.  bflush() (fsync, sync, umount, reboot, the
+ * syncer) ends in sdhc_flush(), which is what makes them durable.
+ */
+static void
+cache_on(struct sdhc *s, uint8_t *ext)
+{
+	uint32_t kb = ext[EXT_CACHE_SIZE] | ext[EXT_CACHE_SIZE + 1] << 8 |
+	    ext[EXT_CACHE_SIZE + 2] << 16 |
+	    (uint32_t)ext[EXT_CACHE_SIZE + 3] << 24;
+
+	if (ext[192] < 6 || kb == 0 || !s->writable || s->opt_nocache) {
+		printf("%s: write cache %u KiB, off\n", s->name, kb);
+		return;
+	}
+	if (ext_write(s, EXT_CACHE_CTRL, 1) != 0 ||
+	    pio_cmd(s, MMC_SEND_EXT_CSD, 0, ext, 1, 0) != 0 ||
+	    (ext[EXT_CACHE_CTRL] & 1) == 0) {
+		printf("%s: write cache %u KiB, could not be enabled\n",
+		    s->name, kb);
+		return;
+	}
+	s->cache = 1;
+	printf("%s: write cache %u KiB, on\n", s->name, kb);
+}
+
+static int
+sdhc_flush(struct disk *dk)
+{
+	struct sdhc *s = dk->dk_softc;
+	int err = 0;
+
+	if (!s->cache || !s->unflushed)
+		return 0;
+	s->sleepok = disk_io_can_sleep();
+	for (int i = 0; i < 3; i++) {
+		if ((err = ext_write(s, EXT_FLUSH_CACHE, 1)) == 0)
+			break;
+		recover(s);		/* waits for the card to be ready */
+	}
+	s->sleepok = 0;
+	if (err)
+		printf("%s: cache flush failed (%d)\n", s->name, err);
+	else
+		s->unflushed = 0;
+	return err;
+}
 
 /*
  * Common attach: polling setup, EXT_CSD capacity (PIO), DMA bring-up
@@ -808,6 +936,7 @@ sdhc_attach_common(struct sdhc *s)
 	    ext[183] >= 5 ? " DDR" : "", ext[196]);
 	if (s->bus_speed && s->opt_speed != SPEED_KEEP)
 		s->bus_speed(s, ext);
+	cache_on(s, ext);
 	free(ext, M_TEMP, 512);
 
 	if (s->opt_pio)
@@ -828,6 +957,8 @@ sdhc_attach_common(struct sdhc *s)
 	s->dk.dk_secsize = 512;
 	s->dk.dk_nsecs = secs;
 	s->dk.dk_strategy = sdhc_strategy;
+	s->dk.dk_strategyv = sdhc_strategyv;
+	s->dk.dk_flush = sdhc_flush;
 	s->dk.dk_ioctl = sdhc_ioctl;
 	s->dk.dk_softc = s;
 	s->dk.dk_readonly = !s->writable;

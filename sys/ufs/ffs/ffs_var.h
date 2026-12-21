@@ -40,6 +40,7 @@ struct inode {
 	struct ufs2_dinode i_din;
 	struct vnode	*i_vnode;
 	int		 i_flag;
+	int		 i_ranext, i_rarun;	/* read-ahead hints, unlocked */
 	uint32_t	 i_ncver;	/* bumped on every entry change (name cache) */
 #define IN_MODIFIED	0x1		/* dinode needs writing */
 };

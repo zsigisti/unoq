@@ -687,10 +687,9 @@ static int
 ffs_fsync(struct vnode *vp)
 {
 	struct inode *ip = VTOI(vp);
-	int err = ffs_iupdate(ip);
+	int err = ffs_iupdate(ip), e = bflush(ip->i_ump->um_dev);
 
-	bflush(ip->i_ump->um_dev);
-	return err;
+	return err ? err : e;
 }
 
 /*

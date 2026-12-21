@@ -432,6 +432,53 @@ disk_strategy(struct buf *bp)
 		disk_dostrategy(dk, bp);
 }
 
+/* Adjacent buffers of one partition, all reads or all writes. */
+static void
+disk_strategyv(struct buf **bufs, int n)
+{
+	int part, k = 0;
+	struct disk *dk = disk_lookup(bufs[0]->b_dev, &part);
+
+	if (dk == NULL || dk->dk_strategyv == NULL) {
+		for (int i = 0; i < n; i++)
+			disk_strategy(bufs[i]);
+		return;
+	}
+	/* a buffer out of bounds is completed (with its error) here; only
+	 * the last ones can be, so the rest are still adjacent */
+	while (k < n && disk_bounds(dk, part, bufs[k]))
+		k++;
+	for (int i = k + 1; i < n; i++)
+		disk_strategy(bufs[i]);
+	if (k == 0)
+		return;
+	disk_busy_enter(dk);
+	dk->dk_strategyv(dk, bufs, k);
+	disk_busy_exit(dk);
+}
+
+/* What was written so far survives a power cut once this returns 0. */
+static int
+disk_flush(dev_t dev)
+{
+	int part, err = 0, e;
+
+	for (int u = 0; u < MAXDISKS; u++) {
+		struct disk *dk = dev == NODEV ? (u < ndisks ? disks[u] :
+		    NULL) : disk_lookup(dev, &part);
+
+		if (dk != NULL && dk->dk_flush != NULL) {
+			disk_busy_enter(dk);
+			if ((e = dk->dk_flush(dk)) != 0)
+				err = e;
+			disk_busy_exit(dk);
+		}
+		if (dev != NODEV)
+			break;
+	}
+	return err;
+}
+
 int
 disk_isreadonly(dev_t dev)
 {
@@ -640,7 +687,8 @@ rdisk_write(dev_t dev, struct uio *uio, int ioflag)
 }
 
 static const struct bdevsw disk_bdevsw = {
-	"disk", disk_open, disk_close, disk_strategy, disk_ioctl, disk_size
+	"disk", disk_open, disk_close, disk_strategy, disk_ioctl, disk_size,
+	disk_strategyv, disk_flush
 };
 
 static const struct cdevsw rdisk_cdevsw = {

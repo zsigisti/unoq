@@ -418,6 +418,25 @@ ffs_truncate(struct inode *ip, off_t length)
 		} else if (lbn == lastkeep) {
 			long ns = blksz(ip, lbn, length);
 			if (ns < os) {
+				/*
+				 * The cached copy ends where the block now
+				 * does.  Left at its old size it overlaps
+				 * the freed fragments, and discarding those
+				 * threw it away with the kept data in it,
+				 * if that was not on the disk yet.
+				 */
+				struct buf *bp;
+				err = bread(ip->i_ump->um_dev, fsbtodb(fs, bn),
+				    os, &bp);
+				if (err) {
+					brelse(bp);
+					return err;
+				}
+				bp->b_bcount = ns;
+				if (bp->b_flags & B_DELWRI)
+					bdwrite(bp);
+				else
+					brelse(bp);
 				ffs_blkfree(ip->i_ump, bn + numfrags(fs, ns),
 				    os - ns);
 				DIP(ip)->di_blocks -= btodb(os - ns);
@@ -457,6 +476,33 @@ ffs_truncate(struct inode *ip, off_t length)
 
 /* ---- file I/O ---- */
 
+/*
+ * How many blocks behind lbn (at bn) to read along with it: as far as
+ * they are adjacent on the disk, full-sized, and wanted, because this
+ * request goes on that far or the file is being read in order (then the
+ * run doubles each time, up to MAXRUN).
+ */
+static int
+ffs_readahead(struct inode *ip, daddr_t lbn, daddr_t bn, size_t want)
+{
+	struct fs *fs = ip->i_fs;
+	daddr_t last = lblkno(fs, DIP(ip)->di_size), nb;
+	int max = MAXRUN >> fs->fs_bshift, run = 1, n = 0;
+
+	if (lbn == __atomic_load_n(&ip->i_ranext, __ATOMIC_RELAXED))
+		run = MIN(max, MAX(4, 2 * __atomic_load_n(&ip->i_rarun,
+		    __ATOMIC_RELAXED)));
+	__atomic_store_n(&ip->i_rarun, run, __ATOMIC_RELAXED);
+	run = MIN(max, MAX(run, (int)MIN(howmany(want, (size_t)fs->fs_bsize),
+	    (size_t)max)));
+	while (n + 1 < run && lbn + n + 1 < last &&
+	    ffs_bmap(ip, lbn + n + 1, &nb) == 0 &&
+	    nb == bn + (n + 1) * fs->fs_frag)
+		n++;
+	__atomic_store_n(&ip->i_ranext, (int)(lbn + n + 1), __ATOMIC_RELAXED);
+	return n;
+}
+
 int
 ffs_rdwr(struct inode *ip, struct uio *uio, int ioflag)
 {
@@ -482,7 +528,11 @@ ffs_rdwr(struct inode *ip, struct uio *uio, int ioflag)
 				    uio);
 			} else {
 				struct buf *bp;
-				if ((err = bread(dev, fsbtodb(fs, bn), bs, &bp))) {
+				bp = getblk(dev, fsbtodb(fs, bn), bs);
+				if (!(bp->b_flags & B_DONE) &&
+				    (err = bread_more(bp, bs == fs->fs_bsize ?
+				    ffs_readahead(ip, lbn, bn, off +
+				    uio->uio_resid) : 0)) != 0) {
 					brelse(bp);
 					break;
 				}
