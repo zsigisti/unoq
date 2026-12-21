@@ -83,7 +83,9 @@ sys_reboot(SYSARGS)
 
 	if ((err = suser(p)) != 0)
 		return err;
-	if (!(opt & RB_NOSYNC))
+	if (!(opt & RB_NOSYNC)) {
+		/* held for good, as the mount locks below: no more mounts */
+		srw_enter(&vfs_mountlock);
 		TAILQ_FOREACH(mp, &mountlist, mnt_list) {
 			/* for good: other threads stay out of it now */
 			srw_enter(&mp->mnt_lock);
@@ -93,6 +95,7 @@ sys_reboot(SYSARGS)
 			else if (mp->mnt_sync)
 				mp->mnt_sync(mp);
 		}
+	}
 	printf("\n%s\n", (opt & RB_HALT) ? ((opt & RB_POWERDOWN) ?
 	    "powering off" : "halted") : "rebooting");
 	if (opt & RB_HALT) {

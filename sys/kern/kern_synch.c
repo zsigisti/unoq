@@ -797,7 +797,7 @@ schedcpu_once(void)
 static void
 schedcpu(void *arg)
 {
-	KERNEL_LOCK();
+	/* sched_lock, PROCTREE_LOCK; only this thread writes the averages */
 	for (;;) {
 		tsleep(&nowake, 0, "schedcpu", hz);
 		schedcpu_once();

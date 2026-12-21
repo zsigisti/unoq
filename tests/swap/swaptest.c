@@ -110,7 +110,17 @@ main(int argc, char **argv)
 	    WIFEXITED(st) && WEXITSTATUS(st) == 0, "status %x", st);
 	CHECK("parent intact after child", check(m, npg, 1) == 0, "bad");
 	CHECK("munmap", munmap(m, npg * PG) == 0, "munmap");
-	n = swapctl(SWAP_STATS, se, 2);
+	/*
+	 * The child's slots go when its address space does, and the
+	 * pagedaemon may hold that a moment past waitpid: allow 3 s.
+	 * A leak still shows (and makes SWAP_OFF fail).
+	 */
+	for (int t = 0; t < 30; t++) {
+		n = swapctl(SWAP_STATS, se, 2);
+		if (n != 1 || se[0].se_inuse < 8 * 4096)
+			break;
+		usleep(100000);
+	}
 	CHECK("slots freed after munmap", n == 1 && se[0].se_inuse < 8 * 4096,
 	    "inuse %d blocks", n == 1 ? se[0].se_inuse : -1);
 	CHECK("SWAP_OFF", swapctl(SWAP_OFF, path, 0) == 0, "swapoff");

@@ -2,6 +2,7 @@
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/tty.h>
+#include <sys/rwlock.h>
 #include <machine/cpu.h>
 
 #define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
@@ -142,8 +143,8 @@ static void f_seteuid(struct ucred *c, uint64_t *a) { c->cr_uid = (uid_t)a[0]; }
 static void f_setgid(struct ucred *c, uint64_t *a) { c->cr_gid = c->cr_rgid = c->cr_svgid = (gid_t)a[0]; }
 static void f_setegid(struct ucred *c, uint64_t *a) { c->cr_gid = (gid_t)a[0]; }
 
-int
-sys_setuid(SYSARGS)
+static int
+do_setuid(SYSARGS)
 {
 	uid_t uid = (uid_t)args[0];
 	struct ucred *c = p->p_ucred;
@@ -157,8 +158,8 @@ sys_setuid(SYSARGS)
 	return setcred(p, f_setuid, args);
 }
 
-int
-sys_seteuid(SYSARGS)
+static int
+do_seteuid(SYSARGS)
 {
 	uid_t uid = (uid_t)args[0];
 	struct ucred *c = p->p_ucred;
@@ -168,8 +169,8 @@ sys_seteuid(SYSARGS)
 	return setcred(p, f_seteuid, args);
 }
 
-int
-sys_setgid(SYSARGS)
+static int
+do_setgid(SYSARGS)
 {
 	gid_t gid = (gid_t)args[0];
 	struct ucred *c = p->p_ucred;
@@ -181,8 +182,8 @@ sys_setgid(SYSARGS)
 	return setcred(p, f_setgid, args);
 }
 
-int
-sys_setegid(SYSARGS)
+static int
+do_setegid(SYSARGS)
 {
 	gid_t gid = (gid_t)args[0];
 	struct ucred *c = p->p_ucred;
@@ -214,8 +215,8 @@ id_allowed(uid_t want, uid_t r, uid_t e, uid_t s)
 	return want == (uid_t)-1 || want == r || want == e || want == s;
 }
 
-int
-sys_setresuid(SYSARGS)
+static int
+do_setresuid(SYSARGS)
 {
 	struct ucred *c = p->p_ucred;
 
@@ -226,8 +227,8 @@ sys_setresuid(SYSARGS)
 	return setcred(p, f_setresuid, args);
 }
 
-int
-sys_setresgid(SYSARGS)
+static int
+do_setresgid(SYSARGS)
 {
 	struct ucred *c = p->p_ucred;
 
@@ -238,18 +239,18 @@ sys_setresgid(SYSARGS)
 	return setcred(p, f_setresgid, args);
 }
 
-int
-sys_setreuid(SYSARGS)
+static int
+do_setreuid(SYSARGS)
 {
 	uint64_t a[3] = { args[0], args[1], (uint64_t)-1 };
-	return sys_setresuid(p, a, retval);
+	return do_setresuid(p, a, retval);
 }
 
-int
-sys_setregid(SYSARGS)
+static int
+do_setregid(SYSARGS)
 {
 	uint64_t a[3] = { args[0], args[1], (uint64_t)-1 };
-	return sys_setresgid(p, a, retval);
+	return do_setresgid(p, a, retval);
 }
 
 int
@@ -291,8 +292,8 @@ sys_getgroups(SYSARGS)
 	    c->cr_ngroups * sizeof(gid_t));
 }
 
-int
-sys_setgroups(SYSARGS)
+static int
+do_setgroups(SYSARGS)
 {
 	int n = (int)args[0], err;
 	struct ucred *c;
@@ -345,4 +346,80 @@ sys_setlogin(SYSARGS)
 		PROCTREE_UNLOCK();
 	}
 	return err;
+}
+
+/*
+ * Credential changes, one at a time: each starts from the process's
+ * current credentials (refreshcreds), checks against them and publishes
+ * a modified copy, so two threads changing different ids can't undo
+ * each other.  The copy may sleep in malloc, hence a rwlock.
+ */
+static struct rwlock cred_lock = RWLOCK_INITIALIZER("credchg");
+
+/* tools/mksyscalls.py finds sys_* by their definitions: no macro here */
+static int
+credchg(struct proc *p, int (*fn)(struct proc *, uint64_t *, register_t *),
+    uint64_t *args, register_t *retval)
+{
+	int err;
+
+	rw_enter_write(&cred_lock);
+	refreshcreds(p);
+	err = fn(p, args, retval);
+	rw_exit_write(&cred_lock);
+	return err;
+}
+
+int
+sys_setuid(SYSARGS)
+{
+	return credchg(p, do_setuid, args, retval);
+}
+
+int
+sys_seteuid(SYSARGS)
+{
+	return credchg(p, do_seteuid, args, retval);
+}
+
+int
+sys_setgid(SYSARGS)
+{
+	return credchg(p, do_setgid, args, retval);
+}
+
+int
+sys_setegid(SYSARGS)
+{
+	return credchg(p, do_setegid, args, retval);
+}
+
+int
+sys_setresuid(SYSARGS)
+{
+	return credchg(p, do_setresuid, args, retval);
+}
+
+int
+sys_setresgid(SYSARGS)
+{
+	return credchg(p, do_setresgid, args, retval);
+}
+
+int
+sys_setreuid(SYSARGS)
+{
+	return credchg(p, do_setreuid, args, retval);
+}
+
+int
+sys_setregid(SYSARGS)
+{
+	return credchg(p, do_setregid, args, retval);
+}
+
+int
+sys_setgroups(SYSARGS)
+{
+	return credchg(p, do_setgroups, args, retval);
 }

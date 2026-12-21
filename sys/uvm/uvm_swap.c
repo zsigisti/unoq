@@ -38,6 +38,7 @@
 #include <sys/uio.h>
 #include <sys/fcntl.h>
 #include <sys/stat.h>
+#include <sys/rwlock.h>
 #include <machine/cpu.h>
 #include <machine/cpufunc.h>
 #include <machine/pmap.h>
@@ -72,9 +73,17 @@ static uint8_t		*swap_map;	/* 1 bit per slot: in use */
 static uint8_t		*swap_busy;	/* 1 bit per slot: being written */
 static uint16_t		*swap_refs;	/* pages (fork) sharing each slot */
 static uint8_t		*swap_dead;	/* freed while busy: free at the end */
+static uint8_t		*swap_bad;	/* write failed: reads give EIO */
 static uint32_t		 swap_hint;
 static struct spinlock	 swap_slk;
 static int		 swap_draining;	/* swapoff: no new evictions */
+/*
+ * swapctl ON/OFF/STATS one at a time.  The area comes and goes under
+ * swap_slk too: swap_vp is set last when it is complete, and cleared
+ * (with swap_used checked 0) before anything is freed, and slot_alloc
+ * gives out slots only while swap_vp is set.
+ */
+static struct rwlock	 swapctl_lock = RWLOCK_INITIALIZER("swapctl");
 
 /*
  * Direct swap I/O.  For a swap file whose fs can map offsets to disk
@@ -219,7 +228,7 @@ slot_alloc(uint32_t *slotp)
 	int err = ENOMEM;
 
 	spin_lock(&swap_slk);
-	for (uint32_t n = 0; n < swap_nslots; n++) {
+	for (uint32_t n = 0; swap_vp != NULL && n < swap_nslots; n++) {
 		uint32_t i = (swap_hint + n) % swap_nslots;
 		if (!BIT(swap_map, i)) {
 			SET(swap_map, i);
@@ -260,23 +269,31 @@ uvm_swap_free(uint32_t slot)
 		SET(swap_dead, slot);	/* the writer frees it */
 	else {
 		CLR(swap_map, slot);
+		CLR(swap_bad, slot);
 		swap_used--;
 	}
 	spin_unlock(&swap_slk);
 }
 
-/* the write of a slot ended: free it if it died meanwhile, or on error */
+/*
+ * The write of a slot ended: free it if it died meanwhile.  A failed one
+ * whose evicter put the page back has dropped that reference already
+ * (uvm_swap_free); if fork copied the marker during the write, the copies
+ * keep the slot, marked bad, until they are gone.
+ */
 static void
 slot_written(uint32_t slot, int failed)
 {
 	spin_lock(&swap_slk);
 	CLR(swap_busy, slot);
-	if (failed || BIT(swap_dead, slot)) {
+	if (BIT(swap_dead, slot)) {
 		CLR(swap_dead, slot);
 		CLR(swap_map, slot);
+		CLR(swap_bad, slot);
 		swap_refs[slot] = 0;
 		swap_used--;
-	}
+	} else if (failed)
+		SET(swap_bad, slot);
 	spin_unlock(&swap_slk);
 	wakeup(&swap_busy[slot >> 3]);
 }
@@ -328,10 +345,19 @@ uvm_swap_in(struct vmspace *vm, vaddr_t va, struct vm_map_entry *e,
 	paddr_t npa;
 	int err;
 
-	KASSERT(KERNEL_LOCKED());
-	VM_ASSERT_LOCKED(vm);
-	while (slot_busy(slot))
-		tsleep(&swap_busy[slot >> 3], 0, "swapbusy", hz / 10);
+	VM_ASSERT_LOCKED(vm);	/* shared: see the pm_lock check below */
+	if (slot_busy(slot)) {
+		/*
+		 * Still being written.  Wait without the address-space lock:
+		 * swq_flush takes it back before it marks the slot written,
+		 * so holding it here would wait forever.  The caller retries.
+		 */
+		int depth = vm_lock_release_all(vm);
+		while (slot_busy(slot))
+			tsleep(&swap_busy[slot >> 3], 0, "swapbusy", hz / 10);
+		vm_lock_reacquire(vm, depth);
+		return 0;
+	}
 	pte = pmap_pte_raw(vm->vm_pmap, va);
 	if (pte == NULL || *pte != marker)
 		return 0;
@@ -343,7 +369,12 @@ uvm_swap_in(struct vmspace *vm, vaddr_t va, struct vm_map_entry *e,
 		uvm_page_free_pa(npa);
 		return 0;
 	}
-	if ((err = slot_io(UIO_READ, slot, npa)) != 0) {
+	spin_lock(&swap_slk);
+	err = BIT(swap_bad, slot) ? EIO : 0;
+	spin_unlock(&swap_slk);
+	if (err == 0)
+		err = slot_io(UIO_READ, slot, npa);
+	if (err != 0) {
 		uvm_page_free_pa(npa);
 		printf("swap: read of slot %u failed (%d)\n", slot, err);
 		return EIO;
@@ -414,7 +445,6 @@ swq_flush(struct vmspace *vm)
 		memcpy(swap_bounce + (size_t)i * PAGE_SIZE,
 		    (void *)PHYS_TO_DMAP(swq[i].pa), PAGE_SIZE);
 	int depth = vm_lock_release_all(vm);
-	KERNEL_LOCK();
 	for (int i = 0; i < n;) {
 		int j = i + 1;
 		/* 64 KiB a request: vioblk's bounce buffer, and sdhc's chunk */
@@ -427,7 +457,6 @@ swq_flush(struct vmspace *vm)
 			err[k] = e;
 		i = j;
 	}
-	KERNEL_UNLOCK();
 	vm_lock_reacquire(vm, depth);
 	for (int i = 0; i < n; i++) {
 		struct victim *v = &swq[i];
@@ -439,6 +468,7 @@ swq_flush(struct vmspace *vm)
 				*p = 0;
 				pmap_enter(vm->vm_pmap, v->va, v->pa, PROT_READ, 0);
 				vm->vm_rss++;
+				uvm_swap_free(v->slot);	/* the marker's */
 			} else
 				uvm_page_unref(v->pa);
 			slot_written(v->slot, 1);
@@ -492,9 +522,7 @@ evict(struct vmspace *vm, vaddr_t va, uint64_t *pte)
 	vm->vm_pmap->pm_resident--;
 	vm->vm_rss--;
 	depth = vm_lock_release_all(vm);
-	KERNEL_LOCK();
 	err = slot_io(UIO_WRITE, slot, pa);	/* may sleep */
-	KERNEL_UNLOCK();
 	if (err) {
 		printf("swap: write of slot %u failed (%d)\n", slot, err);
 		/* keep the data: put the page back if the PTE still waits */
@@ -504,6 +532,7 @@ evict(struct vmspace *vm, vaddr_t va, uint64_t *pte)
 			*p = 0;
 			pmap_enter(vm->vm_pmap, va, pa, PROT_READ, 0);
 			vm->vm_rss++;
+			uvm_swap_free(slot);	/* the marker's */
 		} else
 			uvm_page_unref(pa);
 		slot_written(slot, 1);
@@ -672,10 +701,8 @@ pagedaemon(void *arg)
 		 * re-read, and the cache only grows while memory is
 		 * plentiful, so nothing else gives its pages back.
 		 */
-		KERNEL_LOCK();
 		size_t nf = uvm_page_nfree();
 		size_t freed = nf < swap_hiwat ? buf_shrink(swap_hiwat - nf) : 0;
-		KERNEL_UNLOCK();
 		if (uvm_page_nfree() >= swap_hiwat) {
 			wakeup(&uvm_freewait);
 			continue;
@@ -690,6 +717,20 @@ pagedaemon(void *arg)
 		/* two passes: the first one may only clear Access Flags */
 		for (int pass = 0; pass < 2; pass++)
 			for (int i = 0; i < nvm; i++) {
+				if (vms[i] == NULL)
+					continue;
+				/*
+				 * Only our reference left: the process is gone.
+				 * Writing its pages out would be wasted, and
+				 * its memory and swap slots are freed when we
+				 * let go: do that now, not after the pass.
+				 */
+				if (__atomic_load_n(&vms[i]->vm_refs,
+				    __ATOMIC_ACQUIRE) == 1) {
+					uvmspace_free(vms[i]);
+					vms[i] = NULL;
+					continue;
+				}
 				if (uvm_page_nfree() >= swap_hiwat)
 					break;
 				if (!vm_trylock(vms[i]))
@@ -698,7 +739,8 @@ pagedaemon(void *arg)
 				vm_unlock(vms[i]);
 			}
 		for (int i = 0; i < nvm; i++)
-			uvmspace_free(vms[i]);
+			if (vms[i] != NULL)
+				uvmspace_free(vms[i]);
 		wakeup(&uvm_freewait);
 		if (freed == 0)
 			tsleep(&pagedaemon_chan, 0, "pgnone", hz / 4);
@@ -755,20 +797,23 @@ swap_on(struct proc *p, const char *upath)
 		free(path, M_TEMP, MAXPATHLEN);
 		return EINVAL;
 	}
-	swap_nslots = size / PAGE_SIZE;
-	swap_map = malloc(howmany(swap_nslots, 8), M_DEVBUF, M_WAITOK | M_ZERO);
-	swap_busy = malloc(howmany(swap_nslots, 8), M_DEVBUF, M_WAITOK | M_ZERO);
-	swap_dead = malloc(howmany(swap_nslots, 8), M_DEVBUF, M_WAITOK | M_ZERO);
-	swap_refs = malloc(swap_nslots * sizeof(uint16_t), M_DEVBUF,
+	uint32_t ns = size / PAGE_SIZE;
+	swap_map = malloc(howmany(ns, 8), M_DEVBUF, M_WAITOK | M_ZERO);
+	swap_busy = malloc(howmany(ns, 8), M_DEVBUF, M_WAITOK | M_ZERO);
+	swap_dead = malloc(howmany(ns, 8), M_DEVBUF, M_WAITOK | M_ZERO);
+	swap_bad = malloc(howmany(ns, 8), M_DEVBUF, M_WAITOK | M_ZERO);
+	swap_refs = malloc(ns * sizeof(uint16_t), M_DEVBUF,
 	    M_WAITOK | M_ZERO);
 	swap_used = 0;
+	swap_nslots = ns;	/* no slot is used before swap_vp is set */
 	strlcpy(swap_path, path, sizeof(swap_path));
 	if ((err = swap_blk_build(vp)) != 0) {
 		free(swap_map, M_DEVBUF, 0);
 		free(swap_busy, M_DEVBUF, 0);
 		free(swap_dead, M_DEVBUF, 0);
+		free(swap_bad, M_DEVBUF, 0);
 		free(swap_refs, M_DEVBUF, 0);
-		swap_map = swap_busy = swap_dead = NULL;
+		swap_map = swap_busy = swap_dead = swap_bad = NULL;
 		swap_refs = NULL;
 		swap_nslots = 0;
 		vrele(vp);
@@ -776,7 +821,9 @@ swap_on(struct proc *p, const char *upath)
 		return err;
 	}
 	free(path, M_TEMP, MAXPATHLEN);
-	swap_vp = vp;		/* keeps our reference */
+	spin_lock(&swap_slk);
+	swap_vp = vp;		/* keeps our reference; now complete */
+	spin_unlock(&swap_slk);
 	printf("swap: %s, %u MiB%s\n", swap_path,
 	    (unsigned)(swap_nslots / (1048576 / PAGE_SIZE)),
 	    swap_blk != NULL ? ", direct I/O" : "");
@@ -816,6 +863,10 @@ swap_drain(void)
 					break;
 				if (vm->vm_gen != gen)
 					goto again;
+				/* a busy slot returns at once: try it again */
+				pte = pmap_pte_raw(vm->vm_pmap, va);
+				if (pte && IS_SWP(*pte))
+					va -= PAGE_SIZE;
 			}
 			if (err)
 				break;
@@ -825,6 +876,54 @@ swap_drain(void)
 	for (int i = 0; i < nvm; i++)
 		uvmspace_free(vms[i]);
 	return err;
+}
+
+/* swapctl_lock held */
+static int
+swap_off(void)
+{
+	struct vnode *vp;
+	uint8_t *map, *busy, *dead, *bad;
+	uint16_t *refs;
+	int err = 0;
+
+	rw_assert_wrlock(&swapctl_lock);
+	if (swap_vp == NULL)
+		return ENXIO;
+	swap_draining = 1;
+	for (int t = 0; t < 50 && swap_used; t++) {
+		if ((err = swap_drain()) != 0)
+			break;
+		if (swap_used)
+			tsleep(&swap_busy, 0, "swapoff", hz / 10);
+	}
+	/* the last check and the detach together: no slot in between */
+	spin_lock(&swap_slk);
+	if (err || swap_used) {
+		spin_unlock(&swap_slk);
+		swap_draining = 0;
+		return err ? err : EBUSY;
+	}
+	vp = swap_vp;
+	swap_vp = NULL;
+	map = swap_map;
+	busy = swap_busy;
+	dead = swap_dead;
+	bad = swap_bad;
+	refs = swap_refs;
+	swap_map = swap_busy = swap_dead = swap_bad = NULL;
+	swap_refs = NULL;
+	swap_nslots = 0;
+	spin_unlock(&swap_slk);
+	swap_draining = 0;
+	vrele(vp);
+	swap_blk_free();	/* only used for slots in use: there are none */
+	free(map, M_DEVBUF, 0);
+	free(busy, M_DEVBUF, 0);
+	free(dead, M_DEVBUF, 0);
+	free(bad, M_DEVBUF, 0);
+	free(refs, M_DEVBUF, 0);
+	return 0;
 }
 
 int
@@ -840,7 +939,10 @@ sys_swapctl(struct proc *p, uint64_t *args, register_t *retval)
 		return 0;
 	case SWAP_STATS: {
 		struct swapent se;
+
+		rw_enter_read(&swapctl_lock);
 		if (misc < 1 || swap_vp == NULL) {
+			rw_exit_read(&swapctl_lock);
 			retval[0] = 0;
 			return 0;
 		}
@@ -850,6 +952,7 @@ sys_swapctl(struct proc *p, uint64_t *args, register_t *retval)
 		se.se_nblks = swap_nslots * (PAGE_SIZE / 512);
 		se.se_inuse = swap_used * (PAGE_SIZE / 512);
 		strlcpy(se.se_path, swap_path, sizeof(se.se_path));
+		rw_exit_read(&swapctl_lock);
 		if ((err = copyout(&se, arg, sizeof(se))) != 0)
 			return err;
 		retval[0] = 1;
@@ -858,33 +961,17 @@ sys_swapctl(struct proc *p, uint64_t *args, register_t *retval)
 	case SWAP_ON:
 		if ((err = suser(p)) != 0)
 			return err;
-		return swap_on(p, arg);
+		rw_enter_write(&swapctl_lock);
+		err = swap_on(p, arg);
+		rw_exit_write(&swapctl_lock);
+		return err;
 	case SWAP_OFF:
 		if ((err = suser(p)) != 0)
 			return err;
-		if (swap_vp == NULL)
-			return ENXIO;
-		swap_draining = 1;
-		for (int t = 0; t < 50 && swap_used; t++) {
-			if ((err = swap_drain()) != 0)
-				break;
-			if (swap_used)
-				tsleep(&swap_busy, 0, "swapoff", hz / 10);
-		}
-		if (err || swap_used) {
-			swap_draining = 0;
-			return err ? err : EBUSY;
-		}
-		swap_draining = 0;
-		vrele(swap_vp);
-		swap_vp = NULL;
-		swap_blk_free();
-		free(swap_map, M_DEVBUF, 0);
-		free(swap_busy, M_DEVBUF, 0);
-		free(swap_dead, M_DEVBUF, 0);
-		free(swap_refs, M_DEVBUF, 0);
-		swap_nslots = 0;
-		return 0;
+		rw_enter_write(&swapctl_lock);
+		err = swap_off();
+		rw_exit_write(&swapctl_lock);
+		return err;
 	case SWAP_CTL:
 		return 0;		/* one area: priorities don't matter */
 	}

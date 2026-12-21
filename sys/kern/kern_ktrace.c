@@ -204,9 +204,7 @@ ktrsyscall(struct proc *p, register_t code, size_t argsize, register_t args[])
 		*argp++ = args[i];
 	if (nargs && copyin((void *)args[0], argp, nargs * sizeof(int)))
 		memset(argp, 0, nargs * sizeof(int));
-	KERNEL_LOCK();
 	ktrwrite(p, &kth, ktp, len);
-	KERNEL_UNLOCK();
 	free(ktp, M_TEMP, len);
 	atomic_clearbits_int(&p->p_flag, P_INKTR);
 }
@@ -230,9 +228,7 @@ ktrsysret(struct proc *p, register_t code, int error,
 		len = sizeof(long long);
 	else
 		len = sizeof(register_t);
-	KERNEL_LOCK();
 	ktrwrite2(p, &kth, &ktp, sizeof(ktp), retval, len);
-	KERNEL_UNLOCK();
 	atomic_clearbits_int(&p->p_flag, P_INKTR);
 }
 
@@ -243,9 +239,7 @@ ktrnamei(struct proc *p, char *path)
 
 	atomic_setbits_int(&p->p_flag, P_INKTR);
 	ktrinitheader(&kth, p, KTR_NAMEI);
-	KERNEL_LOCK();
 	ktrwrite(p, &kth, path, strlen(path));
-	KERNEL_UNLOCK();
 	atomic_clearbits_int(&p->p_flag, P_INKTR);
 }
 
@@ -285,9 +279,7 @@ ktrgenio(struct proc *p, int fd, enum uio_rw rw, struct iovec *iov,
 		if (copyin(iov->iov_base, cp, count))
 			break;
 
-		KERNEL_LOCK();
 		error = ktrwrite2(p, &kth, &ktp, sizeof(ktp), cp, count);
-		KERNEL_UNLOCK();
 		if (error != 0)
 			break;
 
@@ -320,9 +312,7 @@ ktrpsig(struct proc *p, int sig, sig_t action, int mask, int code,
 	kp.code = code;
 	kp.si = *si;
 
-	KERNEL_LOCK();
 	ktrwrite(p, &kth, &kp, sizeof(kp));
-	KERNEL_UNLOCK();
 	atomic_clearbits_int(&p->p_flag, P_INKTR);
 }
 
@@ -336,9 +326,7 @@ ktrstruct(struct proc *p, const char *name, const void *data, size_t datalen)
 
 	if (data == NULL)
 		datalen = 0;
-	KERNEL_LOCK();
 	ktrwrite2(p, &kth, name, strlen(name) + 1, data, datalen);
-	KERNEL_UNLOCK();
 	atomic_clearbits_int(&p->p_flag, P_INKTR);
 }
 
@@ -368,9 +356,7 @@ ktruser(struct proc *p, const char *id, const void *addr, size_t len)
 			memp = stkbuf;
 		error = copyin(addr, memp, len);
 		if (error == 0) {
-			KERNEL_LOCK();
 			ktrwrite2(p, &kth, &ktp, sizeof(ktp), memp, len);
-			KERNEL_UNLOCK();
 		}
 		if (memp != stkbuf)
 			free(memp, M_TEMP, len);
@@ -405,9 +391,7 @@ ktrexec(struct proc *p, int type, const char *data, ssize_t len)
 		sched_pause(preempt);
 
 		count = lmin(len, buflen);
-		KERNEL_LOCK();
 		error = ktrwrite(p, &kth, data, count);
-		KERNEL_UNLOCK();
 		if (error != 0)
 			break;
 
@@ -430,9 +414,7 @@ ktrpledge(struct proc *p, int error, uint64_t code, int syscall)
 	kp.code = code;
 	kp.syscall = syscall;
 
-	KERNEL_LOCK();
 	ktrwrite(p, &kth, &kp, sizeof(kp));
-	KERNEL_UNLOCK();
 	atomic_clearbits_int(&p->p_flag, P_INKTR);
 }
 
@@ -448,9 +430,7 @@ ktrpinsyscall(struct proc *p, int error, int syscall, vaddr_t addr)
 	kp.syscall = syscall;
 	kp.addr = addr;
 
-	KERNEL_LOCK();
 	ktrwrite(p, &kth, &kp, sizeof(kp));
-	KERNEL_UNLOCK();
 	atomic_clearbits_int(&p->p_flag, P_INKTR);
 }
 
@@ -740,8 +720,6 @@ ktrwriteraw(struct proc *curp, struct vnode *vp, struct ucred *cred,
 
 	nanotime(&kth->ktr_time);
 
-	KERNEL_ASSERT_LOCKED();
-
 	auio.uio_iov = &aiov[0];
 	auio.uio_offset = 0;
 	auio.uio_segflg = UIO_SYSSPACE;
@@ -759,7 +737,7 @@ ktrwriteraw(struct proc *curp, struct vnode *vp, struct ucred *cred,
 			auio.uio_iovcnt++;
 		auio.uio_resid += kth->ktr_len;
 	}
-	/* unoq: no vnode locks; the giant lock serialises the write */
+	/* one record, one write: the VOP wrapper takes the mount lock */
 	vref(vp);
 	error = VOP(vp, write)(vp, &auio, IO_APPEND);
 	vrele(vp);

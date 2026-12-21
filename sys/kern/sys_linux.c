@@ -816,13 +816,8 @@ linux_prlimit64(SYSARGS)
 	if (args[2]) {
 		if ((err = copyin((void *)args[2], &rl, sizeof(rl))) != 0)
 			return err;
-		/* same checks as sys_setrlimit */
-		if (rl.rlim_cur > rl.rlim_max)
-			return EINVAL;
-		if (rl.rlim_max > p->p_p->ps_rlimit[id].rlim_max &&
-		    suser(p))
-			return EPERM;
-		p->p_p->ps_rlimit[id] = rl;
+		if ((err = proc_setrlimit(p, id, &rl)) != 0)
+			return err;
 	}
 	return 0;
 }

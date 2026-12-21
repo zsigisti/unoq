@@ -180,7 +180,7 @@ softclock_thread(void *arg)
 	struct timeout *to, *nto;
 
 	(void)arg;
-	KERNEL_LOCK();
+	/* no giant lock: every callback locks what it touches (nogiant.md) */
 	mtx_enter(&tmo_mtx);
 	for (;;) {
 		uint64_t next = UINT64_MAX;
