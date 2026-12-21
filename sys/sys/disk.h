@@ -2,6 +2,8 @@
 #define _SYS_DISK_H_
 #include <sys/param.h>
 #include <sys/disklabel.h>
+#include <sys/mutex.h>
+#include <sys/rwlock.h>
 
 struct buf;
 struct proc;
@@ -14,7 +16,13 @@ struct proc;
  * The disk layer runs one request per disk at a time (dk_busy, guarded
  * by a mutex in subr_disk.c), so a strategy routine may sleep or drop the giant
  * lock while it waits for the device (disk_io_wait_begin/end) without
- * a second request reaching the controller.
+ * a second request reaching the controller.  A driver's dk_ioctl runs
+ * the same way, so it may change what strategy reads without a lock.
+ *
+ * The label and its flags (dk_label, dk_native, dk_labelsec,
+ * dk_canwrite) are read and replaced whole under dk_mtx, a spin mutex,
+ * so the I/O path can check bounds anywhere; dk_lblock (sleeping) keeps
+ * relabels (read, set, write) apart while they do their disk I/O.
  */
 struct disk {
 	char		 dk_name[8];	/* "vd", "sd" */
@@ -33,6 +41,8 @@ struct disk {
 			    struct proc *);
 	int		 dk_busy;	/* a request is in the driver */
 	int		 dk_bwanted;	/* someone sleeps on dk_busy */
+	struct mutex	 dk_mtx;	/* label + its flags (see above) */
+	struct rwlock	 dk_lblock;	/* one relabel at a time */
 };
 
 #define MAXDISKS	8

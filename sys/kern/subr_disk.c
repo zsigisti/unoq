@@ -15,6 +15,7 @@
 #include <sys/disk.h>
 #include <sys/disklabel.h>
 #include <sys/mutex.h>
+#include <sys/rwlock.h>
 #include <sys/dkio.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
@@ -47,7 +48,8 @@ disk_lookup(dev_t dev, int *part)
 
 	if (part)
 		*part = DISKPART(dev);
-	return u < (unsigned)ndisks ? disks[u] : NULL;
+	return u < (unsigned)__atomic_load_n(&ndisks, __ATOMIC_ACQUIRE) ?
+	    disks[u] : NULL;
 }
 
 /*
@@ -60,7 +62,7 @@ disk_lookup(dev_t dev, int *part)
 static struct mutex disk_busy_mtx = MUTEX_INITIALIZER(IPL_BIO);
 
 static void
-disk_dostrategy(struct disk *dk, struct buf *bp)
+disk_busy_enter(struct disk *dk)
 {
 	mtx_enter(&disk_busy_mtx);
 	while (dk->dk_busy) {
@@ -69,7 +71,11 @@ disk_dostrategy(struct disk *dk, struct buf *bp)
 	}
 	dk->dk_busy = 1;
 	mtx_leave(&disk_busy_mtx);
-	dk->dk_strategy(dk, bp);
+}
+
+static void
+disk_busy_exit(struct disk *dk)
+{
 	mtx_enter(&disk_busy_mtx);
 	dk->dk_busy = 0;
 	if (dk->dk_bwanted) {
@@ -77,6 +83,14 @@ disk_dostrategy(struct disk *dk, struct buf *bp)
 		wakeup(&dk->dk_busy);
 	}
 	mtx_leave(&disk_busy_mtx);
+}
+
+static void
+disk_dostrategy(struct disk *dk, struct buf *bp)
+{
+	disk_busy_enter(dk);
+	dk->dk_strategy(dk, bp);
+	disk_busy_exit(dk);
 }
 
 /* May a driver sleep here?  (A process context, not an interrupt.) */
@@ -195,13 +209,14 @@ try_native(struct disk *dk, uint64_t sec, struct disklabel *out)
 static void
 disk_readlabel(struct disk *dk)
 {
-	struct disklabel *lp = &dk->dk_label;
+	struct disklabel *lp = malloc(sizeof(*lp), M_TEMP, M_WAITOK);
 	uint8_t *s0 = malloc(512, M_TEMP, M_WAITOK);
 	uint8_t *s1 = malloc(512, M_TEMP, M_WAITOK);
-	int letter = 0, gpt = 0;
+	int letter = 0, gpt = 0, native = 0, canwrite = 0;
+	uint64_t labelsec = 0;
 
+	rw_assert_wrlock(&dk->dk_lblock);
 	label_defaults(dk, lp);
-	dk->dk_native = dk->dk_canwrite = 0;
 	if (disk_rw_sec(dk, 0, s0, 512, 1) || disk_rw_sec(dk, 1, s1, 512, 1))
 		goto out;
 
@@ -223,10 +238,10 @@ disk_readlabel(struct disk *dk)
 				if (memcmp(&gp->gp_type, zero, 16) == 0 || en < st)
 					continue;
 				if (memcmp(&gp->gp_type, uuid_openbsd, 16) == 0) {
-					dk->dk_labelsec = st + LABELSECTOR;
-					dk->dk_canwrite = 1;
-					if (try_native(dk, dk->dk_labelsec, lp)) {
-						dk->dk_native = 1;
+					labelsec = st + LABELSECTOR;
+					canwrite = 1;
+					if (try_native(dk, labelsec, lp)) {
+						native = 1;
 						free(ents, M_TEMP, bytes);
 						goto out;
 					}
@@ -260,10 +275,10 @@ disk_readlabel(struct disk *dk)
 			uint32_t sz = e[12] | e[13] << 8 | e[14] << 16 |
 			    (uint32_t)e[15] << 24;
 			if (e[4] == DOSPTYP_OPENBSD) {
-				dk->dk_labelsec = st + LABELSECTOR;
-				dk->dk_canwrite = 1;
-				if (try_native(dk, dk->dk_labelsec, lp)) {
-					dk->dk_native = 1;
+				labelsec = st + LABELSECTOR;
+				canwrite = 1;
+				if (try_native(dk, labelsec, lp)) {
+					native = 1;
 					goto out;
 				}
 			} else if (e[4] != 0 && letter < MAXPARTITIONS) {
@@ -278,16 +293,23 @@ disk_readlabel(struct disk *dk)
 		}
 	} else if (!gpt) {
 		/* unpartitioned disk: label at sector 1, as on OpenBSD */
-		dk->dk_labelsec = LABELSECTOR;
-		dk->dk_canwrite = 1;
+		labelsec = LABELSECTOR;
+		canwrite = 1;
 		if (try_native(dk, LABELSECTOR, lp))
-			dk->dk_native = 1;
+			native = 1;
 	}
 out:
 	free(s0, M_TEMP, 512);
 	free(s1, M_TEMP, 512);
 	DL_SETPSIZE(&lp->d_partitions[RAW_PART], dk->dk_nsecs);
 	DL_SETPOFFSET(&lp->d_partitions[RAW_PART], 0);
+	mtx_enter(&dk->dk_mtx);
+	dk->dk_label = *lp;
+	dk->dk_native = native;
+	dk->dk_canwrite = canwrite;
+	dk->dk_labelsec = labelsec;
+	mtx_leave(&dk->dk_mtx);
+	free(lp, M_TEMP, sizeof(*lp));
 }
 
 static int
@@ -296,6 +318,7 @@ disk_writelabel(struct disk *dk, struct disklabel *nl)
 	char *b;
 	int err;
 
+	rw_assert_wrlock(&dk->dk_lblock);	/* keeps dk_labelsec stable */
 	if (!dk->dk_canwrite)
 		return EINVAL;	/* needs an OpenBSD partition (or no MBR/GPT) */
 	nl->d_magic = nl->d_magic2 = DISKMAGIC;
@@ -312,8 +335,10 @@ disk_writelabel(struct disk *dk, struct disklabel *nl)
 	}
 	free(b, M_TEMP, dk->dk_secsize);
 	if (err == 0) {
+		mtx_enter(&dk->dk_mtx);
 		dk->dk_label = *nl;
 		dk->dk_native = 1;
+		mtx_leave(&dk->dk_mtx);
 	}
 	return err;
 }
@@ -323,10 +348,14 @@ disk_attach(struct disk *dk)
 {
 	if (ndisks >= MAXDISKS)
 		return -1;
-	disks[ndisks] = dk;
+	mtx_init(&dk->dk_mtx, IPL_BIO);
+	rw_init(&dk->dk_lblock, "disklabel");
 	dk->dk_unit = ndisks;	/* one namespace across drivers, keeps minors simple */
-	ndisks++;
+	rw_enter_write(&dk->dk_lblock);
 	disk_readlabel(dk);
+	rw_exit_write(&dk->dk_lblock);
+	disks[ndisks] = dk;	/* visible to disk_lookup only once ready */
+	__atomic_store_n(&ndisks, ndisks + 1, __ATOMIC_RELEASE);
 	printf("%s%d: %llu MiB, %s label", dk->dk_name, dk->dk_unit,
 	    dk->dk_nsecs / 2048, dk->dk_native ? "native" : "spoofed");
 	for (int i = 0; i < MAXPARTITIONS; i++) {
@@ -359,14 +388,33 @@ disk_byname(const char *name, dev_t *devp)
 
 /* ---- device entry points ---- */
 
+/* Size of a partition in sectors, under the label mutex. */
+static uint64_t
+disk_psize(struct disk *dk, int part)
+{
+	uint64_t size;
+
+	mtx_enter(&dk->dk_mtx);
+	size = DL_GETPSIZE(&dk->dk_label.d_partitions[part]);
+	mtx_leave(&dk->dk_mtx);
+	return size;
+}
+
 /* Translate a partition-relative request; returns 0 if done (error/EOF). */
 static int
 disk_bounds(struct disk *dk, int part, struct buf *bp)
 {
-	struct partition *pp = &dk->dk_label.d_partitions[part];
-	uint64_t size = DL_GETPSIZE(pp), nsec = howmany(bp->b_bcount, 512);
+	uint64_t size = 0, off = 0, nsec = howmany(bp->b_bcount, 512);
 
-	if (part >= MAXPARTITIONS || size == 0) {
+	if (part < MAXPARTITIONS) {
+		struct partition *pp = &dk->dk_label.d_partitions[part];
+
+		mtx_enter(&dk->dk_mtx);
+		size = DL_GETPSIZE(pp);
+		off = DL_GETPOFFSET(pp);
+		mtx_leave(&dk->dk_mtx);
+	}
+	if (size == 0) {
 		bp->b_error = ENXIO;
 		goto bad;
 	}
@@ -379,7 +427,7 @@ disk_bounds(struct disk *dk, int part, struct buf *bp)
 		bp->b_error = EINVAL;
 		goto bad;
 	}
-	bp->b_rawblkno = bp->b_blkno + DL_GETPOFFSET(pp);
+	bp->b_rawblkno = bp->b_blkno + off;
 	return 1;
 bad:
 	BUF_SET(bp, B_ERROR);
@@ -422,8 +470,7 @@ disk_open(dev_t dev, int flags, struct proc *p)
 		return ENXIO;
 	if ((flags & FWRITE) && dk->dk_readonly)
 		return EROFS;
-	if (part != RAW_PART &&
-	    DL_GETPSIZE(&dk->dk_label.d_partitions[part]) == 0)
+	if (part != RAW_PART && disk_psize(dk, part) == 0)
 		return ENXIO;
 	return 0;
 }
@@ -457,10 +504,14 @@ disk_ioctl(dev_t dev, u_long cmd, void *data, int fflag, struct proc *p)
 	switch (cmd) {
 	case DIOCGDINFO:
 	case DIOCGPDINFO:
+		mtx_enter(&dk->dk_mtx);
 		*(struct disklabel *)data = dk->dk_label;
+		mtx_leave(&dk->dk_mtx);
 		return 0;
 	case DIOCRLDINFO:
+		rw_enter_write(&dk->dk_lblock);
 		disk_readlabel(dk);
+		rw_exit_write(&dk->dk_lblock);
 		disk_relabeled(dk);
 		return 0;
 	case DIOCSDINFO:
@@ -469,17 +520,25 @@ disk_ioctl(dev_t dev, u_long cmd, void *data, int fflag, struct proc *p)
 			return EBADF;
 		if ((err = suser(p)) != 0)
 			return err;
+		rw_enter_write(&dk->dk_lblock);
 		if (cmd == DIOCSDINFO) {
+			mtx_enter(&dk->dk_mtx);
 			dk->dk_label = *(struct disklabel *)data;
-			disk_relabeled(dk);
-			return 0;
-		}
-		err = disk_writelabel(dk, (struct disklabel *)data);
+			mtx_leave(&dk->dk_mtx);
+			err = 0;
+		} else
+			err = disk_writelabel(dk, (struct disklabel *)data);
+		rw_exit_write(&dk->dk_lblock);
 		disk_relabeled(dk);
 		return err;
 	}
-	if (dk->dk_ioctl)	/* wave1-emmc */
-		return dk->dk_ioctl(dk, cmd, data, fflag, p);
+	if (dk->dk_ioctl) {	/* wave1-emmc */
+		/* as a request: the driver's state is not shared with I/O */
+		disk_busy_enter(dk);
+		err = dk->dk_ioctl(dk, cmd, data, fflag, p);
+		disk_busy_exit(dk);
+		return err;
+	}
 	return ENOTTY;
 }
 
@@ -491,7 +550,7 @@ disk_size(dev_t dev)
 
 	if (dk == NULL || part >= MAXPARTITIONS)
 		return -1;
-	return DL_GETPSIZE(&dk->dk_label.d_partitions[part]);
+	return disk_psize(dk, part);
 }
 
 /* Raw access: chunked, uncached transfers straight to the driver. */
@@ -508,7 +567,7 @@ disk_rawio(dev_t dev, struct uio *uio, int rw)
 		return EINVAL;
 	if ((dk = disk_lookup(dev, &part)) == NULL || part >= MAXPARTITIONS)
 		return ENXIO;
-	psize = DL_GETPSIZE(&dk->dk_label.d_partitions[part]);
+	psize = disk_psize(dk, part);
 	/* small transfers (swap pages) must not need 64 KiB contiguous */
 	if ((size_t)uio->uio_resid < chunk)
 		chunk = roundup((size_t)uio->uio_resid, DEV_BSIZE);

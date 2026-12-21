@@ -24,6 +24,7 @@
 #include <sys/fcntl.h>
 #include <sys/tty.h>
 #include <sys/task.h>
+#include <sys/mutex.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 #include <machine/cpufunc.h>
@@ -111,6 +112,7 @@ struct viconsole_softc {
 	uint8_t		*sc_rx;
 	uint8_t		*sc_tx;
 	struct task	 sc_txtask;
+	struct mutex	 sc_txmtx;	/* sc_txq: txfill vs the interrupt */
 	unsigned long	 sc_overruns;
 };
 
@@ -233,15 +235,17 @@ viconsole_rx(struct viconsole_softc *sc)
 
 /* ---- transmit: drain t_outq into queue 1 ---- */
 
-/* flush what t_outq holds; runs with the giant lock (tty layer) */
+/* flush what t_outq holds; t_lock held */
 static void
 viconsole_txfill(struct viconsole_softc *sc)
 {
 	struct tty *tp = &sc->sc_tty;
 	int sent = 0;
 
+	KASSERT(srw_held_excl(&tp->t_lock));
 	if (tp->t_state & TS_STOPPED)
 		return;
+	mtx_enter(&sc->sc_txmtx);
 	while (sc->sc_txq.inflight < QSIZE &&
 	    ttyq_len(&tp->t_outq) > 0) {
 		struct vq *q = &sc->sc_txq;
@@ -269,15 +273,18 @@ viconsole_txfill(struct viconsole_softc *sc)
 		dsb_sy();
 		wr(sc, VIRTIO_QUEUE_NOTIFY, 1);
 	}
+	mtx_leave(&sc->sc_txmtx);
 	wakeup(&tp->t_outq);	/* room for writers */
 }
 
-/* queue-1 completions free transmit buffers */
-static void
+/* queue-1 completions free transmit buffers; 1: there is room */
+static int
 viconsole_txeof(struct viconsole_softc *sc)
 {
 	struct vq *q = &sc->sc_txq;
+	int room;
 
+	mtx_enter(&sc->sc_txmtx);
 	for (;;) {
 		dcache_inv_poc((vaddr_t)&q->used->idx, 8);
 		if (*(volatile uint16_t *)&q->used->idx == q->used_seen)
@@ -285,6 +292,9 @@ viconsole_txeof(struct viconsole_softc *sc)
 		q->used_seen++;
 		q->inflight--;
 	}
+	room = q->inflight < QSIZE;
+	mtx_leave(&sc->sc_txmtx);
+	return room;
 }
 
 static void
@@ -292,7 +302,9 @@ viconsole_txtask(void *arg)
 {
 	struct viconsole_softc *sc = arg;
 
+	srw_enter(&sc->sc_tty.t_lock);
 	viconsole_txfill(sc);
+	srw_exit(&sc->sc_tty.t_lock);
 }
 
 static void
@@ -325,8 +337,7 @@ viconsole_intr(void *arg, struct trapframe *tf)
 		wr(sc, VIRTIO_INT_ACK, st);
 		if (st & 1) {	/* used buffer: could be either queue */
 			viconsole_rx(sc);
-			viconsole_txeof(sc);
-			if (sc->sc_txq.inflight < QSIZE)
+			if (viconsole_txeof(sc))
 				task_add(systq, &sc->sc_txtask);
 		}
 	}
@@ -392,8 +403,7 @@ viconsole_write(dev_t dev, struct uio *uio, int ioflag)
 
 	if (sc == NULL)
 		return ENXIO;
-	err = ttwrite(&sc->sc_tty, uio, ioflag);
-	viconsole_txfill(sc);
+	err = ttwrite(&sc->sc_tty, uio, ioflag);	/* starts tx via t_start */
 	return err;
 }
 
@@ -504,6 +514,7 @@ viconsole_attach(struct device *self, struct fdt_attach_args *fa)
 	sc->sc_tty.t_start = viconsole_start;
 	sc->sc_tty.t_dev = makedev(CDEV_VCONS, unit);
 	task_set(&sc->sc_txtask, viconsole_txtask, sc);
+	mtx_init(&sc->sc_txmtx, IPL_TTY);
 
 	/* every receive buffer to the device */
 	for (int i = 0; i < QSIZE; i++)

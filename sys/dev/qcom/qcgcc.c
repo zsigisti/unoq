@@ -4,6 +4,7 @@
  * sources are left as firmware set them except the two USB RCGs.
  */
 #include <sys/systm.h>
+#include <sys/mutex.h>
 #include <machine/cpufunc.h>
 #include <machine/pmap.h>
 #include <dev/ofw/fdt.h>
@@ -206,11 +207,17 @@ gcc_map(void)
 	return 0;
 }
 
+/*
+ * The QUP serial engines (UARTs, i2c) share the branch vote register, and
+ * a UART reprograms its clock on a termios change: one at a time.
+ */
+static struct mutex qup_mtx = MUTEX_INITIALIZER(IPL_HIGH);
+
 /* Returns the SE clock rate chosen (a multiple of want if possible), 0 on error. */
 uint32_t
 qcgcc_qup_enable(int se, uint32_t want)
 {
-	uint32_t vote, cfg, best = 0;
+	uint32_t vote, cfg, best = 0, hz = 0;
 	int bi = -1;
 
 	if (se < 0 || se >= 6 || gcc_map())
@@ -233,6 +240,7 @@ qcgcc_qup_enable(int se, uint32_t want)
 		}
 
 	/* wrapper m/s AHB (6, 7), core (8), core_2x (9) and the SE clock */
+	mtx_enter(&qup_mtx);
 	vote = mmio_read32(gcc + GCC_APCS_CLOCK_BRANCH_ENA_VOTE_1);
 	vote |= (0xfU << 6) | (1U << qup_se[se].vote);
 	mmio_write32(gcc + GCC_APCS_CLOCK_BRANCH_ENA_VOTE_1, vote);
@@ -251,11 +259,11 @@ qcgcc_qup_enable(int se, uint32_t want)
 		cfg |= 2U << 12;		/* dual-edge M/N mode */
 	mmio_write32(gcc + r + 4, cfg);
 	mmio_write32(gcc + r, mmio_read32(gcc + r) | RCG_CMD_UPDATE);
-	if (wait_clear(gcc + r, RCG_CMD_UPDATE, "qup rcg update"))
-		return 0;
-	if (wait_clear(gcc + qup_se[se].cbcr, CBCR_OFF, "qup se clock"))
-		return 0;
-	return qup_ftbl[bi].hz;
+	if (!wait_clear(gcc + r, RCG_CMD_UPDATE, "qup rcg update") &&
+	    !wait_clear(gcc + qup_se[se].cbcr, CBCR_OFF, "qup se clock"))
+		hz = qup_ftbl[bi].hz;
+	mtx_leave(&qup_mtx);
+	return hz;
 }
 
 /*

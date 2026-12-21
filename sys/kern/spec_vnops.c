@@ -12,6 +12,7 @@
 #include <sys/file.h>
 #include <sys/event.h>
 #include <sys/timeout.h>
+#include <sys/rwlock.h>
 #include <machine/cpu.h>
 
 const struct cdevsw *cdevsw[NCDEV];
@@ -125,13 +126,20 @@ spec_poll(struct vnode *vp, int events, struct proc *p)
  * (ttys, ptys, the console, gpio, rtc …) needing its own filter.  A
  * device without d_poll is always ready, like OpenBSD's seltrue.
  */
-static struct klist	spec_pollklist;		/* zeroed: giant-locked */
-static struct timeout	spec_polltmo;
-static int		spec_polltmo_init;
+/*
+ * spec_poll_lock is the klist's lock and also covers the knotes' kn_data
+ * and kn_flags; it sleeps because d_poll takes a tty's t_lock.  Order:
+ * spec_poll_lock, then t_lock.
+ */
+static struct rwlock	spec_poll_lock = RWLOCK_INITIALIZER("specpoll");
+static struct klist	spec_pollklist;		/* cdev_init(): spec_poll_lock */
+static void		spec_polltick(void *);
+static struct timeout	spec_polltmo = TIMEOUT_INITIALIZER(spec_polltick, NULL);
 
 static void
 spec_polltick(void *arg)
 {
+	/* unlocked peek: an insert re-arms us if we miss it (not pending) */
 	if (klist_empty(&spec_pollklist))
 		return;
 	knote(&spec_pollklist, 0);
@@ -158,9 +166,32 @@ filt_specevent(struct knote *kn, long hint)
 	return (rev & (want | POLLHUP | POLLERR | POLLNVAL)) != 0;
 }
 
+static int
+filt_specmodify(struct kevent *kev, struct knote *kn)
+{
+	int active;
+
+	rw_enter_write(&spec_poll_lock);
+	active = knote_modify(kev, kn);
+	rw_exit_write(&spec_poll_lock);
+	return active;
+}
+
+static int
+filt_specprocess(struct knote *kn, struct kevent *kev)
+{
+	int active;
+
+	rw_enter_write(&spec_poll_lock);
+	active = knote_process(kn, kev);
+	rw_exit_write(&spec_poll_lock);
+	return active;
+}
+
 static const struct filterops spec_pollfiltops = {
-	.f_flags = FILTEROP_ISFD, .f_detach = filt_specdetach,
+	.f_flags = FILTEROP_ISFD | FILTEROP_MPSAFE, .f_detach = filt_specdetach,
 	.f_event = filt_specevent,
+	.f_modify = filt_specmodify, .f_process = filt_specprocess,
 };
 
 static int
@@ -175,9 +206,22 @@ filt_nodetach(struct knote *kn)
 {
 }
 
+static int
+filt_truemodify(struct kevent *kev, struct knote *kn)
+{
+	return knote_modify(kev, kn);	/* no state but the knote's own */
+}
+
+static int
+filt_trueprocess(struct knote *kn, struct kevent *kev)
+{
+	return knote_process(kn, kev);
+}
+
 static const struct filterops spec_truefiltops = {
-	.f_flags = FILTEROP_ISFD, .f_detach = filt_nodetach,
+	.f_flags = FILTEROP_ISFD | FILTEROP_MPSAFE, .f_detach = filt_nodetach,
 	.f_event = filt_spectrue,
+	.f_modify = filt_truemodify, .f_process = filt_trueprocess,
 };
 
 int
@@ -198,10 +242,6 @@ spec_kqfilter(struct vnode *vp, struct knote *kn)
 	}
 	kn->kn_fop = &spec_pollfiltops;
 	klist_insert(&spec_pollklist, kn);
-	if (!spec_polltmo_init) {
-		timeout_set(&spec_polltmo, spec_polltick, NULL);
-		spec_polltmo_init = 1;
-	}
 	if (!timeout_pending(&spec_polltmo))
 		timeout_add_msec(&spec_polltmo, 10);
 	return 0;
@@ -547,6 +587,7 @@ static const struct cdevsw rnd_sw = {
 void
 cdev_init(void)
 {
+	klist_init_rwlock(&spec_pollklist, &spec_poll_lock);
 	tty_init(constty, "console", cons_oproc);
 	constty->t_dev = makedev(CDEV_CONS, 0);
 	cdev_register(CDEV_CONS, &cons_sw);

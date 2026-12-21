@@ -35,6 +35,7 @@
 #include <sys/malloc.h>
 #include <sys/queue.h>
 #include <sys/vnode.h>
+#include <sys/rwlock.h>
 
 #include <dev/gpio/gpiovar.h>
 
@@ -45,8 +46,14 @@ struct gpio_softc {
 	gpio_pin_t			*sc_pins;	/* pins array */
 	int				 sc_npins;	/* number of pins */
 
-	int sc_opened;
+	int sc_opened;					/* atomic */
 	LIST_HEAD(, gpio_name) 	 	 sc_names;	/* named pins */
+	/*
+	 * One ioctl at a time: pin names, pin state/flags and the chip's
+	 * registers, and a GPIOPINBATCH runs as one unit (the MCU flasher
+	 * relies on that).  Sleeping: a batch copies in and out under it.
+	 */
+	struct rwlock			 sc_lock;
 };
 
 static struct gpio_softc *gpio_sc;
@@ -65,7 +72,8 @@ gpio_register(gpio_chipset_tag_t gc, gpio_pin_t *pins, int npins)
 	sc->sc_pins = pins;
 	sc->sc_npins = npins;
 	LIST_INIT(&sc->sc_names);
-	gpio_sc = sc;
+	rw_init(&sc->sc_lock, "gpio");
+	__atomic_store_n(&gpio_sc, sc, __ATOMIC_RELEASE);
 	printf("gpio0: %d pins\n", npins);
 }
 
@@ -78,7 +86,7 @@ gpioopen(dev_t dev, int flag, struct proc *p)
 		return (ENXIO);
 	/* unoq: several openers are fine (a flasher and gpioctl); the
 	 * OpenBSD exclusive open only guarded GPIOATTACH */
-	sc->sc_opened++;
+	__atomic_add_fetch(&sc->sc_opened, 1, __ATOMIC_RELAXED);
 	return (0);
 }
 
@@ -89,8 +97,7 @@ gpioclose(dev_t dev, int flag, struct proc *p)
 
 	if (sc == NULL)
 		return (ENXIO);
-	if (sc->sc_opened > 0)
-		sc->sc_opened--;
+	__atomic_sub_fetch(&sc->sc_opened, 1, __ATOMIC_RELAXED);
 	return (0);
 }
 
@@ -365,9 +372,15 @@ gpio_ioctl(struct gpio_softc *sc, u_long cmd, caddr_t data, int flag)
 static int
 gpioioctl(dev_t dev, u_long cmd, void *data, int flag, struct proc *p)
 {
-	if (gpio_sc == NULL)
+	struct gpio_softc *sc = __atomic_load_n(&gpio_sc, __ATOMIC_ACQUIRE);
+	int error;
+
+	if (sc == NULL)
 		return (ENXIO);
-	return (gpio_ioctl(gpio_sc, cmd, data, flag));
+	rw_enter_write(&sc->sc_lock);
+	error = gpio_ioctl(sc, cmd, data, flag);
+	rw_exit_write(&sc->sc_lock);
+	return (error);
 }
 
 static const struct cdevsw gpio_cdevsw = {

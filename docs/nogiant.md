@@ -176,10 +176,26 @@ hour of mixed load, `fsck` of root and /home.
   93a0814, so QEMU, not this work.  Don't run swaptest on `/swapfile`
   with -m 512M: root is a tmpfs ramdisk, so filling it runs the guest out
   of RAM (processes then die with SIGSEGV, not ENOSPC).
-- **Step 7, drivers (just started, uncommitted)**: vioblk has a softc
-  rwlock around its one-request ring.  Next: a per-disk label rwlock in
-  `subr_disk.c` (disk_bounds/open/size vs DIOC*DINFO/readlabel), then
-  sdhc, qcuart, viconsole, dwc3/ecm, qci2c, gpio, rtc, virng, the qcom
-  clock/power drivers; then step 8 (taskq/softclock/syncer/init still
-  take the giant lock, ktrace, kern_event fallbacks, uvm_swap, uvm_map
-  shm/vnode paths) and step 9.
+- **Step 7, drivers**: the disk layer serializes a driver's `dk_ioctl`
+  with its I/O, as it already did strategy calls (`disk_busy_enter`), so
+  drivers need no request locks of their own (vioblk's was dropped).  The
+  label and its flags are read and replaced whole under a per-disk spin
+  mutex `dk_mtx` (bounds checks run anywhere), relabels (read/set/write)
+  are serialized by `dk_lblock`, and a disk is visible to `disk_lookup`
+  only once its label is read.  Device kqueue: the poll list has its own
+  rwlock `spec_poll_lock` (before `t_lock`), its filters are MP-safe, and
+  the timeout is set up statically.  qcuart and viconsole fill their
+  transmitters under `t_lock` (their tx tasks took no lock, and write()
+  refilled outside it); viconsole's tx ring has `sc_txmtx` against its
+  interrupt.  gpio: `sc_lock` per controller around ioctls (a
+  GPIOPINBATCH stays one unit).  SPMI: `spmi_mtx` per transfer.  qcgcc:
+  `qup_mtx` for the QUP clock vote register.  The syncer runs without the
+  giant lock.  Checked and left alone: sdhc (its ioctl now goes through
+  the disk layer), dwc3 (`sc->lock`, console via `prf_lock`), qci2c (one
+  user after attach), virng, pf (`pfioctl_rw`), the qcom clock/power/SMMU
+  drivers (attach, clock interrupt, or per controller).
+  New `tests/kq/devkqtest` (pty readiness/latency/EOF, 4 processes
+  churning knotes).  QEMU, witness, 512 MiB: disklabel ioctls racing raw
+  reads and FFS writes; 4 writers on a virtio console (all 800 lines
+  arrive); devkqtest; the full regression set: pass, fsck clean.
+  Board-only, untested: qcuart, gpio, SPMI RTC, qcgcc.

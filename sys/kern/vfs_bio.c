@@ -524,7 +524,7 @@ bufsync(void)
 static void
 syncer(void *arg)
 {
-	KERNEL_LOCK();	/* bwrite reaches drivers: still giant (step 7) */
+	/* bwrite: bcache_mtx, then the disk layer's own locks */
 	for (;;) {
 		static int chan;
 		tsleep(&chan, 0, "syncer", 5 * hz);
