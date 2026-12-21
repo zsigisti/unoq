@@ -339,14 +339,18 @@ uvm_swap_in(struct vmspace *vm, vaddr_t va, struct vm_map_entry *e,
 		printf("swap: read of slot %u failed (%d)\n", slot, err);
 		return EIO;
 	}
+	/* other threads may have read it back too: the first one maps */
+	spin_lock(&vm->vm_pmap->pm_lock);
 	pte = pmap_pte_raw(vm->vm_pmap, va);
-	if (pte == NULL || *pte != marker) {
+	if (vm->vm_gen != gen || pte == NULL || *pte != marker) {
+		spin_unlock(&vm->vm_pmap->pm_lock);
 		uvm_page_free_pa(npa);
 		return 0;
 	}
 	*pte = 0;		/* pmap_enter counts it resident again */
 	pmap_enter(vm->vm_pmap, va, npa, e->e_prot, 0);
 	vm->vm_rss++;
+	spin_unlock(&vm->vm_pmap->pm_lock);
 	uvm_swap_free(slot);
 	swap_pageins++;
 	return 0;

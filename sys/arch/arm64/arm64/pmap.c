@@ -276,6 +276,47 @@ pmap_l3_table(pmap_t pm, vaddr_t va, int create)
 	return pte_walk(pm->pm_l1, va & ~(vaddr_t)L2_OFFSET, create);
 }
 
+/*
+ * Make sure the tables down to va's L3 table exist, for a caller that
+ * holds the address-space lock shared and will change the PTE under
+ * pm_lock (where pte_walk must not allocate: that may sleep).  The page
+ * for a missing level is allocated with no lock held and installed
+ * under pm_lock unless another fault installed one first.  Tables are
+ * only freed by pmap_destroy, so they stay once present.
+ */
+void
+pmap_prepare(pmap_t pm, vaddr_t va)
+{
+	for (;;) {
+		uint64_t *l1 = pm->pm_l1, *slot;
+		unsigned i1 = (va >> L1_SHIFT) & Ln_ADDR_MASK;
+		unsigned i2 = (va >> L2_SHIFT) & Ln_ADDR_MASK;
+
+		if ((__atomic_load_n(&l1[i1], __ATOMIC_ACQUIRE) &
+		    ATTR_DESCR_MASK) != L1_TABLE)
+			slot = &l1[i1];
+		else {
+			uint64_t *l2 = pa2va(l1[i1] & ATTR_ADDR_MASK);
+			if ((__atomic_load_n(&l2[i2], __ATOMIC_ACQUIRE) &
+			    ATTR_DESCR_MASK) == L2_TABLE)
+				return;
+			slot = &l2[i2];
+		}
+		paddr_t npa = pmap_steal_page();	/* may sleep */
+		int used = 0;
+
+		spin_lock(&pm->pm_lock);
+		if (*slot == 0) {
+			dsb_ish();	/* the zeroed table before the link */
+			__atomic_store_n(slot, npa | L1_TABLE, __ATOMIC_RELEASE);
+			used = 1;
+		}
+		spin_unlock(&pm->pm_lock);
+		if (!used)
+			uvm_page_free_pa(npa);
+	}
+}
+
 /* Store a swap marker for va (fork hands the child a share of a slot). */
 void
 pmap_set_swap(pmap_t pm, vaddr_t va, uint64_t marker)

@@ -41,19 +41,30 @@ struct vm_map_entry {
 
 /*
  * The address-space lock: map entries, page tables (PTEs, pm_resident)
- * and vm_rss of one vmspace.  Sleepable and recursive per thread, so a
- * holder may allocate (and sleep) and uvm_map may call uvm_unmap.  It is
- * independent of the giant lock; the order is giant -> vmspace lock
- * (taking the giant lock while holding it is allowed too, because a
- * giant-lock holder never spins on it: it sleeps, which releases the
- * giant lock).  Page faults take only this lock, plus the giant lock for
- * file and swap I/O.
+ * and vm_rss of one vmspace.  A sleepable reader/writer lock.
+ *
+ * Exclusive (vm_lock): map changes (mmap, munmap, mprotect, brk, fork's
+ * copy, exit, the pagedaemon's scan).  Recursive for its owner, so a
+ * holder may allocate (and sleep) and uvm_map may call uvm_unmap.
+ *
+ * Shared (vm_lock_shared): page faults.  Several threads of a process
+ * fault at once; they change PTEs only under the pmap's pm_lock, and
+ * revalidate with vm_gen and the PTE after anything that slept.  Each
+ * thread records its shared holds (p_vmrd), so a nested shared take (a
+ * fault inside copyin under a held lock) never waits behind a queued
+ * writer, and an exclusive owner taking it shared just nests.  Asking
+ * for it exclusive while holding it shared is a bug (it would deadlock).
+ *
+ * Order: giant -> vmspace lock.  Faults take the giant lock too only for
+ * file and swap I/O (the VFS still runs under it).
  */
 struct vmlock {
 	struct spinlock	 vl_spin;
-	struct proc	*vl_owner;
-	int		 vl_depth;
-	int		 vl_waiters;
+	struct proc	*vl_owner;	/* exclusive holder */
+	int		 vl_depth;	/* its recursion */
+	int		 vl_readers;	/* threads holding it shared */
+	int		 vl_waiters;	/* sleeping for shared */
+	int		 vl_wwaiting;	/* sleeping for exclusive */
 };
 
 struct vmspace {
@@ -71,6 +82,8 @@ struct vmspace {
 };
 
 void		 vm_lock(struct vmspace *);
+void		 vm_lock_shared(struct vmspace *);
+int		 vm_lock_depth(struct vmspace *);
 int		 vm_trylock(struct vmspace *);
 void		 vm_unlock(struct vmspace *);
 int		 vm_lock_release_all(struct vmspace *);

@@ -3,6 +3,7 @@
 #include <sys/param.h>
 #include <machine/pte.h>
 #include <machine/bootinfo.h>
+#include <sys/lock.h>
 
 struct pmap {
 	paddr_t		pm_l1pa;	/* root table (TTBR0) */
@@ -11,6 +12,13 @@ struct pmap {
 	uint32_t	pm_asid_gen;
 	int		pm_refs;
 	size_t		pm_resident;
+	/*
+	 * PTE changes made under a shared address-space lock (concurrent
+	 * faults of one process).  Exclusive holders of the address-space
+	 * lock may skip it: nobody else is inside.  Never sleeps; build the
+	 * tables first with pmap_prepare().
+	 */
+	struct spinlock	pm_lock;
 };
 typedef struct pmap *pmap_t;
 
@@ -22,6 +30,7 @@ typedef struct pmap *pmap_t;
 
 void	pmap_bootstrap(struct bootinfo *);
 uint64_t *pmap_l3_table(pmap_t, vaddr_t, int);
+void	pmap_prepare(pmap_t, vaddr_t);
 paddr_t	pmap_steal_page(void);		/* before the page allocator */
 vaddr_t	pmap_mapdev(paddr_t, size_t);
 vaddr_t	pmap_mapdev_attr(paddr_t, size_t, int);
