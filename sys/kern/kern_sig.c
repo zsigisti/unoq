@@ -63,6 +63,7 @@ execsigs(struct proc *p)
 	struct process *pr = p->p_p;
 	struct sigacts *ps = pr->ps_sigacts;
 
+	mtx_enter(&pr->ps_mtx);
 	for (int i = 1; i < NSIG; i++) {
 		if (ps->ps_sigcatch & sigmask(i)) {
 			ps->ps_sigcatch &= ~sigmask(i);
@@ -82,6 +83,7 @@ execsigs(struct proc *p)
 	ps->ps_flags &= ~SAS_NOCLDWAIT;
 	if (ps->ps_sigact[SIGCHLD].sa_handler == SIG_IGN)
 		ps->ps_sigact[SIGCHLD].sa_handler = SIG_DFL;
+	mtx_leave(&pr->ps_mtx);
 	p->p_sigstk.ss_flags = SS_DISABLE;
 	p->p_sigstk.ss_size = 0;
 	p->p_sigstk.ss_sp = NULL;
@@ -94,11 +96,13 @@ sigpending_of(struct proc *p)
 	return p->p_siglist | p->p_p->ps_siglist;
 }
 
+/* ps_mtx held */
 static void
 sigclear_all(struct process *pr, sigset_t mask)
 {
 	struct proc *q;
 
+	MUTEX_ASSERT_LOCKED(&pr->ps_mtx);
 	pr->ps_siglist &= ~mask;
 	TAILQ_FOREACH(q, &pr->ps_threads, p_thr_link)
 		q->p_siglist &= ~mask;
@@ -109,6 +113,7 @@ sigclear_all(struct process *pr, sigset_t mask)
  * sigwait, else the hint (the sender, when it signals its own process),
  * else any thread not blocking it.  NULL: all block it.
  */
+/* ps_mtx held */
 static struct proc *
 sig_target(struct process *pr, struct proc *hint, int sig)
 {
@@ -135,19 +140,23 @@ static void sigtake(struct proc *, int, siginfo_t *);
 void
 process_resume(struct process *pr)
 {
+	mtx_enter(&pr->ps_mtx);
 	process_continue(pr);
+	mtx_leave(&pr->ps_mtx);
 }
 
+/* ps_mtx held */
 static void
 process_continue(struct process *pr)
 {
 	struct proc *q;
 
-	pr->ps_flags &= ~PS_STOPPED;
+	MUTEX_ASSERT_LOCKED(&pr->ps_mtx);
+	PSFLAG_CLR(pr, PS_STOPPED);
 	spin_lock(&sched_lock);
 	TAILQ_FOREACH(q, &pr->ps_threads, p_thr_link)
 		if (q->p_flag & P_SUSPSIG) {
-			q->p_flag &= ~P_SUSPSIG;
+			PFLAG_CLR(q, P_SUSPSIG);
 			if (q->p_stat == SSTOP)
 				setrunnable_locked(q);
 		}
@@ -158,6 +167,11 @@ process_continue(struct process *pr)
  * Post sig to process pr.  type STHREAD: to thread p itself (thrkill,
  * faults); SPROCESS: to a thread chosen by sig_target, p (may be NULL)
  * being the preferred one.
+ *
+ * Takes proctree_mtx (unless the caller holds it: pgsignal, kill) for
+ * the group's job-control state and the parent, then pr's ps_mtx.  The
+ * caller keeps pr alive: it is its own process, or it holds proctree_mtx
+ * or a process_hold.  Never sleeps.
  */
 static void
 ptsignal_info(struct process *pr, struct proc *p, int sig, siginfo_t *si,
@@ -165,7 +179,7 @@ ptsignal_info(struct process *pr, struct proc *p, int sig, siginfo_t *si,
 {
 	struct sigacts *ps = pr->ps_sigacts;
 	struct proc *q;
-	int prop;
+	int prop, tree, notify = 0;
 	sigset_t mask;
 	siginfo_t *sip;
 
@@ -173,13 +187,19 @@ ptsignal_info(struct process *pr, struct proc *p, int sig, siginfo_t *si,
 		return;
 	if (pr->ps_flags & (PS_ZOMBIE | PS_SYSTEM | PS_EXITING))
 		return;
-	if (type == STHREAD && (p == NULL || p->p_p != pr ||
-	    (p->p_flag & P_WEXIT)))
-		return;
 	/* EVFILT_SIGNAL sees every signal, ignored ones too (as OpenBSD) */
-	knote(&pr->ps_klist, NOTE_SIGNAL | sig);
+	knote(&pr->ps_klist, NOTE_SIGNAL | sig);	/* takes ps_mtx itself */
 	prop = sigprop[sig];
 	mask = sigmask(sig);
+
+	if ((tree = !mtx_owned(&proctree_mtx)))
+		PROCTREE_LOCK();
+	mtx_enter(&pr->ps_mtx);
+	if (pr->ps_flags & (PS_ZOMBIE | PS_SYSTEM | PS_EXITING))
+		goto out;
+	if (type == STHREAD && (p == NULL || p->p_p != pr ||
+	    (p->p_flag & P_WEXIT)))
+		goto out;
 
 	if (prop & SA_CONT)
 		sigclear_all(pr, STOPSIGMASK);
@@ -189,24 +209,22 @@ ptsignal_info(struct process *pr, struct proc *p, int sig, siginfo_t *si,
 		if ((prop & SA_TTYSTOP) && pr->ps_pgrp &&
 		    pr->ps_pgrp->pg_jobc == 0 &&
 		    ps->ps_sigact[sig].sa_handler == SIG_DFL)
-			return;
+			goto out;
 	}
 	if ((ps->ps_sigignore & mask) && !(prop & SA_CONT))
-		return;
+		goto out;
 
 	if (prop & SA_CONT) {
 		if (pr->ps_flags & PS_STOPPED) {
-			pr->ps_flags |= PS_CONTINUED;
+			PSFLAG_SET(pr, PS_CONTINUED);
 			process_continue(pr);
 			/* job-control shells learn about it via WCONTINUED */
-			if (!(pr->ps_pptr->ps_sigacts->ps_flags & SAS_NOCLDSTOP))
-				prsignal(pr->ps_pptr, SIGCHLD);
-			wakeup(pr->ps_pptr);
+			notify = 1;
 		}
 		/* default SIGCONT: continuing was all there was to do */
 		if ((ps->ps_sigignore & mask) ||
 		    ps->ps_sigact[sig].sa_handler == SIG_DFL)
-			return;
+			goto out;
 	}
 	if (sig == SIGKILL && (pr->ps_flags & PS_STOPPED))
 		process_continue(pr);
@@ -227,7 +245,7 @@ ptsignal_info(struct process *pr, struct proc *p, int sig, siginfo_t *si,
 		sip->si_code = SI_USER;
 	}
 	if (q == NULL)
-		return;
+		goto out;
 	if (q->p_sigdivert & mask)
 		wakeup(&q->p_sigdivert);
 
@@ -238,6 +256,17 @@ ptsignal_info(struct process *pr, struct proc *p, int sig, siginfo_t *si,
 	else if (q->p_stat == SONPROC && q != curproc)
 		sched_kick(q);		/* it checks at userret */
 	spin_unlock(&sched_lock);
+out:
+	mtx_leave(&pr->ps_mtx);
+	if (notify) {
+		struct process *pp = pr->ps_pptr;
+
+		if (!(pp->ps_sigacts->ps_flags & SAS_NOCLDSTOP))
+			prsignal(pp, SIGCHLD);
+		wakeup(pp);
+	}
+	if (tree)
+		PROCTREE_UNLOCK();
 }
 
 void
@@ -280,13 +309,13 @@ thread_stop_self(struct proc *p)
 		return;
 	}
 	/* stopped before the giant lock goes, as in tsleep: no lost SIGCONT */
-	p->p_flag |= P_SUSPSIG | P_WASSTOPPED;
+	PFLAG_SET(p, P_SUSPSIG | P_WASSTOPPED);
 	p->p_stat = SSTOP;
 	depth = kernel_lock_release_all();
 	mi_switch();
 	spin_unlock(&sched_lock);
 	kernel_lock_reacquire(depth);
-	p->p_flag &= ~P_SUSPSIG;
+	PFLAG_CLR(p, P_SUSPSIG);
 }
 
 /* Job-control stop of the whole process, by thread p taking signal sig. */
@@ -296,12 +325,11 @@ proc_stop(struct proc *p, int sig)
 	struct process *pr = p->p_p;
 	struct proc *q;
 
+	PROCTREE_LOCK();
+	mtx_enter(&pr->ps_mtx);
 	pr->ps_xstat = sig;
-	pr->ps_flags |= PS_STOPPED;
-	pr->ps_flags &= ~(PS_WAITED | PS_CONTINUED);
-	if (!(pr->ps_pptr->ps_sigacts->ps_flags & SAS_NOCLDSTOP))
-		prsignal(pr->ps_pptr, SIGCHLD);
-	wakeup(pr->ps_pptr);
+	PSFLAG_SET(pr, PS_STOPPED);
+	PSFLAG_CLR(pr, (PS_WAITED | PS_CONTINUED));
 	spin_lock(&sched_lock);
 	TAILQ_FOREACH(q, &pr->ps_threads, p_thr_link) {
 		if (q == p)
@@ -309,11 +337,16 @@ proc_stop(struct proc *p, int sig)
 		if (q->p_stat == SSLEEP && (q->p_flag & P_SINTR)) {
 			/* stays on the sleep queue: no wakeup is lost */
 			q->p_stat = SSTOP;
-			q->p_flag |= P_SUSPSIG;
+			PFLAG_SET(q, P_SUSPSIG);
 		} else if (q->p_stat == SONPROC)
 			sched_kick(q);
 	}
 	spin_unlock(&sched_lock);
+	mtx_leave(&pr->ps_mtx);
+	if (!(pr->ps_pptr->ps_sigacts->ps_flags & SAS_NOCLDSTOP))
+		prsignal(pr->ps_pptr, SIGCHLD);
+	wakeup(pr->ps_pptr);
+	PROCTREE_UNLOCK();
 	thread_stop_self(p);
 }
 
@@ -341,11 +374,19 @@ cursig(struct proc *p)
 		int sig, prop;
 
 		proc_stop_check(p);
+		/* nothing to act on: no locks (sleeps check this a lot) */
+		if (!(sigpending_of(p) & ~p->p_sigmask))
+			return 0;
+		PROCTREE_LOCK();	/* pg_jobc */
+		mtx_enter(&pr->ps_mtx);
 		pend = sigpending_of(p) & ~p->p_sigmask;
 		if (pr->ps_flags & PS_PPWAIT)
 			pend &= ~STOPSIGMASK;
-		if (pend == 0)
+		if (pend == 0) {
+			mtx_leave(&pr->ps_mtx);
+			PROCTREE_UNLOCK();
 			return 0;
+		}
 		sig = __builtin_ffs(pend);
 		prop = sigprop[sig];
 
@@ -363,18 +404,26 @@ cursig(struct proc *p)
 				siginfo_t si;
 				sigtake(p, sig, &si);
 				pr->ps_ptsig = sig;
+				mtx_leave(&pr->ps_mtx);
+				PROCTREE_UNLOCK();
 				proc_stop(p, sig);
+				mtx_enter(&pr->ps_mtx);
 				if (!(pr->ps_flags & PS_TRACED) &&
-				    pr->ps_ptsig == 0)
+				    pr->ps_ptsig == 0) {
+					mtx_leave(&pr->ps_mtx);
 					continue;	/* detached, dropped */
+				}
 				sig = pr->ps_ptsig;
 				pr->ps_ptsig = 0;
-				if (sig == 0)
+				if (sig == 0) {
+					mtx_leave(&pr->ps_mtx);
 					continue;
+				}
 				p->p_siglist |= sigmask(sig);
 				p->p_si[sig] = si;
 				p->p_si[sig].si_signo = sig;
 				p->p_ptpass = sig;
+				mtx_leave(&pr->ps_mtx);
 				continue;
 			}
 		}
@@ -382,29 +431,41 @@ cursig(struct proc *p)
 		if (ps->ps_sigignore & sigmask(sig)) {
 			p->p_siglist &= ~sigmask(sig);
 			pr->ps_siglist &= ~sigmask(sig);
+			mtx_leave(&pr->ps_mtx);
+			PROCTREE_UNLOCK();
 			continue;
 		}
 		if (ps->ps_sigact[sig].sa_handler == SIG_DFL) {
 			if (pr->ps_pid <= 1 && sig != SIGKILL) {
 				p->p_siglist &= ~sigmask(sig);	/* init */
 				pr->ps_siglist &= ~sigmask(sig);
+				mtx_leave(&pr->ps_mtx);
+				PROCTREE_UNLOCK();
 				continue;
 			}
 			if (prop & SA_STOP) {
+				int orphan;
+
 				p->p_siglist &= ~sigmask(sig);
 				pr->ps_siglist &= ~sigmask(sig);
-				if ((prop & SA_TTYSTOP) && pr->ps_pgrp &&
-				    pr->ps_pgrp->pg_jobc == 0)
-					continue;
-				proc_stop(p, sig);
+				orphan = (prop & SA_TTYSTOP) && pr->ps_pgrp &&
+				    pr->ps_pgrp->pg_jobc == 0;
+				mtx_leave(&pr->ps_mtx);
+				PROCTREE_UNLOCK();
+				if (!orphan)
+					proc_stop(p, sig);
 				continue;
 			}
 			if (prop & SA_IGNORE) {
 				p->p_siglist &= ~sigmask(sig);
 				pr->ps_siglist &= ~sigmask(sig);
+				mtx_leave(&pr->ps_mtx);
+				PROCTREE_UNLOCK();
 				continue;
 			}
 		}
+		mtx_leave(&pr->ps_mtx);
+		PROCTREE_UNLOCK();
 		return sig;
 	}
 }
@@ -427,23 +488,24 @@ sleep_signal_check(struct proc *p)
 
 	if ((err = single_thread_check(p, 1)) != 0)
 		return err;
-	p->p_flag &= ~P_WASSTOPPED;
+	PFLAG_CLR(p, P_WASSTOPPED);
 	if ((sig = cursig(p)) != 0)
 		return (p->p_p->ps_sigacts->ps_sigact[sig].sa_flags &
 		    SA_RESTART) ? ERESTART : EINTR;
 	if (p->p_flag & P_WASSTOPPED) {
-		p->p_flag &= ~P_WASSTOPPED;
+		PFLAG_CLR(p, P_WASSTOPPED);
 		return ERESTART;
 	}
 	return single_thread_check(p, 1);
 }
 
-/* Take pending sig off p (or its process), returning its info. */
+/* Take pending sig off p (or its process), returning its info.  ps_mtx held. */
 static void
 sigtake(struct proc *p, int sig, siginfo_t *si)
 {
 	struct process *pr = p->p_p;
 
+	MUTEX_ASSERT_LOCKED(&pr->ps_mtx);
 	if (p->p_siglist & sigmask(sig)) {
 		*si = p->p_si[sig];
 		p->p_siglist &= ~sigmask(sig);
@@ -456,24 +518,31 @@ sigtake(struct proc *p, int sig, siginfo_t *si)
 void
 postsig(struct proc *p, int sig)
 {
-	struct sigacts *ps = p->p_p->ps_sigacts;
-	struct sigaction *sa = &ps->ps_sigact[sig];
+	struct process *pr = p->p_p;
+	struct sigacts *ps = pr->ps_sigacts;
+	struct sigaction *sa = &ps->ps_sigact[sig], act;
 	siginfo_t si;
 	sigset_t returnmask;
+	int info;
 
+	/* the action as it is now; sendsig's copyout runs with no lock */
+	mtx_enter(&pr->ps_mtx);
 	sigtake(p, sig, &si);
-	if (sa->sa_handler == SIG_DFL)
+	act = *sa;
+	info = (ps->ps_siginfo & sigmask(sig)) != 0;
+	mtx_leave(&pr->ps_mtx);
+	if (act.sa_handler == SIG_DFL)
 		sigexit(p, sig);
 	if (p->p_flag & P_SIGSUSPEND) {
 		returnmask = p->p_oldmask;
-		p->p_flag &= ~P_SIGSUSPEND;
+		PFLAG_CLR(p, P_SIGSUSPEND);
 	} else
 		returnmask = p->p_sigmask;
 	if (KTRPOINT(p, KTR_PSIG))
-		ktrpsig(p, sig, sa->sa_handler, returnmask, si.si_code, &si);
-	sendsig(p, sig, returnmask, (ps->ps_siginfo & sigmask(sig)) ? &si :
-	    NULL);
-	p->p_sigmask |= sa->sa_mask & ~CANTMASK;
+		ktrpsig(p, sig, act.sa_handler, returnmask, si.si_code, &si);
+	sendsig(p, sig, returnmask, info ? &si : NULL);
+	mtx_enter(&pr->ps_mtx);
+	p->p_sigmask |= act.sa_mask & ~CANTMASK;
 	if (!(ps->ps_signodefer & sigmask(sig)))
 		p->p_sigmask |= sigmask(sig);
 	if (ps->ps_sigreset & sigmask(sig)) {
@@ -482,6 +551,7 @@ postsig(struct proc *p, int sig)
 		if (sig != SIGCONT && (sigprop[sig] & SA_IGNORE))
 			ps->ps_sigignore |= sigmask(sig);
 	}
+	mtx_leave(&pr->ps_mtx);
 }
 
 void
@@ -513,7 +583,7 @@ trapsignal_fault(struct trapframe *tf, int sig, int code)
 	si.si_signo = sig;
 	si.si_code = code;
 	si.si_addr = (void *)tf->tf_far;
-	KERNEL_LOCK();
+	mtx_enter(&p->p_p->ps_mtx);
 	if ((p->p_sigmask & sigmask(sig)) ||
 	    (ps->ps_sigignore & sigmask(sig)) ||
 	    ps->ps_sigact[sig].sa_handler == SIG_DFL) {
@@ -522,8 +592,8 @@ trapsignal_fault(struct trapframe *tf, int sig, int code)
 		ps->ps_sigignore &= ~sigmask(sig);
 		ps->ps_sigact[sig].sa_handler = SIG_DFL;
 	}
+	mtx_leave(&p->p_p->ps_mtx);
 	ptsignal_info(p->p_p, p, sig, &si, STHREAD);
-	KERNEL_UNLOCK();
 }
 
 /*
@@ -540,13 +610,11 @@ userret(struct trapframe *tf)
 	sched_userret(p);	/* wake-up boost ends; preemption */
 	if (pr->ps_single != NULL || (pr->ps_flags & PS_STOPPED) ||
 	    (sigpending_of(p) & ~p->p_sigmask)) {
-		KERNEL_LOCK();
 		do {
 			single_thread_check(p, 0);
 			while ((sig = cursig(p)) != 0)
 				postsig(p, sig);
 		} while (pr->ps_single != NULL && pr->ps_single != p);
-		KERNEL_UNLOCK();
 	}
 	/*
 	 * ptrace PT_STEP: MDSCR_EL1.SS arms the step for the eret, but must
@@ -582,6 +650,10 @@ setsigaction(struct proc *p, int sig, const struct sigaction *nsa,
 	if (sig <= 0 || sig >= NSIG)
 		return EINVAL;
 	bit = sigmask(sig);
+	if (nsa != NULL && (sig == SIGKILL || sig == SIGSTOP) &&
+	    nsa->sa_handler != SIG_DFL)
+		return EINVAL;
+	mtx_enter(&p->p_p->ps_mtx);
 	if (osa) {
 		sa = ps->ps_sigact[sig];
 		sa.sa_flags = 0;
@@ -602,11 +674,11 @@ setsigaction(struct proc *p, int sig, const struct sigaction *nsa,
 		}
 		*osa = sa;
 	}
-	if (nsa == NULL)
+	if (nsa == NULL) {
+		mtx_leave(&p->p_p->ps_mtx);
 		return 0;
+	}
 	sa = *nsa;
-	if ((sig == SIGKILL || sig == SIGSTOP) && sa.sa_handler != SIG_DFL)
-		return EINVAL;
 
 	ps->ps_sigact[sig].sa_handler = sa.sa_handler;
 	ps->ps_sigact[sig].sa_mask = sa.sa_mask & ~CANTMASK;
@@ -640,6 +712,7 @@ setsigaction(struct proc *p, int sig, const struct sigaction *nsa,
 		else
 			ps->ps_sigcatch |= bit;
 	}
+	mtx_leave(&p->p_p->ps_mtx);
 	return 0;
 }
 
@@ -670,20 +743,18 @@ sys_sigprocmask(struct proc *p, uint64_t *args, register_t *retval)
 	int how = (int)args[0];
 	sigset_t mask = (sigset_t)args[1] & ~CANTMASK;
 
-	retval[0] = p->p_sigmask;
-	switch (how) {
-	case SIG_BLOCK:
-		p->p_sigmask |= mask;
-		break;
-	case SIG_UNBLOCK:
-		p->p_sigmask &= ~mask;
-		break;
-	case SIG_SETMASK:
-		p->p_sigmask = mask;
-		break;
-	default:
+	if (how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK)
 		return EINVAL;
-	}
+	/* senders read it under ps_mtx to pick a thread */
+	mtx_enter(&p->p_p->ps_mtx);
+	retval[0] = p->p_sigmask;
+	if (how == SIG_BLOCK)
+		p->p_sigmask |= mask;
+	else if (how == SIG_UNBLOCK)
+		p->p_sigmask &= ~mask;
+	else
+		p->p_sigmask = mask;
+	mtx_leave(&p->p_p->ps_mtx);
 	return 0;
 }
 
@@ -699,9 +770,11 @@ sys_sigsuspend(struct proc *p, uint64_t *args, register_t *retval)
 {
 	int err;
 
+	mtx_enter(&p->p_p->ps_mtx);
 	p->p_oldmask = p->p_sigmask;
-	p->p_flag |= P_SIGSUSPEND;
+	PFLAG_SET(p, P_SIGSUSPEND);
 	p->p_sigmask = (sigset_t)args[0] & ~CANTMASK;
+	mtx_leave(&p->p_p->ps_mtx);
 	for (;;) {
 		err = tsleep(&p->p_oldmask, PCATCH, "pause", 0);
 		if (err == 0)
@@ -712,11 +785,13 @@ sys_sigsuspend(struct proc *p, uint64_t *args, register_t *retval)
 			continue;
 		break;
 	}
+	mtx_enter(&p->p_p->ps_mtx);
 	if (!(sigpending_of(p) & ~p->p_sigmask)) {
 		/* nothing to deliver (single-threading): undo the mask now */
 		p->p_sigmask = p->p_oldmask;
-		p->p_flag &= ~P_SIGSUSPEND;
+		PFLAG_CLR(p, P_SIGSUSPEND);
 	}
+	mtx_leave(&p->p_p->ps_mtx);
 	/* otherwise postsig restores p_oldmask through the signal frame */
 	return EINTR;
 }
@@ -744,16 +819,23 @@ sys_sigaltstack(struct proc *p, uint64_t *args, register_t *retval)
 	return 0;
 }
 
+/* proctree_mtx held (the sessions) */
 static int
 cansignal(struct proc *p, struct process *qr, int sig)
 {
-	struct ucred *a = p->p_ucred, *b = qr->ps_ucred;
+	struct ucred *a = p->p_ucred, *b;
 	struct process *pr = p->p_p;
+	int ok;
 
+	PROCTREE_ASSERT();
 	if (a->cr_uid == 0)
 		return 1;
-	if (a->cr_ruid == b->cr_ruid || a->cr_uid == b->cr_ruid ||
-	    a->cr_ruid == b->cr_svuid || a->cr_uid == b->cr_svuid)
+	mtx_enter(&qr->ps_mtx);		/* setuid replaces ps_ucred */
+	b = qr->ps_ucred;
+	ok = a->cr_ruid == b->cr_ruid || a->cr_uid == b->cr_ruid ||
+	    a->cr_ruid == b->cr_svuid || a->cr_uid == b->cr_svuid;
+	mtx_leave(&qr->ps_mtx);
+	if (ok)
 		return 1;
 	if (sig == SIGCONT && pr->ps_pgrp && qr->ps_pgrp &&
 	    pr->ps_pgrp->pg_session == qr->ps_pgrp->pg_session)
@@ -768,6 +850,7 @@ killsig(struct proc *cp, struct process *pr, int sig)
 	ptsignal_info(pr, pr == cp->p_p ? cp : NULL, sig, NULL, SPROCESS);
 }
 
+/* proctree_mtx held */
 static int
 killpg1(struct proc *cp, int sig, int pgid, int all)
 {
@@ -805,20 +888,24 @@ sys_kill(struct proc *cp, uint64_t *args, register_t *retval)
 	int pid = (int)args[0], sig = (int)args[1];
 	struct process *pr;
 
+	int err = 0;
+
 	if (sig < 0 || sig >= NSIG)
 		return EINVAL;
+	PROCTREE_LOCK();
 	if (pid > 0) {
 		if ((pr = prfind(pid)) == NULL)
-			return ESRCH;
-		if (!cansignal(cp, pr, sig))
-			return EPERM;
-		if (sig)
+			err = ESRCH;
+		else if (!cansignal(cp, pr, sig))
+			err = EPERM;
+		else if (sig)
 			killsig(cp, pr, sig);
-		return 0;
-	}
-	if (pid == -1)
-		return killpg1(cp, sig, 0, 1);
-	return killpg1(cp, sig, -pid, 0);
+	} else if (pid == -1)
+		err = killpg1(cp, sig, 0, 1);
+	else
+		err = killpg1(cp, sig, -pid, 0);
+	PROCTREE_UNLOCK();
+	return err;
 }
 
 /*
@@ -836,16 +923,20 @@ sys_thrkill(struct proc *p, uint64_t *args, register_t *retval)
 
 	if (sig < 0 || sig >= NSIG)
 		return EINVAL;
+	int err = 0;
+
+	PROCTREE_LOCK();	/* q stays a thread while it is held */
 	if (tid == 0)
 		q = p;
 	else if ((q = tfind(tid)) == NULL || q->p_p != p->p_p ||
 	    (q->p_flag & P_WEXIT))
-		return ESRCH;
-	if (tcb != 0 && tcb != q->p_tcb)
-		return ESRCH;
-	if (sig)
+		err = ESRCH;
+	if (err == 0 && tcb != 0 && tcb != q->p_tcb)
+		err = ESRCH;
+	if (err == 0 && sig)
 		ptsignal(q, sig, STHREAD);
-	return 0;
+	PROCTREE_UNLOCK();
+	return err;
 }
 
 /*
@@ -875,10 +966,12 @@ sys___thrsigdivert(struct proc *p, uint64_t *args, register_t *retval)
 		    ts.tv_nsec;
 	}
 	for (;;) {
+		mtx_enter(&p->p_p->ps_mtx);
 		pend = sigpending_of(p) & mask;
 		if (pend) {
 			sig = __builtin_ffs(pend);
 			sigtake(p, sig, &si);
+			mtx_leave(&p->p_p->ps_mtx);
 			if (uinfo && (err = copyout(&si, uinfo, sizeof(si))))
 				return err;
 			retval[0] = sig;
@@ -886,13 +979,23 @@ sys___thrsigdivert(struct proc *p, uint64_t *args, register_t *retval)
 		}
 		if (uts != NULL) {
 			now = nsecuptime();
-			if (now >= deadline)
+			if (now >= deadline) {
+				mtx_leave(&p->p_p->ps_mtx);
 				return EAGAIN;
+			}
 		}
+		/*
+		 * Senders see p_sigdivert under ps_mtx; one that posts after
+		 * this is caught by the sleep's own check (it counts
+		 * p_sigdivert) or wakes us.
+		 */
 		p->p_sigdivert = mask;
+		mtx_leave(&p->p_p->ps_mtx);
 		err = tsleep_nsec(&p->p_sigdivert, PCATCH, "sigwait",
 		    uts ? deadline - now : 0);
+		mtx_enter(&p->p_p->ps_mtx);
 		p->p_sigdivert = 0;
+		mtx_leave(&p->p_p->ps_mtx);
 		if (err == EWOULDBLOCK)
 			continue;	/* rechecks, then EAGAIN */
 		if (err) {

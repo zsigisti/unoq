@@ -620,6 +620,34 @@ out:
 	return freed;
 }
 
+/*
+ * A reference on (at most max) user address spaces, for walks that
+ * sleep.  ps_vmspace is set and cleared under ps_mtx (exec, exit).
+ */
+static int
+swap_collect_vms(struct vmspace **vms, int max)
+{
+	struct process *pr;
+	int n = 0;
+
+	PROCTREE_LOCK();
+	LIST_FOREACH(pr, &allprocess, ps_list) {
+		if (n == max)
+			break;
+		if (pr->ps_flags & (PS_SYSTEM | PS_EXITING | PS_ZOMBIE))
+			continue;
+		mtx_enter(&pr->ps_mtx);
+		if (pr->ps_vmspace != NULL) {
+			__atomic_add_fetch(&pr->ps_vmspace->vm_refs, 1,
+			    __ATOMIC_RELAXED);
+			vms[n++] = pr->ps_vmspace;
+		}
+		mtx_leave(&pr->ps_mtx);
+	}
+	PROCTREE_UNLOCK();
+	return n;
+}
+
 static void
 pagedaemon(void *arg)
 {
@@ -647,21 +675,9 @@ pagedaemon(void *arg)
 		 * Take a reference on every address space first: scanning
 		 * sleeps on swap I/O, and processes come and go meanwhile.
 		 * The references keep the vmspaces (not the processes) alive.
-		 * allprocess is under the giant lock.
 		 */
 		struct vmspace *vms[128];
-		int nvm = 0;
-		struct process *pr;
-		KERNEL_LOCK();
-		LIST_FOREACH(pr, &allprocess, ps_list) {
-			if (pr->ps_vmspace == NULL || nvm == (int)nitems(vms) ||
-			    (pr->ps_flags & (PS_SYSTEM | PS_EXITING | PS_ZOMBIE)))
-				continue;
-			__atomic_add_fetch(&pr->ps_vmspace->vm_refs, 1,
-			    __ATOMIC_RELAXED);
-			vms[nvm++] = pr->ps_vmspace;
-		}
-		KERNEL_UNLOCK();
+		int nvm = swap_collect_vms(vms, nitems(vms));
 		/* two passes: the first one may only clear Access Flags */
 		for (int pass = 0; pass < 2; pass++)
 			for (int i = 0; i < nvm; i++) {
@@ -672,10 +688,8 @@ pagedaemon(void *arg)
 				freed += scan_vmspace(vms[i]);
 				vm_unlock(vms[i]);
 			}
-		KERNEL_LOCK();		/* see uvmspace_fork */
 		for (int i = 0; i < nvm; i++)
 			uvmspace_free(vms[i]);
-		KERNEL_UNLOCK();
 		wakeup(&uvm_freewait);
 		if (freed == 0)
 			tsleep(&pagedaemon_chan, 0, "pgnone", hz / 4);
@@ -755,17 +769,7 @@ static int
 swap_drain(void)
 {
 	struct vmspace *vms[128];
-	int nvm = 0, err = 0;
-	struct process *pr;
-
-	LIST_FOREACH(pr, &allprocess, ps_list) {
-		if (pr->ps_vmspace == NULL || nvm == (int)nitems(vms) ||
-		    (pr->ps_flags & (PS_SYSTEM | PS_EXITING | PS_ZOMBIE)))
-			continue;
-		__atomic_add_fetch(&pr->ps_vmspace->vm_refs, 1,
-		    __ATOMIC_RELAXED);
-		vms[nvm++] = pr->ps_vmspace;
-	}
+	int nvm = swap_collect_vms(vms, nitems(vms)), err = 0;
 	for (int i = 0; i < nvm && err == 0; i++) {
 		struct vmspace *vm = vms[i];
 		struct vm_map_entry *e;

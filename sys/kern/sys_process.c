@@ -36,12 +36,13 @@
 
 void	process_resume(struct process *);	/* kern_sig.c */
 
-/* the stopped thread whose state a request reads or writes */
+/* the stopped thread whose state a request reads or writes (ps_mtx held) */
 static struct proc *
 tr_thread(struct process *tr, pid_t tid)
 {
 	struct proc *t;
 
+	MUTEX_ASSERT_LOCKED(&tr->ps_mtx);
 	if (tid == 0 || tid == tr->ps_pid)
 		return tr->ps_mainproc ? tr->ps_mainproc :
 		    TAILQ_FIRST(&tr->ps_threads);
@@ -51,9 +52,11 @@ tr_thread(struct process *tr, pid_t tid)
 	return NULL;
 }
 
+/* proctree_mtx held */
 void
 process_reparent(struct process *child, struct process *parent)
 {
+	PROCTREE_ASSERT();
 	if (child->ps_pptr == parent)
 		return;
 	LIST_REMOVE(child, ps_sibling);
@@ -67,7 +70,7 @@ process_untrace(struct process *tr)
 {
 	struct process *op = tr->ps_opptr;
 
-	tr->ps_flags &= ~PS_TRACED;
+	PSFLAG_CLR(tr, PS_TRACED);
 	tr->ps_ptsig = 0;
 	if (op == NULL || (op->ps_flags & (PS_ZOMBIE | PS_EXITING)))
 		op = initprocess;
@@ -75,10 +78,11 @@ process_untrace(struct process *tr)
 	tr->ps_opptr = NULL;
 }
 
-/* is pr an ancestor of (or) q? */
+/* is pr an ancestor of (or) q?  proctree_mtx held */
 static int
 inferior(struct process *pr, struct process *q)
 {
+	PROCTREE_ASSERT();
 	for (; q != NULL && q->ps_pid != 0; q = q->ps_pptr)
 		if (q == pr)
 			return 1;
@@ -152,7 +156,12 @@ process_set_pc(struct proc *t, caddr_t addr)
 int
 process_checkioperm(struct proc *p, struct process *tr)
 {
-	if ((tr->ps_ucred->cr_ruid != p->p_ucred->cr_ruid ||
+	uid_t ruid;
+
+	mtx_enter(&tr->ps_mtx);		/* setuid replaces ps_ucred */
+	ruid = tr->ps_ucred->cr_ruid;
+	mtx_leave(&tr->ps_mtx);
+	if ((ruid != p->p_ucred->cr_ruid ||
 	    (tr->ps_flags & PS_SUGID)) && suser(p) != 0)
 		return EPERM;
 	if (tr->ps_pid == 1 && suser(p) != 0)
@@ -203,13 +212,19 @@ tr_page(struct vmspace *vm, vaddr_t va, int write)
 	return (char *)PHYS_TO_DMAP(pa) + (va - pva);
 }
 
+/* tr is held (process_hold); its address space gets a reference of ours */
 int
 process_domem(struct proc *p, struct process *tr, struct uio *uio, int req)
 {
-	struct vmspace *vm = tr->ps_vmspace;
+	struct vmspace *vm;
 	int write = uio->uio_rw == UIO_WRITE, err = 0;
 
-	if (vm == NULL || (tr->ps_flags & (PS_ZOMBIE | PS_EXITING)))
+	mtx_enter(&tr->ps_mtx);		/* exit detaches it under ps_mtx */
+	vm = (tr->ps_flags & (PS_ZOMBIE | PS_EXITING)) ? NULL : tr->ps_vmspace;
+	if (vm != NULL)
+		__atomic_add_fetch(&vm->vm_refs, 1, __ATOMIC_RELAXED);
+	mtx_leave(&tr->ps_mtx);
+	if (vm == NULL)
 		return EFAULT;
 	char *bounce = malloc(PAGE_SIZE, M_TEMP, M_WAITOK);
 
@@ -247,10 +262,14 @@ process_domem(struct proc *p, struct process *tr, struct uio *uio, int req)
 			break;
 	}
 	free(bounce, M_TEMP, PAGE_SIZE);
+	uvmspace_free(vm);
 	return err;
 }
 
 /* ---- the system call ---- */
+
+static int ptrace_copying(struct proc *, struct process *, int, caddr_t, int,
+    register_t *);
 
 int
 sys_ptrace(struct proc *p, uint64_t *args, register_t *retval)
@@ -264,39 +283,58 @@ sys_ptrace(struct proc *p, uint64_t *args, register_t *retval)
 
 	if (req == PT_TRACE_ME) {
 		struct process *pr = p->p_p;
+		PROCTREE_LOCK();
 		if (pr->ps_flags & PS_TRACED)
-			return EBUSY;
-		pr->ps_flags |= PS_TRACED;
-		pr->ps_opptr = pr->ps_pptr;
-		pr->ps_ptsig = 0;
-		return 0;
+			err = EBUSY;
+		else {
+			PSFLAG_SET(pr, PS_TRACED);
+			pr->ps_opptr = pr->ps_pptr;
+			pr->ps_ptsig = 0;
+		}
+		PROCTREE_UNLOCK();
+		return err;
 	}
 
-	if ((tr = prfind(pid)) == NULL)
+	/*
+	 * Lookup, checks, attach, detach and resume under proctree_mtx (none
+	 * of them sleeps).  Requests that copy (memory, registers) hold the
+	 * tracee instead and drop the lock.
+	 */
+	PROCTREE_LOCK();
+	if ((tr = prfind(pid)) == NULL) {
+		PROCTREE_UNLOCK();
 		return ESRCH;
-	if (tr->ps_flags & (PS_SYSTEM | PS_ZOMBIE | PS_EXITING))
+	}
+	if (tr->ps_flags & (PS_SYSTEM | PS_ZOMBIE | PS_EXITING)) {
+		PROCTREE_UNLOCK();
 		return (req == PT_ATTACH) ? EPERM : ESRCH;
+	}
 
 	if (req == PT_ATTACH) {
 		if (tr == p->p_p || inferior(tr, p->p_p))
-			return EINVAL;		/* ourselves or an ancestor */
-		if (tr->ps_flags & PS_TRACED)
-			return EBUSY;
-		if ((err = process_checkioperm(p, tr)) != 0)
-			return err;
-		tr->ps_flags |= PS_TRACED;
-		tr->ps_opptr = tr->ps_pptr;
-		tr->ps_ptsig = 0;
-		process_reparent(tr, p->p_p);
-		prsignal(tr, SIGSTOP);
-		return 0;
+			err = EINVAL;		/* ourselves or an ancestor */
+		else if (tr->ps_flags & PS_TRACED)
+			err = EBUSY;
+		else if ((err = process_checkioperm(p, tr)) == 0) {
+			PSFLAG_SET(tr, PS_TRACED);
+			tr->ps_opptr = tr->ps_pptr;
+			tr->ps_ptsig = 0;
+			process_reparent(tr, p->p_p);
+			prsignal(tr, SIGSTOP);
+		}
+		PROCTREE_UNLOCK();
+		return err;
 	}
 
 	/* everything else: our tracee, and (but for PT_KILL) stopped */
 	if (!(tr->ps_flags & PS_TRACED) || tr->ps_pptr != p->p_p)
-		return ESRCH;
-	if (req != PT_KILL && !(tr->ps_flags & PS_STOPPED))
-		return EBUSY;
+		err = ESRCH;
+	else if (req != PT_KILL && !(tr->ps_flags & PS_STOPPED))
+		err = EBUSY;
+	if (err) {
+		PROCTREE_UNLOCK();
+		return err;
+	}
 
 	switch (req) {
 	case PT_CONTINUE:
@@ -305,27 +343,53 @@ sys_ptrace(struct proc *p, uint64_t *args, register_t *retval)
 	case PT_KILL:
 		if (req == PT_KILL)
 			data = SIGKILL;
-		else if (data < 0 || data >= NSIG)
+		else if (data < 0 || data >= NSIG) {
+			PROCTREE_UNLOCK();
 			return EINVAL;
-		if ((t = tr_thread(tr, 0)) == NULL)
+		}
+		mtx_enter(&tr->ps_mtx);
+		if ((t = tr_thread(tr, 0)) == NULL) {
+			mtx_leave(&tr->ps_mtx);
+			PROCTREE_UNLOCK();
 			return ESRCH;
+		}
 		if (req != PT_KILL)
 			process_sstep(t, req == PT_STEP);
 		/* addr 1: carry on where it stopped */
 		if ((req == PT_CONTINUE || req == PT_STEP) &&
 		    addr != (caddr_t)1)
 			process_set_pc(t, addr);
+		mtx_leave(&tr->ps_mtx);
 		if (req == PT_DETACH)
 			process_untrace(tr);
 		if (req == PT_KILL) {
 			prsignal(tr, SIGKILL);	/* resumes it too */
+			PROCTREE_UNLOCK();
 			return 0;
 		}
 		tr->ps_ptsig = data;
-		tr->ps_flags &= ~PS_WAITED;
+		PSFLAG_CLR(tr, PS_WAITED);
 		process_resume(tr);
+		PROCTREE_UNLOCK();
 		return 0;
+	}
 
+	process_hold(tr);
+	PROCTREE_UNLOCK();
+	err = ptrace_copying(p, tr, req, addr, data, retval);
+	process_rele(tr);
+	return err;
+}
+
+/* the requests that copy data: tr is held, no lock */
+static int
+ptrace_copying(struct proc *p, struct process *tr, int req, caddr_t addr,
+    int data, register_t *retval)
+{
+	struct proc *t;
+	int err;
+
+	switch (req) {
 	case PT_READ_I:
 	case PT_READ_D:
 	case PT_WRITE_I:
@@ -376,32 +440,43 @@ sys_ptrace(struct proc *p, uint64_t *args, register_t *retval)
 		return err;
 	}
 
+	/* a thread is only looked at under ps_mtx: it may exit (SIGKILL) */
 	case PT_GETREGS:
 	case PT_SETREGS: {
 		struct reg r;
-		if ((t = tr_thread(tr, data)) == NULL)
-			return ESRCH;
-		if (req == PT_GETREGS) {
-			process_read_regs(t, &r);
-			return copyout(&r, addr, sizeof(r));
-		}
-		if ((err = copyin(addr, &r, sizeof(r))) != 0)
+		if (req == PT_SETREGS &&
+		    (err = copyin(addr, &r, sizeof(r))) != 0)
 			return err;
-		return process_write_regs(t, &r);
+		mtx_enter(&tr->ps_mtx);
+		if ((t = tr_thread(tr, data)) == NULL)
+			err = ESRCH;
+		else if (req == PT_GETREGS)
+			process_read_regs(t, &r);
+		else
+			err = process_write_regs(t, &r);
+		mtx_leave(&tr->ps_mtx);
+		if (err == 0 && req == PT_GETREGS)
+			err = copyout(&r, addr, sizeof(r));
+		return err;
 	}
 
 	case PT_GETFPREGS:
 	case PT_SETFPREGS: {
 		struct fpreg f;
-		if ((t = tr_thread(tr, data)) == NULL)
-			return ESRCH;
-		if (req == PT_GETFPREGS) {
-			process_read_fpregs(t, &f);
-			return copyout(&f, addr, sizeof(f));
-		}
-		if ((err = copyin(addr, &f, sizeof(f))) != 0)
+		if (req == PT_SETFPREGS &&
+		    (err = copyin(addr, &f, sizeof(f))) != 0)
 			return err;
-		return process_write_fpregs(t, &f);
+		mtx_enter(&tr->ps_mtx);
+		if ((t = tr_thread(tr, data)) == NULL)
+			err = ESRCH;
+		else if (req == PT_GETFPREGS)
+			process_read_fpregs(t, &f);
+		else
+			err = process_write_fpregs(t, &f);
+		mtx_leave(&tr->ps_mtx);
+		if (err == 0 && req == PT_GETFPREGS)
+			err = copyout(&f, addr, sizeof(f));
+		return err;
 	}
 
 	case PT_GET_THREAD_FIRST:
@@ -412,16 +487,20 @@ sys_ptrace(struct proc *p, uint64_t *args, register_t *retval)
 			return EINVAL;
 		if ((err = copyin(addr, &pts, sizeof(pts))) != 0)
 			return err;
+		mtx_enter(&tr->ps_mtx);
 		t = TAILQ_FIRST(&tr->ps_threads);
 		if (req == PT_GET_THREAD_NEXT) {
-			if ((t = tr_thread(tr, pts.pts_tid)) == NULL)
+			if ((t = tr_thread(tr, pts.pts_tid)) == NULL) {
+				mtx_leave(&tr->ps_mtx);
 				return ESRCH;
+			}
 			t = TAILQ_NEXT(t, p_thr_link);
 		}
 		memset(&pts, 0, sizeof(pts));
 		pts.pts_tid = t ? t->p_tid : -1;
 		if (t)
 			strlcpy(pts.pts_name, t->p_name, sizeof(pts.pts_name));
+		mtx_leave(&tr->ps_mtx);
 		return copyout(&pts, addr, sizeof(pts));
 	}
 
@@ -431,8 +510,10 @@ sys_ptrace(struct proc *p, uint64_t *args, register_t *retval)
 		if (data != sizeof(ps))
 			return EINVAL;
 		memset(&ps, 0, sizeof(ps));
+		mtx_enter(&tr->ps_mtx);
 		t = tr_thread(tr, 0);
 		ps.pe_tid = t ? t->p_tid : 0;
+		mtx_leave(&tr->ps_mtx);
 		return copyout(&ps, addr, sizeof(ps));
 	}
 

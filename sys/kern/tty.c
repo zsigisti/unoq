@@ -124,14 +124,29 @@ ttyflush(struct tty *tp, int rw)
  * Carrier lost (pty master closed): the session leader and the
  * foreground group get SIGHUP, and the slave reads EOF / writes EIO.
  */
+/*
+ * t_pgrp/t_session, like the sessions and groups they point at, are under
+ * proctree_mtx.  The foreground group of tp gets sig.
+ */
+void
+tty_pgsignal(struct tty *tp, int sig)
+{
+	PROCTREE_LOCK();
+	if (tp->t_pgrp)
+		pgsignal(tp->t_pgrp, sig, 1);
+	PROCTREE_UNLOCK();
+}
+
 void
 ttyhangup(struct tty *tp)
 {
 	tp->t_state |= TS_ZOMBIE;
+	PROCTREE_LOCK();
 	if (tp->t_session && tp->t_session->s_leader)
 		prsignal(tp->t_session->s_leader, SIGHUP);
 	if (tp->t_pgrp)
 		pgsignal(tp->t_pgrp, SIGHUP, 1);
+	PROCTREE_UNLOCK();
 	ttyflush(tp, FREAD | FWRITE);
 	wakeup(&tp->t_canq);
 	wakeup(&tp->t_outq);
@@ -216,8 +231,7 @@ tty_signal(struct tty *tp, int sig, int c)
 	if (!(tp->t_lflag & NOFLSH))
 		ttyflush(tp, FREAD | FWRITE);
 	echo(tp, c);
-	if (tp->t_pgrp)
-		pgsignal(tp->t_pgrp, sig, 1);
+	tty_pgsignal(tp, sig);
 }
 
 /* Run the discipline on one input character.  Giant lock held. */
@@ -255,8 +269,7 @@ ttyinput(struct tty *tp, int c)
 			return;
 		}
 		if (c == cc[VSTATUS] && c != _POSIX_VDISABLE) {
-			if (tp->t_pgrp)
-				pgsignal(tp->t_pgrp, SIGINFO, 1);
+			tty_pgsignal(tp, SIGINFO);
 			return;
 		}
 	}
@@ -383,9 +396,11 @@ tty_kthread_start(void)
 	kthread_create(ttyd, NULL, "ttyd");
 }
 
+/* proctree_mtx held */
 static int
 isbackground(struct proc *p, struct tty *tp)
 {
+	PROCTREE_ASSERT();
 	return (p->p_p->ps_flags & PS_CONTROLT) && p->p_p->ps_pgrp &&
 	    p->p_p->ps_pgrp->pg_session == tp->t_session && p->p_p->ps_pgrp != tp->t_pgrp;
 }
@@ -393,18 +408,21 @@ isbackground(struct proc *p, struct tty *tp)
 int
 ttyopen(struct tty *tp, struct proc *p, int flags)
 {
-	struct session *s = p->p_p->ps_pgrp ? p->p_p->ps_pgrp->pg_session : NULL;
+	struct session *s;
 
 	tp->t_state |= TS_ISOPEN;
 	tp->t_openers++;
 	/* session leader without a tty acquires this one */
+	PROCTREE_LOCK();
+	s = p->p_p->ps_pgrp ? p->p_p->ps_pgrp->pg_session : NULL;
 	if (s && s->s_leader == p->p_p && s->s_ttyp == NULL &&
 	    tp->t_session == NULL && !(flags & O_NOCTTY)) {
 		s->s_ttyp = tp;
 		tp->t_session = s;
 		tp->t_pgrp = p->p_p->ps_pgrp;
-		p->p_p->ps_flags |= PS_CONTROLT;
+		PSFLAG_SET(p->p_p, PS_CONTROLT);
 	}
+	PROCTREE_UNLOCK();
 	return 0;
 }
 
@@ -426,17 +444,22 @@ ttread(struct tty *tp, struct uio *uio, int flag)
 	uint64_t deadline = 0;
 
 	for (;;) {
+		PROCTREE_LOCK();
 		if (isbackground(p, tp)) {
 			if ((p->p_sigmask & sigmask(SIGTTIN)) ||
 			    (p->p_p->ps_sigacts->ps_sigignore & sigmask(SIGTTIN)) ||
-			    p->p_p->ps_pgrp->pg_jobc == 0)
+			    p->p_p->ps_pgrp->pg_jobc == 0) {
+				PROCTREE_UNLOCK();
 				return EIO;
+			}
 			pgsignal(p->p_p->ps_pgrp, SIGTTIN, 1);
+			PROCTREE_UNLOCK();
 			if ((err = tsleep(&lbolt_chan, PCATCH, "ttybg", hz)) &&
 			    err != EWOULDBLOCK)
 				return err;
 			continue;
 		}
+		PROCTREE_UNLOCK();
 		tty_process_input(tp);
 		if ((tp->t_state & TS_ZOMBIE) && q_len(&tp->t_canq) == 0)
 			return 0;		/* hung up */
@@ -505,14 +528,17 @@ ttwrite(struct tty *tp, struct uio *uio, int flag)
 
 	if (tp->t_state & TS_ZOMBIE)
 		return EIO;
+	PROCTREE_LOCK();
 	if (isbackground(p, tp) && (tp->t_lflag & TOSTOP) &&
 	    !(p->p_sigmask & sigmask(SIGTTOU)) &&
 	    !(p->p_p->ps_sigacts->ps_sigignore & sigmask(SIGTTOU))) {
-		if (p->p_p->ps_pgrp->pg_jobc == 0)
-			return EIO;
-		pgsignal(p->p_p->ps_pgrp, SIGTTOU, 1);
-		return ERESTART;
+		err = p->p_p->ps_pgrp->pg_jobc == 0 ? EIO : ERESTART;
+		if (err == ERESTART)
+			pgsignal(p->p_p->ps_pgrp, SIGTTOU, 1);
+		PROCTREE_UNLOCK();
+		return err;
 	}
+	PROCTREE_UNLOCK();
 	while (uio->uio_resid > 0) {
 		size_t n = MIN(sizeof(buf), uio->uio_resid);
 		if (tp->t_start) {
@@ -540,55 +566,12 @@ ttwrite(struct tty *tp, struct uio *uio, int flag)
 	return 0;
 }
 
-int
-ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
+/* job-control ioctls, proctree_mtx held; root: the caller is root */
+static int
+tty_jobctl(struct tty *tp, struct proc *p, u_long cmd, void *data, int root)
 {
+	PROCTREE_ASSERT();
 	switch (cmd) {
-	case TIOCGETD:
-		*(int *)data = TTYDISC;
-		return 0;
-	case TIOCGETA:
-		*(struct termios *)data = tp->t_termios;
-		return 0;
-	case TIOCSETA:
-	case TIOCSETAW:
-	case TIOCSETAF:
-		if (isbackground(p, tp) &&
-		    !(p->p_sigmask & sigmask(SIGTTOU)) &&
-		    !(p->p_p->ps_sigacts->ps_sigignore & sigmask(SIGTTOU))) {
-			pgsignal(p->p_p->ps_pgrp, SIGTTOU, 1);
-			return ERESTART;
-		}
-		if (cmd == TIOCSETAF)
-			ttyflush(tp, FREAD);
-		{
-			struct termios *t = data;
-			int wascanon = tp->t_lflag & ICANON;
-			if (tp->t_param) {	/* hardware tty: may refuse */
-				int err = tp->t_param(tp, t);
-				if (err)
-					return err;
-			}
-			tp->t_termios = *t;
-			if (wascanon && !(t->c_lflag & ICANON)) {
-				/* pending partial line becomes readable */
-				for (int i = 0; i < tp->t_linelen; i++)
-					q_put(&tp->t_canq, tp->t_line[i]);
-				tp->t_linelen = 0;
-				wakeup(&tp->t_canq);
-			}
-		}
-		return 0;
-	case TIOCGWINSZ:
-		*(struct winsize *)data = tp->t_winsize;
-		return 0;
-	case TIOCSWINSZ:
-		if (memcmp(&tp->t_winsize, data, sizeof(struct winsize))) {
-			tp->t_winsize = *(struct winsize *)data;
-			if (tp->t_pgrp)
-				pgsignal(tp->t_pgrp, SIGWINCH, 1);
-		}
-		return 0;
 	case TIOCGPGRP:
 		if (tp->t_session == NULL || !(p->p_p->ps_flags & PS_CONTROLT) ||
 		    p->p_p->ps_pgrp->pg_session != tp->t_session)
@@ -616,14 +599,14 @@ ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
 		struct session *s = p->p_p->ps_pgrp->pg_session;
 		if (s->s_leader != p->p_p)
 			return EPERM;
-		if (tp->t_session && tp->t_session != s && suser(p))
+		if (tp->t_session && tp->t_session != s && !root)
 			return EPERM;
 		if (s->s_ttyp && s->s_ttyp != tp)
 			return EPERM;
 		s->s_ttyp = tp;
 		tp->t_session = s;
 		tp->t_pgrp = p->p_p->ps_pgrp;
-		p->p_p->ps_flags |= PS_CONTROLT;
+		PSFLAG_SET(p->p_p, PS_CONTROLT);
 		return 0;
 	}
 	case TIOCNOTTY:
@@ -635,8 +618,76 @@ ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
 			tp->t_pgrp = NULL;
 			p->p_p->ps_pgrp->pg_session->s_ttyp = NULL;
 		}
-		p->p_p->ps_flags &= ~PS_CONTROLT;
+		PSFLAG_CLR(p->p_p, PS_CONTROLT);
 		return 0;
+	}
+	return ENOTTY;
+}
+
+int
+ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
+{
+	switch (cmd) {
+	case TIOCGETD:
+		*(int *)data = TTYDISC;
+		return 0;
+	case TIOCGETA:
+		*(struct termios *)data = tp->t_termios;
+		return 0;
+	case TIOCSETA:
+	case TIOCSETAW:
+	case TIOCSETAF:
+		PROCTREE_LOCK();
+		if (isbackground(p, tp) &&
+		    !(p->p_sigmask & sigmask(SIGTTOU)) &&
+		    !(p->p_p->ps_sigacts->ps_sigignore & sigmask(SIGTTOU))) {
+			pgsignal(p->p_p->ps_pgrp, SIGTTOU, 1);
+			PROCTREE_UNLOCK();
+			return ERESTART;
+		}
+		PROCTREE_UNLOCK();
+		if (cmd == TIOCSETAF)
+			ttyflush(tp, FREAD);
+		{
+			struct termios *t = data;
+			int wascanon = tp->t_lflag & ICANON;
+			if (tp->t_param) {	/* hardware tty: may refuse */
+				int err = tp->t_param(tp, t);
+				if (err)
+					return err;
+			}
+			tp->t_termios = *t;
+			if (wascanon && !(t->c_lflag & ICANON)) {
+				/* pending partial line becomes readable */
+				for (int i = 0; i < tp->t_linelen; i++)
+					q_put(&tp->t_canq, tp->t_line[i]);
+				tp->t_linelen = 0;
+				wakeup(&tp->t_canq);
+			}
+		}
+		return 0;
+	case TIOCGWINSZ:
+		*(struct winsize *)data = tp->t_winsize;
+		return 0;
+	case TIOCSWINSZ:
+		if (memcmp(&tp->t_winsize, data, sizeof(struct winsize))) {
+			tp->t_winsize = *(struct winsize *)data;
+			tty_pgsignal(tp, SIGWINCH);
+		}
+		return 0;
+	case TIOCGPGRP:
+	case TIOCSPGRP:
+	case TIOCGSID:
+	case TIOCSCTTY:
+	case TIOCNOTTY: {
+		/* session and group links: all under proctree_mtx */
+		int root = cmd == TIOCSCTTY ? suser(p) == 0 : 0, err;
+
+		PROCTREE_LOCK();
+		err = tty_jobctl(tp, p, cmd, data, root);
+		PROCTREE_UNLOCK();
+		return err;
+	}
 	case TIOCFLUSH: {
 		int what = *(int *)data & (FREAD | FWRITE);
 		ttyflush(tp, what ? what : FREAD | FWRITE);

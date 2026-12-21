@@ -378,7 +378,7 @@ filt_procattach(struct knote *kn)
 	nolock = (rw_status(&kqueue_ps_list_lock) == RW_WRITE);
 	if (!nolock)
 		rw_enter_write(&kqueue_ps_list_lock);
-	KERNEL_LOCK();
+	PROCTREE_LOCK();
 	pr = prfind(kn->kn_id);
 	if (pr == NULL) {
 		error = ESRCH;
@@ -408,7 +408,7 @@ filt_procattach(struct knote *kn)
 	klist_insert_locked(&pr->ps_klist, kn);
 	mtx_leave(&pr->ps_mtx);
 fail:
-	KERNEL_UNLOCK();
+	PROCTREE_UNLOCK();
 	if (!nolock)
 		rw_exit_write(&kqueue_ps_list_lock);
 

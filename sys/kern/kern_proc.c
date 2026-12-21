@@ -14,11 +14,32 @@ static LIST_HEAD(, pgrp) pgrphash = LIST_HEAD_INITIALIZER(pgrphash);
 struct process	*initprocess;
 int		 nprocs;
 static pid_t	 lastpid, lasttid;
+struct mutex	 proctree_mtx = MUTEX_INITIALIZER_FLAGS(IPL_HIGH, "proctree", 0);
+
+/*
+ * Keep pr allocated across a sleep.  Taken with proctree_mtx held (the
+ * process was just looked up); wait4 frees a zombie only at zero.
+ */
+void
+process_hold(struct process *pr)
+{
+	PROCTREE_ASSERT();
+	__atomic_add_fetch(&pr->ps_holdcnt, 1, __ATOMIC_RELAXED);
+}
+
+void
+process_rele(struct process *pr)
+{
+	if (__atomic_sub_fetch(&pr->ps_holdcnt, 1, __ATOMIC_ACQ_REL) == 0)
+		wakeup(&pr->ps_holdcnt);
+}
 
 struct process *
 prfind(pid_t pid)
 {
 	struct process *pr;
+
+	PROCTREE_ASSERT();
 
 	LIST_FOREACH(pr, &allprocess, ps_list)
 		if (pr->ps_pid == pid)
@@ -30,6 +51,8 @@ static struct process *
 zombiefind(pid_t pid)
 {
 	struct process *pr;
+
+	PROCTREE_ASSERT();
 
 	LIST_FOREACH(pr, &zombprocess, ps_list)
 		if (pr->ps_pid == pid)
@@ -43,6 +66,8 @@ tfind(pid_t tid)
 {
 	struct proc *p;
 
+	PROCTREE_ASSERT();
+
 	LIST_FOREACH(p, &allthreads, p_list)
 		if (p->p_tid == tid)
 			return p;
@@ -54,6 +79,8 @@ pgfind(pid_t pgid)
 {
 	struct pgrp *pg;
 
+	PROCTREE_ASSERT();
+
 	LIST_FOREACH(pg, &pgrphash, pg_hash)
 		if (pg->pg_id == pgid)
 			return pg;
@@ -63,6 +90,7 @@ pgfind(pid_t pgid)
 pid_t
 pid_alloc(void)
 {
+	PROCTREE_ASSERT();
 	for (;;) {
 		if (++lastpid > PID_MAX)
 			lastpid = 2;
@@ -76,6 +104,7 @@ pid_alloc(void)
 pid_t
 tid_alloc(void)
 {
+	PROCTREE_ASSERT();
 	for (;;) {
 		if (++lasttid >= THREAD_PID_OFFSET)
 			lasttid = 1;
@@ -117,6 +146,22 @@ thread_alloc(void)
 	return p;
 }
 
+/*
+ * Undo process_addthread for a thread that never ran (__tfork's failed
+ * copyout).  The caller frees it and lets go of the hold.
+ */
+void
+process_removethread(struct process *pr, struct proc *p)
+{
+	PROCTREE_LOCK();
+	mtx_enter(&pr->ps_mtx);
+	TAILQ_REMOVE(&pr->ps_threads, p, p_thr_link);
+	pr->ps_threadcnt--;
+	mtx_leave(&pr->ps_mtx);
+	LIST_REMOVE(p, p_list);
+	PROCTREE_UNLOCK();
+}
+
 void
 thread_free(struct proc *p)
 {
@@ -124,24 +169,34 @@ thread_free(struct proc *p)
 	free(p, M_DEVBUF, sizeof(*p));
 }
 
-/* Make p a live thread of pr: tid, thread list, cached pointers. */
+/*
+ * Make p a live thread of pr: tid, thread list, cached pointers.  Takes
+ * proctree_mtx (allthreads, the tid) and ps_mtx (the thread list).
+ */
 void
 process_addthread(struct process *pr, struct proc *p)
 {
 	p->p_p = pr;
-	p->p_tid = tid_alloc();
 	p->p_vmspace = pr->ps_vmspace;
 	p->p_fd = pr->ps_fd;
+	mtx_enter(&pr->ps_mtx);
 	p->p_ucred = pr->ps_ucred;
 	if (p->p_ucred)
 		crhold(p->p_ucred);
+	mtx_leave(&pr->ps_mtx);
+	PROCTREE_LOCK();
+	p->p_tid = tid_alloc();
+	LIST_INSERT_HEAD(&allthreads, p, p_list);
+	process_hold(pr);	/* the reaper lets go once the thread is freed */
+	mtx_enter(&pr->ps_mtx);
 	if (pr->ps_mainproc == NULL)
 		pr->ps_mainproc = p;
 	else
-		p->p_flag |= P_THREAD;
+		PFLAG_SET(p, P_THREAD);
 	TAILQ_INSERT_TAIL(&pr->ps_threads, p, p_thr_link);
 	pr->ps_threadcnt++;
-	LIST_INSERT_HEAD(&allthreads, p, p_list);
+	mtx_leave(&pr->ps_mtx);
+	PROCTREE_UNLOCK();
 }
 
 /* ---- credentials ---- */
@@ -157,13 +212,13 @@ crget(void)
 void
 crhold(struct ucred *cr)
 {
-	cr->cr_ref++;
+	__atomic_add_fetch(&cr->cr_ref, 1, __ATOMIC_RELAXED);
 }
 
 void
 crfree(struct ucred *cr)
 {
-	if (--cr->cr_ref == 0)
+	if (__atomic_sub_fetch(&cr->cr_ref, 1, __ATOMIC_ACQ_REL) == 0)
 		free(cr, M_DEVBUF, sizeof(*cr));
 }
 
@@ -185,25 +240,34 @@ void
 proc_setcred(struct proc *p, struct ucred *cr)
 {
 	struct process *pr = p->p_p;
-	struct ucred *old = pr->ps_ucred;
+	struct ucred *old;
 
+	mtx_enter(&pr->ps_mtx);
+	old = pr->ps_ucred;
 	pr->ps_ucred = cr;	/* the caller's reference moves here */
+	mtx_leave(&pr->ps_mtx);
 	if (old)
 		crfree(old);
 	refreshcreds(p);
 }
 
+/* ps_ucred is replaced under ps_mtx; take a reference under it too */
 void
 refreshcreds(struct proc *p)
 {
-	struct ucred *cr = p->p_p->ps_ucred;
+	struct process *pr = p->p_p;
+	struct ucred *cr, *old;
 
-	if (p->p_ucred == cr)
+	if (p->p_ucred == __atomic_load_n(&pr->ps_ucred, __ATOMIC_RELAXED))
 		return;
+	mtx_enter(&pr->ps_mtx);
+	cr = pr->ps_ucred;
 	crhold(cr);
-	if (p->p_ucred)
-		crfree(p->p_ucred);
+	mtx_leave(&pr->ps_mtx);
+	old = p->p_ucred;
 	p->p_ucred = cr;
+	if (old)
+		crfree(old);
 }
 
 int
@@ -257,6 +321,7 @@ orphanpg(struct pgrp *pg)
 	}
 }
 
+/* proctree_mtx held */
 void
 fixjobc(struct process *pr, struct pgrp *pg, int entering)
 {
@@ -283,19 +348,55 @@ fixjobc(struct process *pr, struct pgrp *pg, int entering)
 	}
 }
 
+/* Memory enterpgrp_locked may need, allocated before proctree_mtx. */
+void
+pgrp_prealloc(struct pgrp_prealloc *pa, int mksess)
+{
+	pa->pg = malloc(sizeof(*pa->pg), M_DEVBUF, M_WAITOK | M_ZERO);
+	pa->s = mksess ? malloc(sizeof(*pa->s), M_DEVBUF, M_WAITOK | M_ZERO) :
+	    NULL;
+}
+
+void
+pgrp_prealloc_free(struct pgrp_prealloc *pa)
+{
+	if (pa->pg)
+		free(pa->pg, M_DEVBUF, sizeof(*pa->pg));
+	if (pa->s)
+		free(pa->s, M_DEVBUF, sizeof(*pa->s));
+}
+
 int
 enterpgrp(struct process *pr, pid_t pgid, int mksess)
 {
+	struct pgrp_prealloc pa;
+	int err;
+
+	pgrp_prealloc(&pa, mksess);
+	PROCTREE_LOCK();
+	err = enterpgrp_locked(pr, pgid, mksess, &pa);
+	PROCTREE_UNLOCK();
+	pgrp_prealloc_free(&pa);
+	return err;
+}
+
+/* proctree_mtx held; takes what it uses out of *pa (the rest is freed) */
+int
+enterpgrp_locked(struct process *pr, pid_t pgid, int mksess,
+    struct pgrp_prealloc *pa)
+{
 	struct pgrp *pg = pgfind(pgid);
 
+	PROCTREE_ASSERT();
 	if (pg == NULL) {
-		pg = malloc(sizeof(*pg), M_DEVBUF, M_WAITOK | M_ZERO);
+		pg = pa->pg;
+		pa->pg = NULL;
 		LIST_INIT(&pg->pg_members);
 		LIST_INIT(&pg->pg_sigiolist);
 		pg->pg_id = pgid;
 		if (mksess) {
-			struct session *s = malloc(sizeof(*s), M_DEVBUF,
-			    M_WAITOK | M_ZERO);
+			struct session *s = pa->s;
+			pa->s = NULL;
 			s->s_leader = pr;
 			s->s_sid = pr->ps_pid;
 			s->s_count = 1;
@@ -304,7 +405,9 @@ enterpgrp(struct process *pr, pid_t pgid, int mksess)
 				    pr->ps_pgrp->pg_session->s_login,
 				    sizeof(s->s_login));
 			pg->pg_session = s;
-			pr->ps_flags &= ~PS_CONTROLT;
+			mtx_enter(&pr->ps_mtx);
+			PSFLAG_CLR(pr, PS_CONTROLT);
+			mtx_leave(&pr->ps_mtx);
 		} else {
 			pg->pg_session = pr->ps_pgrp->pg_session;
 			pg->pg_session->s_count++;
@@ -330,6 +433,7 @@ leavepgrp(struct process *pr)
 {
 	struct pgrp *pg = pr->ps_pgrp;
 
+	PROCTREE_ASSERT();
 	if (pg == NULL)
 		return;
 	LIST_REMOVE(pr, ps_pglist);
@@ -338,11 +442,13 @@ leavepgrp(struct process *pr)
 		pgdelete(pg);
 }
 
+/* proctree_mtx held (pg stays a group while it is) */
 void
 pgsignal(struct pgrp *pg, int sig, int checkctty)
 {
 	struct process *pr;
 
+	PROCTREE_ASSERT();
 	if (pg == NULL)
 		return;
 	LIST_FOREACH(pr, &pg->pg_members, ps_pglist)

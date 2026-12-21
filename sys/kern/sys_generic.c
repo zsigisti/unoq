@@ -513,7 +513,7 @@ dopoll(struct proc *p, struct pollfd *upfd, u_int nfds, uint64_t deadline,
 	if (umask) {
 		if (err == EINTR) {
 			p->p_oldmask = omask;
-			p->p_flag |= P_SIGSUSPEND;
+			PFLAG_SET(p, P_SIGSUSPEND);
 		} else
 			p->p_sigmask = omask;
 	}
@@ -639,7 +639,7 @@ done:
 	if (umask) {
 		if (err == EINTR) {
 			p->p_oldmask = omask;
-			p->p_flag |= P_SIGSUSPEND;
+			PFLAG_SET(p, P_SIGSUSPEND);
 		} else
 			p->p_sigmask = omask;
 	}

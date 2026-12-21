@@ -244,8 +244,8 @@ start_init(void *arg)
 	KERNEL_LOCK();
 	while (!root_ready)
 		tsleep(&root_ready, 0, "rootwait", hz);
-	p->p_flag &= ~P_SYSTEM;
-	pr->ps_flags &= ~PS_SYSTEM;
+	PFLAG_CLR(p, P_SYSTEM);
+	PSFLAG_CLR(pr, PS_SYSTEM);
 	pr->ps_vmspace = p->p_vmspace = vm = uvmspace_alloc();
 	pmap_activate(vm->vm_pmap);
 	pr->ps_fd = p->p_fd = fdinit();

@@ -511,11 +511,15 @@ again:
 	if (p->p_p->ps_single == p)
 		single_thread_clear(p);
 	oldvm = p->p_vmspace;
+	mtx_enter(&p->p_p->ps_mtx);	/* ptrace/pagedaemon take refs under it */
 	p->p_vmspace = p->p_p->ps_vmspace = vm;
+	mtx_leave(&p->p_p->ps_mtx);
 	pmap_activate(vm->vm_pmap);
 	if ((err = copyargs(p, &ea, &li, path, &sp)) != 0) {
 		/* can't fail cleanly any more: back out */
+		mtx_enter(&p->p_p->ps_mtx);
 		p->p_vmspace = p->p_p->ps_vmspace = oldvm;
+		mtx_leave(&p->p_p->ps_mtx);
 		pmap_activate(oldvm->vm_pmap);
 		goto bad;
 	}
@@ -531,7 +535,7 @@ again:
 		if (va.va_mode & S_ISGID)
 			cr->cr_gid = va.va_gid;
 		proc_setcred(p, cr);
-		p->p_p->ps_flags |= PS_SUGID;
+		PSFLAG_SET(p->p_p, PS_SUGID);
 	}
 	if (p->p_ucred->cr_svuid != p->p_ucred->cr_uid ||
 	    p->p_ucred->cr_svgid != p->p_ucred->cr_gid) {
@@ -553,6 +557,8 @@ again:
 		size_t n = 0;
 		char *q = ea.buf;
 		int c = 0;
+
+		mtx_enter(&p->p_p->ps_mtx);	/* sysctl reads them under it */
 		for (; c < ea.argc; c++) {
 			size_t l = strlen(q) + 1;
 			if (n + l > sizeof(p->p_p->ps_args))
@@ -563,24 +569,27 @@ again:
 		}
 		p->p_p->ps_argslen = (int)n;
 		p->p_p->ps_argc = c;
+		mtx_leave(&p->p_p->ps_mtx);
 	}
 	if (p->p_p->ps_textvp)
 		vrele(p->p_p->ps_textvp);
 	p->p_p->ps_textvp = vp;
 	vp = NULL;
-	p->p_p->ps_flags |= PS_EXEC;
+	PSFLAG_SET(p->p_p, PS_EXEC);
 	/* Linux binaries keep the linux_sysent ABI across exec(2) */
 	if (li.linux)
-		p->p_p->ps_flags |= PS_LINUX;
+		PSFLAG_SET(p->p_p, PS_LINUX);
 	else
-		p->p_p->ps_flags &= ~PS_LINUX;
+		PSFLAG_CLR(p->p_p, PS_LINUX);
 	p->p_p->ps_kbind_addr = 0;	/* the new ld.so registers again */
 	knote(&p->p_p->ps_klist, NOTE_EXEC);	/* EVFILT_PROC */
 	if (p->p_p->ps_flags & PS_TRACED)	/* the tracer sees the new image */
 		psignal(p, SIGTRAP);
 	if (p->p_p->ps_flags & PS_PPWAIT) {
-		p->p_p->ps_flags &= ~PS_PPWAIT;	/* vfork parent resumes */
+		PROCTREE_LOCK();	/* the parent sleeps on it with this interlock */
+		PSFLAG_CLR(p->p_p, PS_PPWAIT);	/* vfork parent resumes */
 		wakeup(p->p_p->ps_pptr);
+		PROCTREE_UNLOCK();
 	}
 	p->p_name[0] = '\0';
 	/* a dynamic program starts in ld.so, which finds it through auxv */

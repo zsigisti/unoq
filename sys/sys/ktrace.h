@@ -35,6 +35,7 @@
 #include <sys/uio.h>
 #include <sys/syslimits.h>
 #include <sys/signal.h>
+#include <sys/rwlock.h>
 #include <sys/time.h>
 
 /*
@@ -227,6 +228,8 @@ void ktrpledge(struct proc *, int, uint64_t, int);
 void ktrpinsyscall(struct proc *, int, int, vaddr_t);
 
 void ktrcleartrace(struct process *);
+void ktrcleartrace_locked(struct process *);
+extern struct rwlock ktrace_rwl;
 void ktrsettrace(struct process *, int, struct vnode *, struct ucred *);
 
 void    ktrstruct(struct proc *, const char *, const void *, size_t);

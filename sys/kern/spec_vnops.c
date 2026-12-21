@@ -395,14 +395,24 @@ static struct tty *
 ctty(struct proc *p)
 {
 	struct session *s;
+	struct tty *tp = NULL;
 
-	if (!(p->p_p->ps_flags & PS_CONTROLT) || p->p_p->ps_pgrp == NULL)
+	if (!(p->p_p->ps_flags & PS_CONTROLT))
 		return NULL;
-	s = p->p_p->ps_pgrp->pg_session;
-	/* a pty may have been handed to another session since */
-	if (s->s_ttyp && s->s_ttyp != constty && s->s_ttyp->t_session != s)
-		return NULL;
-	return s->s_ttyp;
+	/*
+	 * The tty itself outlives this (ttys are not freed while a vnode
+	 * names them); only the session links need the lock.
+	 */
+	PROCTREE_LOCK();
+	if (p->p_p->ps_pgrp != NULL) {
+		s = p->p_p->ps_pgrp->pg_session;
+		tp = s->s_ttyp;
+		/* a pty may have been handed to another session since */
+		if (tp && tp != constty && tp->t_session != s)
+			tp = NULL;
+	}
+	PROCTREE_UNLOCK();
+	return tp;
 }
 
 static int

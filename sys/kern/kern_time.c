@@ -136,12 +136,18 @@ tv2ticks(const struct timeval *tv)
 	return t ? t : (tv->tv_usec ? 1 : 0);
 }
 
+/*
+ * ps_itimer/ps_alarm_tick: the process's ps_mtx.  next_alarm: written
+ * under proctree_mtx, read by hardclock as a hint (a stale value costs
+ * one early or late alarmd pass).
+ */
 static void
 recompute_next(void)
 {
 	struct process *p;
 	uint64_t n = 0;
 
+	PROCTREE_ASSERT();
 	LIST_FOREACH(p, &allprocess, ps_list)
 		if (p->ps_alarm_tick && (n == 0 || p->ps_alarm_tick < n))
 			n = p->ps_alarm_tick;
@@ -153,22 +159,32 @@ alarmd(void *arg)
 {
 	struct process *p;
 
-	KERNEL_LOCK();
 	for (;;) {
+		PROCTREE_LOCK();
 		LIST_FOREACH(p, &allprocess, ps_list) {
+			int fire = 0;
+
 			if (!p->ps_alarm_tick || p->ps_alarm_tick > ticks)
 				continue;
-			prsignal(p, SIGALRM);
-			uint64_t iv = tv2ticks(&p->ps_itimer.it_interval);
-			if (iv)
-				p->ps_alarm_tick = ticks + iv;
-			else {
-				p->ps_alarm_tick = 0;
-				timerclear(&p->ps_itimer.it_value);
+			mtx_enter(&p->ps_mtx);
+			if (p->ps_alarm_tick && p->ps_alarm_tick <= ticks) {
+				uint64_t iv = tv2ticks(&p->ps_itimer.it_interval);
+				fire = 1;
+				if (iv)
+					p->ps_alarm_tick = ticks + iv;
+				else {
+					p->ps_alarm_tick = 0;
+					timerclear(&p->ps_itimer.it_value);
+				}
 			}
+			mtx_leave(&p->ps_mtx);
+			if (fire)
+				prsignal(p, SIGALRM);	/* takes ps_mtx itself */
 		}
 		recompute_next();
-		tsleep(&alarm_chan, 0, "alarm", 0);
+		/* no wakeup is lost: hardclock keeps waking while due */
+		msleep_nsec(&alarm_chan, &proctree_mtx, PNORELOCK, "alarm",
+		    INFSLP);
 	}
 }
 
@@ -323,9 +339,11 @@ sys_nanosleep(SYSARGS)
 	return err;
 }
 
+/* ps_mtx held */
 static void
 itimer_get(struct proc *p, struct itimerval *itv)
 {
+	MUTEX_ASSERT_LOCKED(&p->p_p->ps_mtx);
 	*itv = p->p_p->ps_itimer;
 	if (p->p_p->ps_alarm_tick) {
 		uint64_t left = p->p_p->ps_alarm_tick > ticks ?
@@ -343,8 +361,11 @@ sys_getitimer(SYSARGS)
 
 	if ((int)args[0] != ITIMER_REAL) {
 		memset(&itv, 0, sizeof(itv));
-	} else
+	} else {
+		mtx_enter(&p->p_p->ps_mtx);
 		itimer_get(p, &itv);
+		mtx_leave(&p->p_p->ps_mtx);
+	}
 	return copyout(&itv, (void *)args[1], sizeof(itv));
 }
 
@@ -364,7 +385,6 @@ sys_setitimer(SYSARGS)
 		}
 		return 0;
 	}
-	itimer_get(p, &old);
 	if (args[1]) {
 		if ((err = copyin((void *)args[1], &itv, sizeof(itv))) != 0)
 			return err;
@@ -372,6 +392,11 @@ sys_setitimer(SYSARGS)
 		    itv.it_interval.tv_usec < 0 ||
 		    itv.it_interval.tv_usec >= 1000000)
 			return EINVAL;
+	}
+	PROCTREE_LOCK();	/* for next_alarm */
+	mtx_enter(&p->p_p->ps_mtx);
+	itimer_get(p, &old);
+	if (args[1]) {
 		p->p_p->ps_itimer = itv;
 		if (timerisset(&itv.it_value)) {
 			p->p_p->ps_alarm_tick = ticks + tv2ticks(&itv.it_value);
@@ -380,6 +405,8 @@ sys_setitimer(SYSARGS)
 		} else
 			p->p_p->ps_alarm_tick = 0;
 	}
+	mtx_leave(&p->p_p->ps_mtx);
+	PROCTREE_UNLOCK();
 	if (args[2])
 		return copyout(&old, (void *)args[2], sizeof(old));
 	return 0;
@@ -459,39 +486,53 @@ prio_each(struct proc *p, int which, id_t who,
 	struct process *pr;
 	int found = 0, err = 0, e;
 
+	/* fn runs under proctree_mtx and the target's ps_mtx */
+	if (which == PRIO_USER && who == 0)
+		who = p->p_ucred->cr_uid;
+	PROCTREE_LOCK();
 	switch (which) {
 	case PRIO_PROCESS:
 		pr = who == 0 ? p->p_p : prfind((pid_t)who);
 		if (pr == NULL || (pr->ps_flags & PS_ZOMBIE))
-			return ESRCH;
-		return fn(p, pr, arg);
+			break;
+		found = 1;
+		mtx_enter(&pr->ps_mtx);
+		err = fn(p, pr, arg);
+		mtx_leave(&pr->ps_mtx);
+		break;
 	case PRIO_PGRP: {
 		struct pgrp *pg = who == 0 ? p->p_p->ps_pgrp :
 		    pgfind((pid_t)who);
 		if (pg == NULL)
-			return ESRCH;
+			break;
 		LIST_FOREACH(pr, &pg->pg_members, ps_pglist)
 			if (!(pr->ps_flags & PS_ZOMBIE)) {
 				found = 1;
+				mtx_enter(&pr->ps_mtx);
 				if ((e = fn(p, pr, arg)) != 0)
 					err = e;
+				mtx_leave(&pr->ps_mtx);
 			}
 		break;
 	}
 	case PRIO_USER:
-		if (who == 0)
-			who = p->p_ucred->cr_uid;
-		LIST_FOREACH(pr, &allprocess, ps_list)
-			if (!(pr->ps_flags & (PS_ZOMBIE | PS_SYSTEM)) &&
-			    pr->ps_ucred->cr_uid == (uid_t)who) {
+		LIST_FOREACH(pr, &allprocess, ps_list) {
+			if (pr->ps_flags & (PS_ZOMBIE | PS_SYSTEM))
+				continue;
+			mtx_enter(&pr->ps_mtx);
+			if (pr->ps_ucred->cr_uid == (uid_t)who) {
 				found = 1;
 				if ((e = fn(p, pr, arg)) != 0)
 					err = e;
 			}
+			mtx_leave(&pr->ps_mtx);
+		}
 		break;
 	default:
-		return EINVAL;
+		err = EINVAL;
+		found = 1;
 	}
+	PROCTREE_UNLOCK();
 	return found ? err : ESRCH;
 }
 
