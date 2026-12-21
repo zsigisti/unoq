@@ -187,12 +187,24 @@ lbn_path(struct fs *fs, daddr_t lbn, int *levels, long idx[3])
 	return 3;
 }
 
+/* How many of the n block pointers at ent lie one after the other. */
+static int
+adjacent(struct fs *fs, const int64_t *ent, int n)
+{
+	int i = 1;
+
+	while (i < n && ent[i] == ent[0] + i * fs->fs_frag)
+		i++;
+	return i;
+}
+
 /*
  * Map (and with alloc, create) the block for lbn; data blocks created
- * here are full blocks (indirect range) and are zeroed.
+ * here are full blocks (indirect range) and are zeroed.  With runp: how
+ * many blocks from lbn on, at most *runp, are adjacent on the disk.
  */
 static int
-bmap_ind(struct inode *ip, daddr_t lbn, int alloc, daddr_t *bnp)
+bmap_ind(struct inode *ip, daddr_t lbn, int alloc, daddr_t *bnp, int *runp)
 {
 	struct fs *fs = ip->i_fs;
 	struct ffsmount *ump = ip->i_ump;
@@ -238,8 +250,12 @@ bmap_ind(struct inode *ip, daddr_t lbn, int alloc, daddr_t *bnp)
 			bdwrite(nbp);
 			ent[idx[l]] = nb;
 			bdwrite(bp);
-		} else
+		} else {
+			if (runp != NULL && nb != 0 && l == levels - 1)
+				*runp = adjacent(fs, &ent[idx[l]],
+				    (int)MIN((long)*runp, NINDIR(fs) - idx[l]));
 			brelse(bp);
+		}
 		if (nb == 0) {
 			*bnp = 0;
 			return 0;
@@ -250,14 +266,23 @@ bmap_ind(struct inode *ip, daddr_t lbn, int alloc, daddr_t *bnp)
 	return 0;
 }
 
-int
-ffs_bmap(struct inode *ip, daddr_t lbn, daddr_t *bnp)
+static int
+ffs_bmap_run(struct inode *ip, daddr_t lbn, daddr_t *bnp, int *runp)
 {
 	if (lbn < NDADDR) {
 		*bnp = DIP(ip)->di_db[lbn];
+		if (runp != NULL && *bnp != 0)
+			*runp = adjacent(ip->i_fs, &DIP(ip)->di_db[lbn],
+			    (int)MIN((daddr_t)*runp, NDADDR - lbn));
 		return 0;
 	}
-	return bmap_ind(ip, lbn, 0, bnp);
+	return bmap_ind(ip, lbn, 0, bnp, runp);
+}
+
+int
+ffs_bmap(struct inode *ip, daddr_t lbn, daddr_t *bnp)
+{
+	return ffs_bmap_run(ip, lbn, bnp, NULL);
 }
 
 static int
@@ -299,11 +324,11 @@ ffs_balloc(struct inode *ip, off_t off, int size, int clear)
 	}
 	if (lbn >= NDADDR) {
 		daddr_t was;
-		if ((err = bmap_ind(ip, lbn, 0, &was)) != 0)
+		if ((err = bmap_ind(ip, lbn, 0, &was, NULL)) != 0)
 			return err;
 		if (was)
 			return 0;
-		return bmap_ind(ip, lbn, 1, &bn);
+		return bmap_ind(ip, lbn, 1, &bn, NULL);
 	}
 	long want = blksz(ip, lbn, nsz);
 	bn = DIP(ip)->di_db[lbn];
@@ -477,28 +502,22 @@ ffs_truncate(struct inode *ip, off_t length)
 /* ---- file I/O ---- */
 
 /*
- * How many blocks behind lbn (at bn) to read along with it: as far as
- * they are adjacent on the disk, full-sized, and wanted, because this
- * request goes on that far or the file is being read in order (then the
- * run doubles each time, up to MAXRUN).
+ * How many blocks behind lbn to read along with it, of the `adj' that
+ * follow it on the disk: as many as this request goes on for, or if the
+ * file is being read in order twice as many as last time, up to MAXRUN.
  */
 static int
-ffs_readahead(struct inode *ip, daddr_t lbn, daddr_t bn, size_t want)
+ffs_readahead(struct inode *ip, daddr_t lbn, int adj, size_t want)
 {
 	struct fs *fs = ip->i_fs;
-	daddr_t last = lblkno(fs, DIP(ip)->di_size), nb;
-	int max = MAXRUN >> fs->fs_bshift, run = 1, n = 0;
+	int max = MAXRUN >> fs->fs_bshift, run = 1, n;
 
 	if (lbn == __atomic_load_n(&ip->i_ranext, __ATOMIC_RELAXED))
 		run = MIN(max, MAX(4, 2 * __atomic_load_n(&ip->i_rarun,
 		    __ATOMIC_RELAXED)));
 	__atomic_store_n(&ip->i_rarun, run, __ATOMIC_RELAXED);
-	run = MIN(max, MAX(run, (int)MIN(howmany(want, (size_t)fs->fs_bsize),
-	    (size_t)max)));
-	while (n + 1 < run && lbn + n + 1 < last &&
-	    ffs_bmap(ip, lbn + n + 1, &nb) == 0 &&
-	    nb == bn + (n + 1) * fs->fs_frag)
-		n++;
+	n = MIN(adj, MAX(run, (int)MIN(howmany(want, (size_t)fs->fs_bsize),
+	    (size_t)max)) - 1);
 	__atomic_store_n(&ip->i_ranext, (int)(lbn + n + 1), __ATOMIC_RELAXED);
 	return n;
 }
@@ -513,6 +532,14 @@ ffs_rdwr(struct inode *ip, struct uio *uio, int ioflag)
 	if (uio->uio_offset < 0)
 		return EINVAL;
 	if (uio->uio_rw == UIO_READ) {
+		/*
+		 * The last mapping looked up: mlbn is at mbn, and mrun
+		 * blocks from there on are adjacent.  Good for this call,
+		 * which holds the mount lock.
+		 */
+		daddr_t mlbn = 0, mbn = 0, last = lblkno(fs, DIP(ip)->di_size);
+		int mrun = 0, max = MAXRUN >> fs->fs_bshift;
+
 		while (uio->uio_resid > 0 &&
 		    (uint64_t)uio->uio_offset < DIP(ip)->di_size) {
 			daddr_t lbn = lblkno(fs, uio->uio_offset), bn;
@@ -520,8 +547,16 @@ ffs_rdwr(struct inode *ip, struct uio *uio, int ioflag)
 			long bs = blksz(ip, lbn, DIP(ip)->di_size);
 			size_t n = MIN((size_t)(bs - off), uio->uio_resid);
 			n = MIN(n, DIP(ip)->di_size - uio->uio_offset);
-			if ((err = ffs_bmap(ip, lbn, &bn)) != 0)
-				break;
+			if (lbn >= mlbn + mrun) {
+				mlbn = lbn;
+				mrun = 2 * max;
+				if ((err = ffs_bmap_run(ip, lbn, &mbn,
+				    &mrun)) != 0)
+					break;
+				if (mbn == 0)
+					mrun = 0;
+			}
+			bn = mbn == 0 ? 0 : mbn + (lbn - mlbn) * fs->fs_frag;
 			if (bn == 0) {
 				static const char zeros[512];
 				err = uiomove((void *)zeros, MIN(n, sizeof(zeros)),
@@ -530,9 +565,10 @@ ffs_rdwr(struct inode *ip, struct uio *uio, int ioflag)
 				struct buf *bp;
 				bp = getblk(dev, fsbtodb(fs, bn), bs);
 				if (!(bp->b_flags & B_DONE) &&
-				    (err = bread_more(bp, bs == fs->fs_bsize ?
-				    ffs_readahead(ip, lbn, bn, off +
-				    uio->uio_resid) : 0)) != 0) {
+				    (err = bread_more(bp, lbn < last ?
+				    ffs_readahead(ip, lbn, (int)MIN((daddr_t)
+				    mrun - (lbn - mlbn), last - lbn) - 1,
+				    off + uio->uio_resid) : 0)) != 0) {
 					brelse(bp);
 					break;
 				}

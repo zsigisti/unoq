@@ -82,7 +82,7 @@ fault path running under the per-vmspace `vm_lock` instead of the giant lock (sa
 
 crux's fork and fork+exec are slower than a small C program's because crux itself is a large
 process (fork costs per resident page, see below). File write + `fsync` varies between 13 and
-19 MB/s from run to run: that is the eMMC's own write speed.
+19 MB/s from run to run (one 16 KiB block per command then; see Storage).
 
 For scale, a laptop with an i5-1245U scores 1055 single-threaded and 3793 multi-threaded.
 
@@ -174,7 +174,7 @@ HS (sha256). On top of that, at HS400:
 - swaptest writes 1.8 GiB of pages to swap and reads them back intact
 - `fsck -n` of `/home` is clean
 
-Boot options: `emmc=hs200` or `emmc=ddr52` caps the mode, and `emmc=keep` leaves the
+Boot options: `emmc=nocache` leaves the write cache off, `emmc=hs200` or `emmc=ddr52` caps the mode, and `emmc=keep` leaves the
 firmware's mode. The PIO fallback (no DMA) is 6.4 MB/s at the firmware's clock. Long waits
 sleep on the controller interrupt with the giant lock dropped, so a transfer does not hold a
 CPU or the kernel.
@@ -287,6 +287,39 @@ The benchmark found three bugs, all fixed on the branch:
 - the FFS fragment search began at block 0 of the group; it now starts at `cg_frotor`
   (65 → 32 us per cycle in churntest).
 
+## Storage (branch `nogiant`, 2026-12-21)
+
+Before is `2f5518e`, after is the storage change on top of it; same board, `crux unoq`
+twice before and three times after, the file read and the `sync` with `dd` (128 MiB,
+/home unmounted and mounted again before the read).
+
+| Measurement | before | after |
+|---|---|---|
+| file write 64 MiB + fsync | 24.3-24.4 MB/s | 91-99 MB/s |
+| `sync` of a 128 MiB file | 4.23 s | 2.3 s |
+| file read, not cached | 107 MB/s | 234-241 MB/s |
+| 4K write + fsync, p50 | 1214 us | 889-1100 us |
+| raw seq read | 158-191 MB/s | 237-238 MB/s |
+| raw seq read, 64 KiB requests | 179-181 MB/s | 244-245 MB/s |
+| file read, cached, 64K | 2140-2154 MB/s | 2222 MB/s |
+
+What changed:
+- Dirty buffers are kept in disk order and adjacent ones leave as one command (up to
+  256 KiB). They used to go out one 16 KiB block at a time, newest first.
+- File reads fetch adjacent blocks the same way, ahead of a sequential reader.
+- The eMMC's 512 KiB write cache is on. `fsync`, `sync`, unmount, reboot and the 5 s syncer
+  end with a cache flush. `emmc=nocache` leaves it off.
+
+The raw reads did not change in the driver. crux reads the area just past 1 GiB, which read
+at 185 MB/s while the rest of the card gave 244-253; the later runs no longer show it. The
+likely reason is the state of the flash there, not measured further.
+
+Bugs found on the way (`tests/fs/storetest` covers the first three):
+- Shortening a file whose last block was only in memory lost the part that stays.
+- A block freed while the syncer had it queued could be written after its reuse.
+- `fsync` returned while the syncer was still writing some of the blocks, and never
+  reported a write error.
+
 ## Beating Linux everywhere: what has to change
 
 Every row where Linux is ahead, the change that closes it, and roughly how big it is.
@@ -380,8 +413,8 @@ What `crux unoq` shows is slow, worst first.
    see Current numbers.
 4. **Page fault.** 1.1 us per anonymous page (exception, map lookup, table walks, zeroing);
    about what Linux takes on an A53.
-5. **eMMC writes.** 23-25 MB/s write + `fsync` at HS400 is the card's programming speed, not
-   the bus; random 4K reads (178 us at queue depth 1) are the card's own latency too. Command
+5. **eMMC writes.** 91-99 MB/s write + `fsync` with merged commands (see Storage); random 4K
+   reads (178 us at queue depth 1) are the card's own latency. Command
    queueing (CQE, which the device tree allows) would overlap requests.
 
 Isolating one path: this C program (built with `tools/xcc`) is how the fork cost was pinned
