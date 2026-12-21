@@ -754,7 +754,7 @@ sched_userret(struct proc *p)
 
 /*
  * Once a second: the load average and every thread's %cpu.  A thread so
- * it can walk allthreads under the giant lock.
+ * it can sleep between passes.
  */
 static const uint32_t cexp[3] = {	/* exp(-1/60), exp(-1/300), exp(-1/900) */
 	2014, 2041, 2046
@@ -780,6 +780,7 @@ schedcpu_once(void)
 		sched_loadavg[i] = (cexp[i] * sched_loadavg[i] +
 		    nrun * FSCALE * (FSCALE - cexp[i])) >> FSHIFT;
 
+	PROCTREE_LOCK();	/* allthreads */
 	LIST_FOREACH(p, &allthreads, p_list) {
 		if (p->p_stat == SIDL || p->p_stat == SZOMB ||
 		    p == cpu_info[p->p_cpu].ci_idleproc)
@@ -790,6 +791,7 @@ schedcpu_once(void)
 		    (uint64_t)(FSCALE - CCPU) * (ticks1 * FSCALE / hz))
 		    >> FSHIFT);
 	}
+	PROCTREE_UNLOCK();
 }
 
 static void
@@ -974,8 +976,13 @@ sleep_interlocked(const volatile void *chan, int pri, const char *wmesg,
 	uint64_t daif = INTR_KEEP;
 
 	KASSERT(p != curcpu()->ci_idleproc);
-	if (pri & PCATCH) {
-		/* check before sleeping so a pending signal is not lost */
+	/*
+	 * Check before sleeping so a pending signal is not lost.  Not with an
+	 * interlock held: acting on a signal takes proctree_mtx and ps_mtx
+	 * and may stop the thread; the check under sched_lock below catches
+	 * it instead and lets go of the interlock first.
+	 */
+	if ((pri & PCATCH) && unlock == NULL) {
 		if ((err = sleep_signal_check(p)) != 0)
 			goto signalled_unlock;
 	}
@@ -987,9 +994,24 @@ sleep_interlocked(const volatile void *chan, int pri, const char *wmesg,
 	 * giant lock is a plain store, fine under sched_lock.
 	 */
 	spin_lock(&sched_lock);
-	if ((pri & PCATCH) && ((p->p_siglist | p->p_p->ps_siglist) &
-	    ~p->p_sigmask)) {
+	/*
+	 * A signal, stop or single-threading posted since the check: the
+	 * poster changed it before taking sched_lock, so it is visible here,
+	 * and anything later finds us asleep and wakes us.  sigwait's
+	 * diverted (blocked) signals count too.
+	 */
+	if ((pri & PCATCH) && (((p->p_siglist | p->p_p->ps_siglist) &
+	    (~p->p_sigmask | p->p_sigdivert)) ||
+	    (p->p_p->ps_flags & PS_STOPPED) ||
+	    (p->p_p->ps_single != NULL && p->p_p->ps_single != p))) {
 		spin_unlock(&sched_lock);
+		if (unlock != NULL) {
+			/* the interlock goes first; the caller rechecks */
+			daif = unlock(arg);
+			if (daif != INTR_KEEP)
+				intr_restore(daif);
+			return sleep_signal_check(p);
+		}
 		if ((err = sleep_signal_check(p)) != 0)
 			goto signalled_unlock;
 		spin_lock(&sched_lock);
@@ -1014,16 +1036,16 @@ sleep_interlocked(const volatile void *chan, int pri, const char *wmesg,
 		agtimer_hr_arm(p->p_sleepns);
 	}
 	if (pri & PCATCH)
-		p->p_flag |= P_SINTR;
+		PFLAG_SET(p, P_SINTR);
 	else
-		p->p_flag &= ~P_SINTR;
+		PFLAG_CLR(p, P_SINTR);
 	p->p_stat = SSLEEP;
 	TAILQ_INSERT_TAIL(&sleepq, p, p_runq);
 	if (unlock)
 		daif = unlock(arg);
 	depth = kernel_lock_release_all();
 	mi_switch();
-	p->p_flag &= ~P_SINTR;
+	PFLAG_CLR(p, P_SINTR);
 	p->p_wchan = NULL;
 	p->p_sleepend = 0;
 	p->p_sleepns = 0;

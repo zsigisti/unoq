@@ -269,20 +269,6 @@ sys_fpathconf(SYSARGS)
 
 /* ---- waitid ---- */
 
-/* process_zap() in kern_exit.c is static; reap a reported zombie here */
-static void
-waitid_zap(struct process *pr)
-{
-	leavepgrp(pr);
-	LIST_REMOVE(pr, ps_list);
-	LIST_REMOVE(pr, ps_sibling);
-	crfree(pr->ps_ucred);
-	if (pr->ps_sigacts != process0.ps_sigacts)
-		free(pr->ps_sigacts, M_DEVBUF, sizeof(struct sigacts));
-	nprocs--;
-	process_free(pr);
-}
-
 static void
 fill_sigchld(siginfo_t *si, struct process *pr, int code, int status)
 {
@@ -316,6 +302,11 @@ sys_waitid(SYSARGS)
 	if (!(options & (WEXITED | WSTOPPED | WCONTINUED)))
 		return EINVAL;
 
+	/*
+	 * Under proctree_mtx: the children, their flags and a zombie's
+	 * remains.  The siginfo is made under it and copied out after.
+	 */
+	PROCTREE_LOCK();
 	for (;;) {
 		nfound = 0;
 		LIST_FOREACH(pr, &qr->ps_children, ps_sibling) {
@@ -343,13 +334,15 @@ sys_waitid(SYSARGS)
 				else
 					fill_sigchld(&si, pr, CLD_EXITED,
 					    WEXITSTATUS(pr->ps_xstat));
-				if (!(options & WNOWAIT)) {
-					qr->ps_cuticks += pr->ps_uticks +
-					    qr->ps_cuticks;
-					qr->ps_csticks += pr->ps_sticks +
-					    qr->ps_csticks;
-					waitid_zap(pr);
+				if (options & WNOWAIT) {
+					PROCTREE_UNLOCK();
+					return copyout(&si, usi, sizeof(si));
 				}
+				qr->ps_cuticks += pr->ps_uticks + pr->ps_cuticks;
+				qr->ps_csticks += pr->ps_sticks + pr->ps_csticks;
+				process_zap_unlink(pr);
+				PROCTREE_UNLOCK();
+				process_zap_free(pr);
 				return copyout(&si, usi, sizeof(si));
 			}
 			if ((pr->ps_flags & PS_STOPPED) &&
@@ -361,27 +354,34 @@ sys_waitid(SYSARGS)
 				if (!want)
 					continue;
 				if (!(options & WNOWAIT))
-					pr->ps_flags |= PS_WAITED;
+					PSFLAG_SET(pr, PS_WAITED);
 				fill_sigchld(&si, pr,
 				    traced ? CLD_TRAPPED : CLD_STOPPED,
 				    WSTOPSIG(pr->ps_xstat));
+				PROCTREE_UNLOCK();
 				return copyout(&si, usi, sizeof(si));
 			}
 			if ((options & WCONTINUED) &&
 			    (pr->ps_flags & PS_CONTINUED)) {
 				if (!(options & WNOWAIT))
-					pr->ps_flags &= ~PS_CONTINUED;
+					PSFLAG_CLR(pr, PS_CONTINUED);
 				fill_sigchld(&si, pr, CLD_CONTINUED, 0);
+				PROCTREE_UNLOCK();
 				return copyout(&si, usi, sizeof(si));
 			}
 		}
-		if (nfound == 0)
+		if (nfound == 0) {
+			PROCTREE_UNLOCK();
 			return ECHILD;
+		}
 		if (options & WNOHANG) {
+			PROCTREE_UNLOCK();
 			memset(&si, 0, sizeof(si));
 			return copyout(&si, usi, sizeof(si));
 		}
-		if ((err = tsleep(qr, PCATCH, "waitid", 0)) != 0)
+		if ((err = msleep(qr, &proctree_mtx, PCATCH, "waitid", 0)) != 0) {
+			PROCTREE_UNLOCK();
 			return err;
+		}
 	}
 }

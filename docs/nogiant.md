@@ -65,4 +65,22 @@ hour of mixed load, `fsck` of root and /home.
 
 ## Progress
 
-(updated as steps land)
+- **Step 1, VM** (39233e6): faults take the address-space lock shared;
+  PTE changes under `pm_lock`; `pmap_prepare()` builds tables before.
+- **Step 2, processes**: `proctree_mtx` (process/thread lists, groups,
+  sessions, parent links, tty `t_pgrp`/`t_session`, SIGIO ownership,
+  `next_alarm`) and `ps_mtx` (threads, credentials, signal state, itimers,
+  `ps_vmspace`, exec args).  `ps_holdcnt` keeps a process's memory while
+  something uses it unlocked (threads, ptrace copies, ktrace, vfork);
+  wait4/waitid free a zombie only at 0.  Flags change atomically
+  (`PFLAG_*`/`PSFLAG_*`).  ktrace state is under `ktrace_rwl`.  Signals,
+  exit, fork, wait, exec's vfork wakeup, ptrace, ps/top sysctls,
+  priorities, itimers, pagedaemon/swapoff walks, job control and the
+  kqueue process filter no longer need the giant lock (it is still taken
+  at syscall entry until step 9).
+  Left for step 3: `uipc_compat.c` KERN_FILE walks processes' fd tables
+  under the giant lock.
+  QEMU, 4 vCPU, witness: pttest 26/26, kqtest 31/31, sigiotest 19/19,
+  ipc tests, smpstress, fork storm, job control, ktrace/kdump,
+  filemaptest: all pass, no witness reports.  thrtest's `smp` case fails
+  2 runs in 15 on master and on this branch alike (QEMU vCPU parallelism).

@@ -184,8 +184,10 @@ ptsclose(dev_t dev, int flag, struct proc *p)
 	ttyclose(tp, p);
 	if (tp->t_openers == 0) {
 		/* last close: the terminal leaves its session */
+		PROCTREE_LOCK();
 		tp->t_session = NULL;
 		tp->t_pgrp = NULL;
+		PROCTREE_UNLOCK();
 		ttyflush(tp, FREAD);
 		/* like OpenBSD's ttyclose() dropping carrier */
 		pti->pt_flags |= PF_SLAVEGONE;
@@ -466,7 +468,9 @@ ptyioctl(struct pt_softc *pti, int master, u_long cmd, void *data, int flag,
 			return ENOTTY;
 		case TIOCGPGRP:
 			/* the master need not be in the slave's session */
+			PROCTREE_LOCK();
 			*(int *)data = tp->t_pgrp ? tp->t_pgrp->pg_id : 0;
+			PROCTREE_UNLOCK();
 			return 0;
 		case TIOCPKT:
 			if (*(int *)data) {
@@ -505,7 +509,7 @@ ptyioctl(struct pt_softc *pti, int master, u_long cmd, void *data, int flag,
 				return EINVAL;
 			if (!(tp->t_lflag & NOFLSH))
 				ttyflush(tp, FREAD | FWRITE);
-			pgsignal(tp->t_pgrp, sig, 1);
+			tty_pgsignal(tp, sig);
 			return 0;
 		}
 		case FIONREAD:

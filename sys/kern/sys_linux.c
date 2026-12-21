@@ -864,8 +864,11 @@ linux_kill(SYSARGS)
 		return EINVAL;
 	memcpy(a, args, sizeof(a));
 	/* linux kill(0, sig) means the caller's process group */
-	if (a[0] == 0)
+	if (a[0] == 0) {
+		PROCTREE_LOCK();
 		a[0] = (uint64_t)(int64_t)(-p->p_p->ps_pgrp->pg_id);
+		PROCTREE_UNLOCK();
+	}
 	a[1] = sig < 0 ? 0 : sig;
 	return sys_kill(p, a, retval);
 }
@@ -1432,9 +1435,13 @@ linux_sched_getaffinity(SYSARGS)
 
 	if (len < sizeof(m) || (len & (sizeof(long) - 1)))
 		return EINVAL;
-	if (args[0] != 0 && (pid_t)args[0] != p->p_p->ps_pid &&
-	    prfind((pid_t)args[0]) == NULL)
-		return ESRCH;
+	if (args[0] != 0 && (pid_t)args[0] != p->p_p->ps_pid) {
+		PROCTREE_LOCK();
+		struct process *t = prfind((pid_t)args[0]);
+		PROCTREE_UNLOCK();
+		if (t == NULL)
+			return ESRCH;
+	}
 	retval[0] = sizeof(m);
 	return copyout(&m, (void *)args[2], sizeof(m));
 }

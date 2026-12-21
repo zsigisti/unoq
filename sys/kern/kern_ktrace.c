@@ -57,8 +57,7 @@ void	ktrinitheader(struct ktr_header *, struct proc *, int);
 int	ktrstart(struct proc *, struct vnode *, struct ucred *);
 int	ktrops(struct proc *, struct process *, int, int, struct vnode *,
 	    struct ucred *);
-int	ktrsetchildren(struct proc *, struct process *, int, int,
-	    struct vnode *, struct ucred *);
+static int ktr_collect_tree(struct process *, struct process **, int);
 int	ktrwrite(struct proc *, struct ktr_header *, const void *, size_t);
 int	ktrwrite2(struct proc *, struct ktr_header *, const void *, size_t,
 	    const void *, size_t);
@@ -68,14 +67,36 @@ int	ktrcanset(struct proc *, struct process *);
 int	vn_open(struct proc *, int, const char *, int, mode_t, struct vnode **);
 
 /*
+ * unoq: ktrace_rwl covers every process's ps_traceflag/ps_tracevp/
+ * ps_tracecred.  Changing them takes it exclusive; a trace write takes it
+ * shared just long enough to take references to the vnode and the
+ * credentials (KTRPOINT reads the flags without it: a record more or
+ * less around a change is fine).  Processes are found under
+ * proctree_mtx and held (process_hold) while the sleepable lock is taken.
+ */
+struct rwlock ktrace_rwl = RWLOCK_INITIALIZER("ktrace");
+
+/* Exit: drop the trace file. */
+void
+ktrcleartrace(struct process *pr)
+{
+	if (pr->ps_tracevp == NULL)
+		return;
+	rw_enter_write(&ktrace_rwl);
+	ktrcleartrace_locked(pr);
+	rw_exit_write(&ktrace_rwl);
+}
+
+/*
  * Clear the trace settings in a correct way (to avoid races).
  */
 void
-ktrcleartrace(struct process *pr)
+ktrcleartrace_locked(struct process *pr)
 {
 	struct vnode *vp;
 	struct ucred *cred;
 
+	rw_assert_wrlock(&ktrace_rwl);
 	if (pr->ps_tracevp != NULL) {
 		vp = pr->ps_tracevp;
 		cred = pr->ps_tracecred;
@@ -102,6 +123,7 @@ ktrsettrace(struct process *pr, int facs, struct vnode *newvp,
 
 	KASSERT(newvp != NULL);
 	KASSERT(newcred != NULL);
+	rw_assert_wrlock(&ktrace_rwl);
 
 	pr->ps_traceflag |= facs;
 
@@ -440,8 +462,9 @@ doktrace(struct vnode *vp, int ops, int facs, pid_t pid, struct proc *p)
 	struct process *pr = NULL;
 	struct ucred *cred = NULL;
 	struct pgrp *pg;
+	struct process **arr = NULL;
 	int descend = ops & KTRFLAG_DESCEND;
-	int ret = 0;
+	int ret = 0, n = 0;
 	int error = 0;
 
 	facs = facs & ~((unsigned)KTRFAC_ROOT);
@@ -462,17 +485,30 @@ doktrace(struct vnode *vp, int ops, int facs, pid_t pid, struct proc *p)
 		}
 	}
 	/*
+	 * The targets are collected and held under proctree_mtx, then
+	 * changed under ktrace_rwl (vref/vrele may sleep).
+	 */
+	arr = malloc(1024 * sizeof(*arr), M_TEMP, M_WAITOK);
+	/*
 	 * Clear all uses of the tracefile
 	 */
 	if (ops == KTROP_CLEARFILE) {
-		LIST_FOREACH(pr, &allprocess, ps_list) {
-			if (pr->ps_tracevp == vp) {
-				if (ktrcanset(p, pr))
-					ktrcleartrace(pr);
+		PROCTREE_LOCK();
+		LIST_FOREACH(pr, &allprocess, ps_list)
+			if (pr->ps_tracevp == vp && n < 1024) {
+				process_hold(pr);
+				arr[n++] = pr;
+			}
+		PROCTREE_UNLOCK();
+		rw_enter_write(&ktrace_rwl);
+		for (int i = 0; i < n; i++)
+			if (arr[i]->ps_tracevp == vp) {
+				if (ktrcanset(p, arr[i]))
+					ktrcleartrace_locked(arr[i]);
 				else
 					error = EPERM;
 			}
-		}
+		rw_exit_write(&ktrace_rwl);
 		goto done;
 	}
 	/*
@@ -492,39 +528,52 @@ doktrace(struct vnode *vp, int ops, int facs, pid_t pid, struct proc *p)
 	/*
 	 * do it
 	 */
+	PROCTREE_LOCK();
 	if (pid < 0) {
 		/*
 		 * by process group
 		 */
 		pg = pgfind(-pid);
-		if (pg == NULL) {
+		if (pg == NULL)
 			error = ESRCH;
-			goto done;
-		}
-		LIST_FOREACH(pr, &pg->pg_members, ps_pglist) {
-			if (descend)
-				ret |= ktrsetchildren(p, pr, ops, facs, vp,
-				    cred);
-			else
-				ret |= ktrops(p, pr, ops, facs, vp, cred);
-		}
+		else
+			LIST_FOREACH(pr, &pg->pg_members, ps_pglist) {
+				if (descend)
+					n += ktr_collect_tree(pr, arr + n,
+					    1024 - n);
+				else if (n < 1024) {
+					process_hold(pr);
+					arr[n++] = pr;
+				}
+			}
 	} else {
 		/*
 		 * by pid
 		 */
 		pr = prfind(pid);
-		if (pr == NULL) {
+		if (pr == NULL)
 			error = ESRCH;
-			goto done;
+		else if (descend)
+			n = ktr_collect_tree(pr, arr, 1024);
+		else {
+			process_hold(pr);
+			arr[n++] = pr;
 		}
-		if (descend)
-			ret |= ktrsetchildren(p, pr, ops, facs, vp, cred);
-		else
-			ret |= ktrops(p, pr, ops, facs, vp, cred);
 	}
+	PROCTREE_UNLOCK();
+	if (error)
+		goto done;
+	rw_enter_write(&ktrace_rwl);
+	for (int i = 0; i < n; i++)
+		ret |= ktrops(p, arr[i], ops, facs, vp, cred);
+	rw_exit_write(&ktrace_rwl);
 	if (!ret)
 		error = EPERM;
 done:
+	for (int i = 0; i < n; i++)
+		process_rele(arr[i]);
+	if (arr)
+		free(arr, M_TEMP, 1024 * sizeof(*arr));
 	return (error);
 }
 
@@ -581,23 +630,29 @@ ktrops(struct proc *curp, struct process *pr, int ops, int facs,
 		pr->ps_traceflag &= ~facs;
 		if ((pr->ps_traceflag & KTRFAC_MASK) == 0) {
 			/* cleared all the facility bits, so stop completely */
-			ktrcleartrace(pr);
+			ktrcleartrace_locked(pr);
 		}
 	}
 
 	return (1);
 }
 
-int
-ktrsetchildren(struct proc *curp, struct process *top, int ops, int facs,
-    struct vnode *vp, struct ucred *cred)
+/*
+ * The processes of top's subtree (top first), held, into arr (at most
+ * max).  proctree_mtx held.
+ */
+static int
+ktr_collect_tree(struct process *top, struct process **arr, int max)
 {
-	struct process *pr;
-	int ret = 0;
+	struct process *pr = top;
+	int n = 0;
 
-	pr = top;
+	PROCTREE_ASSERT();
 	for (;;) {
-		ret |= ktrops(curp, pr, ops, facs, vp, cred);
+		if (n < max && !(pr->ps_flags & PS_ZOMBIE)) {
+			process_hold(pr);
+			arr[n++] = pr;
+		}
 		/*
 		 * If this process has children, descend to them next,
 		 * otherwise do any siblings, and if done with this level,
@@ -607,7 +662,7 @@ ktrsetchildren(struct proc *curp, struct process *top, int ops, int facs,
 			pr = LIST_FIRST(&pr->ps_children);
 		else for (;;) {
 			if (pr == top)
-				return (ret);
+				return n;
 			if (LIST_NEXT(pr, ps_sibling) != NULL) {
 				pr = LIST_NEXT(pr, ps_sibling);
 				break;
@@ -615,25 +670,39 @@ ktrsetchildren(struct proc *curp, struct process *top, int ops, int facs,
 			pr = pr->ps_pptr;
 		}
 	}
-	/*NOTREACHED*/
+}
+
+/* the trace file and its writer's credentials, referenced; 0 if none */
+static int
+ktr_target(struct process *pr, struct vnode **vpp, struct ucred **credp)
+{
+	rw_enter_read(&ktrace_rwl);
+	*vpp = pr->ps_tracevp;
+	*credp = pr->ps_tracecred;
+	if (*vpp != NULL) {
+		vref(*vpp);
+		crhold(*credp);
+	}
+	rw_exit_read(&ktrace_rwl);
+	return *vpp != NULL;
 }
 
 int
 ktrwrite(struct proc *p, struct ktr_header *kth, const void *aux, size_t len)
 {
-	struct vnode *vp = p->p_p->ps_tracevp;
-	struct ucred *cred = p->p_p->ps_tracecred;
+	struct vnode *vp;
+	struct ucred *cred;
 	struct iovec data[2];
 	int error;
 
-	if (vp == NULL)
+	if (!ktr_target(p->p_p, &vp, &cred))
 		return 0;
-	crhold(cred);
 	data[0].iov_base = (void *)aux;
 	data[0].iov_len = len;
 	data[1].iov_len = 0;
 	kth->ktr_len = len;
 	error = ktrwriteraw(p, vp, cred, kth, data);
+	vrele(vp);
 	crfree(cred);
 	return (error);
 }
@@ -642,20 +711,20 @@ int
 ktrwrite2(struct proc *p, struct ktr_header *kth, const void *aux1,
     size_t len1, const void *aux2, size_t len2)
 {
-	struct vnode *vp = p->p_p->ps_tracevp;
-	struct ucred *cred = p->p_p->ps_tracecred;
+	struct vnode *vp;
+	struct ucred *cred;
 	struct iovec data[2];
 	int error;
 
-	if (vp == NULL)
+	if (!ktr_target(p->p_p, &vp, &cred))
 		return 0;
-	crhold(cred);
 	data[0].iov_base = (void *)aux1;
 	data[0].iov_len = len1;
 	data[1].iov_base = (void *)aux2;
 	data[1].iov_len = len2;
 	kth->ktr_len = len1 + len2;
 	error = ktrwriteraw(p, vp, cred, kth, data);
+	vrele(vp);
 	crfree(cred);
 	return (error);
 }
@@ -704,13 +773,30 @@ bad:
 	 * If error encountered, give up tracing on this vnode.
 	 */
 	printf("ktrace write failed, errno %d, tracing stopped\n", error);
-	LIST_FOREACH(pr, &allprocess, ps_list) {
-		if (pr == curp->p_p)
-			continue;
-		if (pr->ps_tracevp == vp && pr->ps_tracecred == cred)
-			ktrcleartrace(pr);
+	{
+		struct process **arr = malloc(1024 * sizeof(*arr), M_TEMP,
+		    M_WAITOK);
+		int n = 0;
+
+		PROCTREE_LOCK();
+		LIST_FOREACH(pr, &allprocess, ps_list)
+			if (pr != curp->p_p && pr->ps_tracevp == vp && n < 1024) {
+				process_hold(pr);
+				arr[n++] = pr;
+			}
+		PROCTREE_UNLOCK();
+		rw_enter_write(&ktrace_rwl);
+		for (int i = 0; i < n; i++)
+			if (arr[i]->ps_tracevp == vp &&
+			    arr[i]->ps_tracecred == cred)
+				ktrcleartrace_locked(arr[i]);
+		if (curp->p_p->ps_tracevp == vp)
+			ktrcleartrace_locked(curp->p_p);
+		rw_exit_write(&ktrace_rwl);
+		for (int i = 0; i < n; i++)
+			process_rele(arr[i]);
+		free(arr, M_TEMP, 1024 * sizeof(*arr));
 	}
-	ktrcleartrace(curp->p_p);
 	return (error);
 }
 
@@ -727,18 +813,21 @@ int
 ktrcanset(struct proc *callp, struct process *targetpr)
 {
 	struct ucred *caller = callp->p_ucred;
-	struct ucred *target = targetpr->ps_ucred;
+	struct ucred *target;
+	int ok;
 
-	if ((caller->cr_uid == target->cr_ruid &&
+	if (caller->cr_uid == 0)
+		return (1);
+	mtx_enter(&targetpr->ps_mtx);	/* setuid replaces ps_ucred */
+	target = targetpr->ps_ucred;
+	ok = caller->cr_uid == target->cr_ruid &&
 	    target->cr_ruid == target->cr_svuid &&
 	    caller->cr_rgid == target->cr_rgid &&	/* XXX */
 	    target->cr_rgid == target->cr_svgid &&
 	    (targetpr->ps_traceflag & KTRFAC_ROOT) == 0 &&
-	    !ISSET(targetpr->ps_flags, PS_SUGID)) ||
-	    caller->cr_uid == 0)
-		return (1);
-
-	return (0);
+	    !ISSET(targetpr->ps_flags, PS_SUGID);
+	mtx_leave(&targetpr->ps_mtx);
+	return (ok);
 }
 
 /* utrace(2): a user record in the trace (OpenBSD has it in sys_generic.c) */

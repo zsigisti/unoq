@@ -7,43 +7,81 @@
 #define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
 
 int sys_getpid(SYSARGS) { retval[0] = p->p_p->ps_pid; return 0; }
-int sys_getppid(SYSARGS) { retval[0] = p->p_p->ps_pptr ? p->p_p->ps_pptr->ps_pid : 0; return 0; }
+int
+sys_getppid(SYSARGS)
+{
+	struct process *pp;
+
+	PROCTREE_LOCK();	/* the parent may exit and give us to init */
+	pp = p->p_p->ps_pptr;
+	retval[0] = pp ? pp->ps_pid : 0;
+	PROCTREE_UNLOCK();
+	return 0;
+}
 int sys_getuid(SYSARGS) { retval[0] = p->p_ucred->cr_ruid; return 0; }
 int sys_geteuid(SYSARGS) { retval[0] = p->p_ucred->cr_uid; return 0; }
 int sys_getgid(SYSARGS) { retval[0] = p->p_ucred->cr_rgid; return 0; }
 int sys_getegid(SYSARGS) { retval[0] = p->p_ucred->cr_gid; return 0; }
 int sys_getthrid(SYSARGS) { retval[0] = p->p_tid; return 0; }
 int sys_issetugid(SYSARGS) { retval[0] = (p->p_p->ps_flags & PS_SUGID) != 0; return 0; }
-int sys_getpgrp(SYSARGS) { retval[0] = p->p_p->ps_pgrp->pg_id; return 0; }
+int
+sys_getpgrp(SYSARGS)
+{
+	PROCTREE_LOCK();
+	retval[0] = p->p_p->ps_pgrp->pg_id;
+	PROCTREE_UNLOCK();
+	return 0;
+}
 
 int
 sys_getpgid(SYSARGS)
 {
-	struct process *t = args[0] ? prfind((pid_t)args[0]) : p->p_p;
+	struct process *t;
+	int err = 0;
+
+	PROCTREE_LOCK();
+	t = args[0] ? prfind((pid_t)args[0]) : p->p_p;
 	if (t == NULL)
-		return ESRCH;
-	retval[0] = t->ps_pgrp->pg_id;
-	return 0;
+		err = ESRCH;
+	else
+		retval[0] = t->ps_pgrp->pg_id;
+	PROCTREE_UNLOCK();
+	return err;
 }
 
 int
 sys_getsid(SYSARGS)
 {
-	struct process *t = args[0] ? prfind((pid_t)args[0]) : p->p_p;
+	struct process *t;
+	int err = 0;
+
+	PROCTREE_LOCK();
+	t = args[0] ? prfind((pid_t)args[0]) : p->p_p;
 	if (t == NULL)
-		return ESRCH;
-	retval[0] = t->ps_pgrp->pg_session->s_sid;
-	return 0;
+		err = ESRCH;
+	else
+		retval[0] = t->ps_pgrp->pg_session->s_sid;
+	PROCTREE_UNLOCK();
+	return err;
 }
 
 int
 sys_setsid(SYSARGS)
 {
+	struct pgrp_prealloc pa;
+	int err = 0;
+
+	pgrp_prealloc(&pa, 1);
+	PROCTREE_LOCK();
 	if (p->p_p->ps_pgrp->pg_id == p->p_p->ps_pid || pgfind(p->p_p->ps_pid))
-		return EPERM;
-	enterpgrp(p->p_p, p->p_p->ps_pid, 1);
-	retval[0] = p->p_p->ps_pid;
-	return 0;
+		err = EPERM;
+	else
+		enterpgrp_locked(p->p_p, p->p_p->ps_pid, 1, &pa);
+	PROCTREE_UNLOCK();
+	pgrp_prealloc_free(&pa);
+	if (err == 0)
+		retval[0] = p->p_p->ps_pid;
+	return err;
 }
 
 int
@@ -52,30 +90,41 @@ sys_setpgid(SYSARGS)
 	pid_t pid = (pid_t)args[0], pgid = (pid_t)args[1];
 	struct process *pr = p->p_p, *t;
 	struct pgrp *pg;
+	struct pgrp_prealloc pa;
+	int err = 0;
 
 	if (pgid < 0)
 		return EINVAL;
+	pgrp_prealloc(&pa, 0);
+	PROCTREE_LOCK();
 	if (pid == 0 || pid == pr->ps_pid)
 		t = pr;
 	else {
 		t = prfind(pid);
 		if (t == NULL || t->ps_pptr != pr)
-			return ESRCH;
-		if (t->ps_pgrp->pg_session != pr->ps_pgrp->pg_session)
-			return EPERM;
-		if (t->ps_flags & PS_EXEC)
-			return EACCES;
+			err = ESRCH;
+		else if (t->ps_pgrp->pg_session != pr->ps_pgrp->pg_session)
+			err = EPERM;
+		else if (t->ps_flags & PS_EXEC)
+			err = EACCES;
 	}
-	if (t->ps_pgrp->pg_session->s_leader == t)
-		return EPERM;
-	if (pgid == 0)
-		pgid = t->ps_pid;
-	if (pgid != t->ps_pid) {
-		pg = pgfind(pgid);
-		if (pg == NULL || pg->pg_session != pr->ps_pgrp->pg_session)
-			return EPERM;
+	if (err == 0 && t->ps_pgrp->pg_session->s_leader == t)
+		err = EPERM;
+	if (err == 0) {
+		if (pgid == 0)
+			pgid = t->ps_pid;
+		if (pgid != t->ps_pid) {
+			pg = pgfind(pgid);
+			if (pg == NULL ||
+			    pg->pg_session != pr->ps_pgrp->pg_session)
+				err = EPERM;
+		}
 	}
-	return enterpgrp(t, pgid, 0);
+	if (err == 0)
+		err = enterpgrp_locked(t, pgid, 0, &pa);
+	PROCTREE_UNLOCK();
+	pgrp_prealloc_free(&pa);
+	return err;
 }
 
 static int
@@ -265,25 +314,35 @@ sys_setgroups(SYSARGS)
 int
 sys_getlogin_r(SYSARGS)
 {
-	struct session *s = p->p_p->ps_pgrp->pg_session;
-	size_t len = (size_t)args[1], n = strnlen(s->s_login,
-	    sizeof(s->s_login));
+	char login[sizeof(((struct session *)0)->s_login)];
+	size_t len = (size_t)args[1], n;
 
+	PROCTREE_LOCK();	/* the session may go with a setsid */
+	memcpy(login, p->p_p->ps_pgrp->pg_session->s_login, sizeof(login));
+	PROCTREE_UNLOCK();
+	n = strnlen(login, sizeof(login));
 	if (len < n + 1)
 		return ERANGE;
-	return copyout(s->s_login, (void *)args[0], n + 1);
+	return copyout(login, (void *)args[0], n + 1);
 }
 
 int
 sys_setlogin(SYSARGS)
 {
-	struct session *s = p->p_p->ps_pgrp->pg_session;
+	char login[sizeof(((struct session *)0)->s_login)];
 	int err;
 
 	if ((err = suser(p)) != 0)
 		return err;
-	err = copyinstr((void *)args[0], s->s_login, sizeof(s->s_login), NULL);
+	memset(login, 0, sizeof(login));
+	err = copyinstr((void *)args[0], login, sizeof(login), NULL);
 	if (err == ENAMETOOLONG)
 		err = EINVAL;
+	if (err == 0) {
+		PROCTREE_LOCK();
+		memcpy(p->p_p->ps_pgrp->pg_session->s_login, login,
+		    sizeof(login));
+		PROCTREE_UNLOCK();
+	}
 	return err;
 }

@@ -118,8 +118,14 @@ struct process {
 	u_int			ps_rtableid;	/* setrtable(2) */
 	struct sigiolst		ps_sigio;	/* SIGIO registrations */
 
-	/* kqueue (kern_event.c): EVFILT_PROC knotes and exit status */
+	/*
+	 * ps_mtx: ps_flags, ps_siglist/ps_si, every thread's p_siglist/p_si,
+	 * p_sigmask as others read it, ps_threads/ps_threadcnt, ps_single,
+	 * ps_xstat, the sigacts, and the EVFILT_PROC klist.  Order:
+	 * proctree_mtx -> ps_mtx -> sched_lock.
+	 */
 	struct mutex		ps_mtx;
+	u_int			ps_holdcnt;	/* process_hold: wait4 frees at 0 */
 	struct klist		ps_klist;
 	int			ps_xexit;	/* exit code */
 	int			ps_xsig;	/* fatal signal */
@@ -283,7 +289,32 @@ extern struct process *initprocess;
 extern struct spinlock sched_lock;
 extern int nprocs;
 
+/*
+ * proctree_mtx: allprocess, zombprocess, allthreads, pgrps and sessions
+ * (lists, counts, pg_jobc, s_leader), ps_pptr/ps_children/ps_pgrp, pid and
+ * tid allocation, nprocs, a tty's t_pgrp/t_session.  A spinning mutex,
+ * held briefly and never across a sleep.  A process stays allocated while
+ * it is held, or while the process is held (process_hold), which is how
+ * code that sleeps (copyout, ptrace I/O) keeps one.
+ */
+extern struct mutex proctree_mtx;
+#define PROCTREE_LOCK()		mtx_enter(&proctree_mtx)
+#define PROCTREE_UNLOCK()	mtx_leave(&proctree_mtx)
+#define PROCTREE_ASSERT()	MUTEX_ASSERT_LOCKED(&proctree_mtx)
+void		 process_hold(struct process *);
+void		 process_rele(struct process *);
+
 #define P_HASSIBLING(p)	((p)->p_p->ps_threadcnt > 1)
+
+/*
+ * p_flag and ps_flags are changed by more than one CPU (the thread itself,
+ * single-threading, stops, ptrace, the tty), with or without ps_mtx:
+ * every read-modify-write of them is atomic.
+ */
+#define PFLAG_SET(p, f)		__atomic_or_fetch(&(p)->p_flag, (f), __ATOMIC_RELAXED)
+#define PFLAG_CLR(p, f)		__atomic_and_fetch(&(p)->p_flag, ~(f), __ATOMIC_RELAXED)
+#define PSFLAG_SET(pr, f)	__atomic_or_fetch(&(pr)->ps_flags, (f), __ATOMIC_RELAXED)
+#define PSFLAG_CLR(pr, f)	__atomic_and_fetch(&(pr)->ps_flags, ~(f), __ATOMIC_RELAXED)
 
 /* kern_proc.c */
 struct process	*prfind(pid_t);
@@ -296,7 +327,18 @@ void		 thread_free(struct proc *);
 pid_t		 pid_alloc(void);
 pid_t		 tid_alloc(void);
 void		 process_addthread(struct process *, struct proc *);
+void		 process_removethread(struct process *, struct proc *);
+void		 process_zap_unlink(struct process *);
+void		 process_zap_free(struct process *);
 int		 enterpgrp(struct process *, pid_t, int mksess);
+struct pgrp_prealloc {
+	struct pgrp	*pg;
+	struct session	*s;
+};
+void		 pgrp_prealloc(struct pgrp_prealloc *, int mksess);
+void		 pgrp_prealloc_free(struct pgrp_prealloc *);
+int		 enterpgrp_locked(struct process *, pid_t, int mksess,
+		    struct pgrp_prealloc *);
 void		 leavepgrp(struct process *);
 void		 proc_init(void);
 void		 pgsignal(struct pgrp *, int sig, int checkctty);

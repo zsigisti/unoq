@@ -286,47 +286,58 @@ sys___thrwakeup(SYSARGS)
 
 /* ---------------- thread names ---------------- */
 
+/* a thread of p's own process, by id (ps_mtx held) */
 static struct proc *
 thread_of(struct proc *p, pid_t tid)
 {
 	struct proc *q;
 
+	MUTEX_ASSERT_LOCKED(&p->p_p->ps_mtx);
 	if (tid == 0)
 		return p;
-	q = tfind(tid);
-	if (q == NULL || q->p_p != p->p_p || (q->p_flag & P_WEXIT))
-		return NULL;
-	return q;
+	TAILQ_FOREACH(q, &p->p_p->ps_threads, p_thr_link)
+		if (q->p_tid == tid)
+			return (q->p_flag & P_WEXIT) ? NULL : q;
+	return NULL;
 }
 
 int
 sys_getthrname(SYSARGS)
 {
-	struct proc *q = thread_of(p, (pid_t)args[0]);
-	size_t len = (size_t)args[2];
+	struct proc *q;
+	char name[sizeof(q->p_name)];
+	size_t len = (size_t)args[2], n;
 
+	mtx_enter(&p->p_p->ps_mtx);
+	q = thread_of(p, (pid_t)args[0]);
+	if (q != NULL)
+		strlcpy(name, q->p_name, sizeof(name));
+	mtx_leave(&p->p_p->ps_mtx);
 	if (q == NULL)
 		return ESRCH;
-	if (len < strlen(q->p_name) + 1)
+	n = strlen(name) + 1;
+	if (len < n)
 		return ERANGE;
-	return copyout(q->p_name, (void *)args[1], strlen(q->p_name) + 1);
+	return copyout(name, (void *)args[1], n);
 }
 
 int
 sys_setthrname(SYSARGS)
 {
-	struct proc *q = thread_of(p, (pid_t)args[0]);
+	struct proc *q;
 	char buf[sizeof(q->p_name)];
 	size_t done;
 	int err;
 
-	if (q == NULL)
-		return ESRCH;
 	err = copyinstr((void *)args[1], buf, sizeof(buf), &done);
 	if (err == ENAMETOOLONG)
 		return EINVAL;
 	if (err)
 		return err;
-	strlcpy(q->p_name, buf, sizeof(q->p_name));
-	return 0;
+	mtx_enter(&p->p_p->ps_mtx);
+	q = thread_of(p, (pid_t)args[0]);
+	if (q != NULL)
+		strlcpy(q->p_name, buf, sizeof(q->p_name));
+	mtx_leave(&p->p_p->ps_mtx);
+	return q == NULL ? ESRCH : 0;
 }

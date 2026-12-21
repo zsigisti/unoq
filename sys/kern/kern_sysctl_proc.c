@@ -24,7 +24,11 @@ process_rep(struct process *pr)
 	return best ? best : pr->ps_mainproc;
 }
 
-/* t: the thread for a per-thread entry, NULL for the process entry. */
+/*
+ * t: the thread for a per-thread entry, NULL for the process entry.
+ * proctree_mtx (group, session, tty, parent) and pr's ps_mtx (threads,
+ * credentials, address space) held.
+ */
 static void
 fill_kproc(struct process *pr, struct proc *t, struct kinfo_proc *kp)
 {
@@ -153,7 +157,7 @@ sysctl_kern_proc(int *mib, u_int len, void *uold, size_t *oldlen)
 	size_t esize, want, n = 0, room;
 	struct process *pr;
 	struct proc *t;
-	struct kinfo_proc kp;
+	char *buf = NULL;
 	int err = 0, op, dothreads;
 
 	if (len != 5)
@@ -162,29 +166,46 @@ sysctl_kern_proc(int *mib, u_int len, void *uold, size_t *oldlen)
 	dothreads = (mib[1] & KERN_PROC_SHOW_THREADS) != 0;
 	esize = (size_t)mib[3];
 	want = (size_t)mib[4];
-	if (esize == 0 || esize > sizeof(kp))
+	if (esize == 0 || esize > sizeof(struct kinfo_proc))
 		return EINVAL;
 	room = uold ? MIN(*oldlen / esize, want) : 0;
+	/*
+	 * Entries are made under the locks into a kernel buffer and copied
+	 * out at the end: the list can't be walked across a copyout (it may
+	 * sleep, and processes come and go meanwhile).
+	 */
+	room = MIN(room, 16384);
+	if (room)
+		buf = malloc(room * sizeof(struct kinfo_proc), M_TEMP, M_WAITOK);
+	PROCTREE_LOCK();
 	LIST_FOREACH(pr, &allprocess, ps_list) {
-		if (TAILQ_EMPTY(&pr->ps_threads) || !match(pr, op, mib[2]))
+		mtx_enter(&pr->ps_mtx);
+		if (TAILQ_EMPTY(&pr->ps_threads) || !match(pr, op, mib[2])) {
+			mtx_leave(&pr->ps_mtx);
 			continue;
+		}
 		t = NULL;
 		do {
-			if (uold && n < room) {
-				fill_kproc(pr, t, &kp);
-				if ((err = copyout(&kp, (char *)uold + n * esize,
-				    esize)))
-					return err;
-			}
+			if (n < room)
+				fill_kproc(pr, t, (struct kinfo_proc *)buf + n);
 			n++;
 			t = t ? TAILQ_NEXT(t, p_thr_link) :
 			    TAILQ_FIRST(&pr->ps_threads);
 		} while (dothreads && t != NULL);
+		mtx_leave(&pr->ps_mtx);
 	}
+	PROCTREE_UNLOCK();
 	if (uold == NULL) {
 		*oldlen = (n + 10) * esize;	/* room to grow, as OpenBSD */
 		return 0;
 	}
+	for (size_t i = 0; i < MIN(n, room) && err == 0; i++)
+		err = copyout((struct kinfo_proc *)buf + i,
+		    (char *)uold + i * esize, esize);
+	if (buf)
+		free(buf, M_TEMP, room * sizeof(struct kinfo_proc));
+	if (err)
+		return err;
 	*oldlen = MIN(n, room) * esize;
 	return (n > room && room < want) ? ENOMEM : 0;
 }
@@ -201,16 +222,28 @@ sysctl_proc_args(int *mib, u_int len, void *uold, size_t *oldlen)
 	char *buf;
 	int err;
 
+	char args[sizeof(p->ps_args)];
+	int argc, argslen;
+
 	if (len != 3)
 		return EINVAL;
-	if ((p = prfind(mib[1])) == NULL)
+	PROCTREE_LOCK();
+	if ((p = prfind(mib[1])) == NULL) {
+		PROCTREE_UNLOCK();
 		return ESRCH;
+	}
+	mtx_enter(&p->ps_mtx);		/* exec rewrites them */
+	argc = p->ps_argc;
+	argslen = p->ps_argslen;
+	memcpy(args, p->ps_args, argslen);
+	mtx_leave(&p->ps_mtx);
+	PROCTREE_UNLOCK();
 	if (mib[2] != KERN_PROC_ARGV) {
 		*oldlen = 0;		/* no environment kept */
 		return 0;
 	}
-	ptrs = (p->ps_argc + 1) * sizeof(char *);
-	need = ptrs + p->ps_argslen;
+	ptrs = (argc + 1) * sizeof(char *);
+	need = ptrs + argslen;
 	if (uold == NULL) {
 		*oldlen = need;
 		return 0;
@@ -219,12 +252,12 @@ sysctl_proc_args(int *mib, u_int len, void *uold, size_t *oldlen)
 		return ENOMEM;
 	buf = malloc(need, M_TEMP, M_WAITOK);
 	char **v = (char **)buf, *q = buf + ptrs;
-	memcpy(q, p->ps_args, p->ps_argslen);
-	for (int i = 0; i < p->ps_argc; i++) {
+	memcpy(q, args, argslen);
+	for (int i = 0; i < argc; i++) {
 		v[i] = (char *)uold + (q - buf);
 		q += strlen(q) + 1;
 	}
-	v[p->ps_argc] = NULL;
+	v[argc] = NULL;
 	err = copyout(buf, uold, need);
 	free(buf, M_TEMP, need);
 	*oldlen = need;
