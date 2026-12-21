@@ -164,6 +164,10 @@ extra_flocktest() {
 extra_nameracetest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/nameracetest tests/namerace/nameracetest.c
 }
+# killing and reaping a group of hogs must not stall (tests/wait)
+extra_reaptest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/reaptest tests/wait/reaptest.c
+}
 # create/write/unlink cost must stay flat (tests/fs)
 extra_churntest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/churntest tests/fs/churntest.c

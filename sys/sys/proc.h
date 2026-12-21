@@ -354,6 +354,8 @@ int		 suser(struct proc *);
 /* kern_synch.c */
 int	 tsleep(const volatile void *, int pri, const char *, int timo);
 int	 tsleep_nsec(const volatile void *, int pri, const char *, uint64_t ns);
+int	 tsleep_unless(const volatile void *, int pri, const char *, int timo,
+	    int (*done)(const void *), const void *);
 int	 tsleep_until(const volatile void *, int pri, const char *, uint64_t deadline);
 uint64_t sched_hrexpire(uint64_t now, int cpu);
 void	 agtimer_hr_arm(uint64_t deadline_ns);

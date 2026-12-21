@@ -549,11 +549,19 @@ cond_init(struct cond *c)
 	c->c_wait = 1;
 }
 
+static int
+cond_signalled(const void *arg)
+{
+	const struct cond *c = arg;
+
+	return __atomic_load_n(&c->c_wait, __ATOMIC_ACQUIRE) == 0;
+}
+
 void
 cond_wait(struct cond *c, const char *wmesg)
 {
-	while (__atomic_load_n(&c->c_wait, __ATOMIC_ACQUIRE))
-		tsleep(c, PWAIT, wmesg, hz);
+	while (!cond_signalled(c))
+		tsleep_unless(c, PWAIT, wmesg, hz, cond_signalled, c);
 }
 
 void

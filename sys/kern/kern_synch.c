@@ -712,10 +712,27 @@ sched_tick(void)
 extern int selchan;
 extern volatile u_int selgen;
 
+static int sleep_common(const volatile void *, int, const char *, int,
+    uint64_t (*)(void *), void *, int (*)(const void *), const void *);
+
 int
 tsleep(const volatile void *chan, int pri, const char *wmesg, int timo)
 {
 	return sleep_interlocked(chan, pri, wmesg, timo, NULL, NULL);
+}
+
+/*
+ * tsleep unless done(arg): the condition is checked again under
+ * sched_lock, on the way to the sleep queue.  A waker that makes it true
+ * before it calls wakeup() (which takes sched_lock) is therefore never
+ * missed, without a lock of its own.  done() may not lock or sleep.
+ * Returns 0 at once when it is already true.
+ */
+int
+tsleep_unless(const volatile void *chan, int pri, const char *wmesg,
+    int timo, int (*done)(const void *), const void *arg)
+{
+	return sleep_common(chan, pri, wmesg, timo, NULL, NULL, done, arg);
 }
 
 /*
@@ -729,6 +746,14 @@ tsleep(const volatile void *chan, int pri, const char *wmesg, int timo)
 int
 sleep_interlocked(const volatile void *chan, int pri, const char *wmesg,
     int timo, uint64_t (*unlock)(void *), void *arg)
+{
+	return sleep_common(chan, pri, wmesg, timo, unlock, arg, NULL, NULL);
+}
+
+static int
+sleep_common(const volatile void *chan, int pri, const char *wmesg,
+    int timo, uint64_t (*unlock)(void *), void *arg,
+    int (*done)(const void *), const void *darg)
 {
 	struct proc *p = curproc;
 	int err = 0;
@@ -773,6 +798,10 @@ sleep_interlocked(const volatile void *chan, int pri, const char *wmesg,
 		if ((err = sleep_signal_check(p)) != 0)
 			goto signalled_unlock;
 		spin_lock(&sched_lock);
+	}
+	if (done != NULL && done(darg)) {	/* never with an interlock */
+		spin_unlock(&sched_lock);
+		return 0;
 	}
 	if (chan == &selchan && p->p_selcheck) {
 		p->p_selcheck = 0;

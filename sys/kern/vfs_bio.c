@@ -61,12 +61,11 @@ static TAILQ_HEAD(freelist_head, buf) freelist = TAILQ_HEAD_INITIALIZER(freelist
 static int		 nbufs, ndirty;
 static size_t		 bufbytes;	/* b_bufsize summed over all buffers */
 extern int		 physmem;
-static struct spinlock	 biolock;
 static struct mutex	 bcache_mtx = MUTEX_INITIALIZER_FLAGS(IPL_HIGH,
 			    "bcache", 0);
 #define BC_ASSERT()	MUTEX_ASSERT_LOCKED(&bcache_mtx)
 #define CNT_ADD(v, n)	__atomic_add_fetch(&(v), (n), __ATOMIC_RELAXED)
-extern int		 pagedaemon_chan, uvm_freewait;	/* uvm_swap.c */	/* b_flags vs. interrupt completion */
+extern int		 pagedaemon_chan, uvm_freewait;	/* uvm_swap.c */
 
 /*
  * FFS block numbers are multiples of 4 (fragments) or 32 (blocks), so a
@@ -322,26 +321,31 @@ bstrategy(struct buf *bp)
 	bs->d_strategy(bp);
 }
 
+static int
+bio_isdone(const void *arg)
+{
+	const struct buf *bp = arg;
+
+	return (__atomic_load_n(&bp->b_flags, __ATOMIC_ACQUIRE) & B_DONE) != 0;
+}
+
 int
 biowait(struct buf *bp)
 {
-	spin_lock(&biolock);
-	while (!(bp->b_flags & B_DONE)) {
-		spin_unlock(&biolock);
-		tsleep(bp, 0, "biowait", hz);
-		spin_lock(&biolock);
-	}
-	spin_unlock(&biolock);
+	/* biodone may run on another CPU between the check and the sleep */
+	while (!bio_isdone(bp))
+		tsleep_unless(bp, 0, "biowait", hz, bio_isdone, bp);
 	return (bp->b_flags & B_ERROR) ? (bp->b_error ? bp->b_error : EIO) : 0;
 }
 
 void
 biodone(struct buf *bp)
 {
-	spin_lock(&biolock);
-	BUF_SET(bp, B_DONE);
-	spin_unlock(&biolock);
-	if (bp->b_flags & B_ASYNC)
+	/* once B_DONE is set, a waiter may already have given bp to another */
+	int async = bp->b_flags & B_ASYNC;
+
+	BUF_SET(bp, B_DONE);	/* release: the contents are in place */
+	if (async)
 		brelse(bp);	/* async writes: nobody waits */
 	else
 		wakeup(bp);
