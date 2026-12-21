@@ -472,15 +472,38 @@ bflush(dev_t dev)
 	} while (n == BFLUSH_BATCH);
 }
 
+/*
+ * An idle buffer (on the free list, not busy) whose contents are no
+ * longer wanted: out of the hash and the tree, to the front of the free
+ * list to be reused first, as brelse does with an invalid buffer.  Left
+ * hashed, it stayed in the bucket and tree of a block FFS soon reuses,
+ * so every create + unlink cycle added one dead entry to the walks for
+ * that block (2000 cycles: create/4K/unlink 60 -> 1000 us, until reboot).
+ */
+static void
+binvalidate(struct buf *bp)
+{
+	BC_ASSERT();
+	if (__atomic_fetch_and(&bp->b_flags, ~B_DELWRI,
+	    __ATOMIC_ACQ_REL) & B_DELWRI)
+		CNT_ADD(ndirty, -1);
+	BUF_SET(bp, B_INVAL);
+	bremhash(bp);
+	LIST_INSERT_HEAD(&bufinval, bp, b_hash);
+	bp->b_dev = NODEV;
+	TAILQ_REMOVE(&freelist, bp, b_lru);
+	TAILQ_INSERT_HEAD(&freelist, bp, b_lru);
+}
+
 void
 binval(dev_t dev)
 {
-	struct buf *bp;
+	struct buf *bp, *nbp;
 
 	mtx_enter(&bcache_mtx);
-	TAILQ_FOREACH(bp, &freelist, b_lru)
-		if (bp->b_dev == dev && !(bp->b_flags & B_DELWRI))
-			BUF_SET(bp, B_INVAL);
+	TAILQ_FOREACH_SAFE(bp, &freelist, b_lru, nbp)
+		if (bp->b_dev == dev && !(bp->b_flags & (B_DELWRI | B_INVAL)))
+			binvalidate(bp);
 	mtx_leave(&bcache_mtx);
 }
 
@@ -492,24 +515,20 @@ void
 bdiscard(dev_t dev, daddr_t blkno, size_t size)
 {
 	daddr_t end = blkno + (daddr_t)(size / DEV_BSIZE);
-	struct buf key, *bp;
+	struct buf key, *bp, *nbp;
 
 	/* a buffer is at most MAXBSIZE: none starting earlier can overlap */
 	key.b_dev = dev;
 	key.b_blkno = blkno - btodb(MAXBSIZE);
 	mtx_enter(&bcache_mtx);
 	bp = RB_NFIND(buftree, &bufrb, &key);
-	for (; bp != NULL && bp->b_dev == dev && bp->b_blkno < end;
-	    bp = RB_NEXT(buftree, &bufrb, bp)) {
+	for (; bp != NULL && bp->b_dev == dev && bp->b_blkno < end; bp = nbp) {
+		nbp = RB_NEXT(buftree, &bufrb, bp);
 		if (bp->b_flags & (B_INVAL | B_BUSY))
 			continue;
 		daddr_t bend = bp->b_blkno + (daddr_t)(bp->b_bcount / DEV_BSIZE);
-		if (bend > blkno) {
-			if (__atomic_fetch_and(&bp->b_flags, ~B_DELWRI,
-			    __ATOMIC_ACQ_REL) & B_DELWRI)
-				CNT_ADD(ndirty, -1);
-			BUF_SET(bp, B_INVAL);
-		}
+		if (bend > blkno)
+			binvalidate(bp);
 	}
 	mtx_leave(&bcache_mtx);
 }

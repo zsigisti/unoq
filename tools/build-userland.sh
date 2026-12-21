@@ -164,6 +164,10 @@ extra_flocktest() {
 extra_nameracetest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/nameracetest tests/namerace/nameracetest.c
 }
+# create/write/unlink cost must stay flat (tests/fs)
+extra_churntest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/churntest tests/fs/churntest.c
+}
 # fcntl(2) POSIX record locks (tests/fcntl)
 extra_fcntltest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/fcntltest tests/fcntl/fcntltest.c
