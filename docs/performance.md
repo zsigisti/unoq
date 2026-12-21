@@ -301,15 +301,16 @@ board's known-good kernel is still `001a1ad`.
 - **Open:** on the board `swaptest 1800` failed with the bigger cache (it passes on
   `001a1ad`). With direct single-page I/O it got further (470 105 pageouts) and then gave up
   with free memory under the reserve and the cache already at its floor; one-page synchronous
-  writes are the suspect, which is what clustering fixes. Clustering passes in QEMU (see
-  below); `swaptest 1800` on the board is the gate before promoting.
+  writes are the suspect, which is what clustering fixes. With clustering, QEMU (256 MiB RAM,
+  `swaptest 300`): 13/13 in 11.3 s, canary file unchanged, `fsck` clean. `swaptest 1800` on
+  the board is the gate before promoting.
 
 **Branch `hrtimer`**:
 - Exact sleep deadlines (`tsleep_until`, `sched_hrexpire`, absolute `cntv_cval` programming
   in `agtimer.c`); `nanosleep` uses it. QEMU `schedtest`: 2 ms sleeps under 8 hogs late by
   63 us median (about 1 ms before). Board not measured yet.
 - fork skips clean file pages (`ATTR_SW_FCLEAN` in a vnode entry; knob
-  `fork_skip_clean`). QEMU only.
+  `fork_skip_clean`). QEMU: `filemaptest`, `smpstress`, 200 fork+exec, `schedtest` pass.
 
 **To verify on the board, in this order:** `bufcache` (`swaptest 1800`, `crux unoq`,
 `smpstress`, `filemaptest /home 2400`, `/home` checksums), then `hrtimer` rebased on it
