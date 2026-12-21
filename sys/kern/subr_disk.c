@@ -126,7 +126,7 @@ disk_rw_sec(struct disk *dk, uint64_t sec, void *data, size_t len, int rd)
 	err = biowait(bp);
 	if (rd && err == 0)
 		memcpy(data, bp->b_data, len);
-	bp->b_flags |= B_INVAL;
+	BUF_SET(bp, B_INVAL);
 	brelse(bp);
 	return err;
 }
@@ -382,7 +382,7 @@ disk_bounds(struct disk *dk, int part, struct buf *bp)
 	bp->b_rawblkno = bp->b_blkno + DL_GETPOFFSET(pp);
 	return 1;
 bad:
-	bp->b_flags |= B_ERROR;
+	BUF_SET(bp, B_ERROR);
 	biodone(bp);
 	return 0;
 }
@@ -395,7 +395,7 @@ disk_strategy(struct buf *bp)
 
 	if (dk == NULL) {
 		bp->b_error = ENXIO;
-		bp->b_flags |= B_ERROR;
+		BUF_SET(bp, B_ERROR);
 		biodone(bp);
 		return;
 	}
@@ -582,7 +582,7 @@ disk_rawio(dev_t dev, struct uio *uio, int rw)
 		err = uiomove(bp->b_data, MIN(done, (size_t)uio->uio_resid),
 		    uio);
 	}
-	bp->b_flags |= B_INVAL;
+	BUF_SET(bp, B_INVAL);
 	brelse(bp);
 	return err;
 }

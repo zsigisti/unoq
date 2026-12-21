@@ -23,6 +23,7 @@ struct filedesc;
 struct vnode;
 struct tty;
 struct process;
+struct srwlock;
 
 struct ucred {
 	int	cr_ref;
@@ -182,6 +183,10 @@ struct proc {
 	int			p_wit_n;	/* witness: classes held */
 	struct vmspace		*p_vmrd[2];	/* address-space locks held shared */
 	int			p_vmrdn[2];	/* ... and how deep */
+	struct srwlock		*p_srl[4];	/* srwlocks held shared */
+	int			p_srln[4];	/* ... and how deep */
+	int			p_fsdepth;	/* mount locks held (vfs_vops.c) */
+	int			p_faultio;	/* in a page fault's file read */
 	uint16_t		p_wit_held[16];
 	uint32_t		p_pctcpu;	/* %cpu, decaying, FSCALE fixed point */
 	int			p_glsite;	/* giant-lock stats: syscall+1, P_GLSITE_* */

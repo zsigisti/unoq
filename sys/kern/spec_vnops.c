@@ -237,7 +237,8 @@ const struct vops spec_vops = {
  * points back at the node (attributes come from there).  The unit is
  * released when the last reference to the private vnode goes away.
  */
-static uint8_t clone_units[NCDEV][CLONE_MAX / 8];
+static uint8_t clone_units[NCDEV][CLONE_MAX / 8];	/* under clone_mtx */
+static struct mutex clone_mtx = MUTEX_INITIALIZER_FLAGS(IPL_HIGH, "clone", 0);
 static uint8_t cdev_cloning[NCDEV];
 
 void
@@ -279,7 +280,9 @@ clone_inactive(struct vnode *vp)
 	unsigned maj = major(vp->v_rdev);
 	unsigned unit = minor(vp->v_rdev) >> CLONE_SHIFT;
 
+	mtx_enter(&clone_mtx);
 	clone_units[maj][unit / 8] &= ~(1 << (unit % 8));
+	mtx_leave(&clone_mtx);
 	vrele(vp->v_data);
 	free(vp, M_DEVBUF, sizeof(*vp));
 }
@@ -305,12 +308,16 @@ spec_open_clone(struct vnode *vp, int mode, struct proc *p,
 	struct vnode *cvp;
 	int err;
 
+	mtx_enter(&clone_mtx);
 	for (unit = 1; unit < CLONE_MAX; unit++)
 		if (!(clone_units[maj][unit / 8] & (1 << (unit % 8))))
 			break;
-	if (unit == CLONE_MAX)
+	if (unit == CLONE_MAX) {
+		mtx_leave(&clone_mtx);
 		return EBUSY;
+	}
 	clone_units[maj][unit / 8] |= 1 << (unit % 8);
+	mtx_leave(&clone_mtx);
 	vref(vp);
 	cvp = vnalloc(VCHR, &clone_vops, vp, vp->v_mount);
 	cvp->v_rdev = makedev(maj, minor(vp->v_rdev) | unit << CLONE_SHIFT);

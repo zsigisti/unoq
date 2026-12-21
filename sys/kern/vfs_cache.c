@@ -3,8 +3,8 @@
  * number, or "not there" (negative entries make PATH searches cheap).
  *
  * Names are user-controlled, so buckets use the boot-seeded hassh64.
- * Entries live in a fixed array recycled in LRU order; nothing here
- * sleeps, so the giant lock is enough.  The file system keeps it right:
+ * Entries live in a fixed array recycled in LRU order under nc_mtx;
+ * nothing here sleeps.  The file system keeps it right:
  * every directory change removes the affected name (or the whole
  * directory), and a lookup only caches what it found if the directory
  * did not change while it slept on the disk (the caller checks a
@@ -14,6 +14,7 @@
 #include <sys/queue.h>
 #include <sys/hash.h>
 #include <sys/namecache.h>
+#include <sys/mutex.h>
 
 #define NC_ENTRIES	4096
 #define NC_BUCKETS	2048		/* power of two */
@@ -33,6 +34,8 @@ static struct ncentry		 nc_pool[NC_ENTRIES];
 static LIST_HEAD(, ncentry)	 nc_tab[NC_BUCKETS];
 static TAILQ_HEAD(, ncentry)	 nc_lruq = TAILQ_HEAD_INITIALIZER(nc_lruq);
 static int			 nc_inited;
+static struct mutex		 nc_mtx = MUTEX_INITIALIZER_FLAGS(IPL_HIGH,
+				    "namecache", 0);
 struct ncstats			 ncstats;
 
 static void
@@ -82,8 +85,10 @@ nc_lookup(const void *mp, uint64_t dir, uint32_t gen, const char *name,
 		ncstats.ncs_long++;
 		return 0;
 	}
+	mtx_enter(&nc_mtx);
 	if ((e = nc_find(mp, dir, gen, name, len, &b)) == NULL) {
 		ncstats.ncs_miss++;
+		mtx_leave(&nc_mtx);
 		return 0;
 	}
 	TAILQ_REMOVE(&nc_lruq, e, nc_lru);
@@ -93,6 +98,7 @@ nc_lookup(const void *mp, uint64_t dir, uint32_t gen, const char *name,
 		ncstats.ncs_goodhits++;
 	else
 		ncstats.ncs_neghits++;
+	mtx_leave(&nc_mtx);
 	return 1;
 }
 
@@ -105,10 +111,12 @@ nc_enter(const void *mp, uint64_t dir, uint32_t gen, const char *name,
 
 	if (len == 0 || len > NC_NAMELEN)
 		return;
+	mtx_enter(&nc_mtx);
 	if (!nc_inited)
 		nc_init();
 	if ((e = nc_find(mp, dir, gen, name, len, &b)) != NULL) {
 		e->nc_ino = ino;
+		mtx_leave(&nc_mtx);
 		return;
 	}
 	e = TAILQ_FIRST(&nc_lruq);		/* least recently used */
@@ -123,6 +131,7 @@ nc_enter(const void *mp, uint64_t dir, uint32_t gen, const char *name,
 	memcpy(e->nc_name, name, len);
 	LIST_INSERT_HEAD(&nc_tab[b], e, nc_hash);
 	TAILQ_INSERT_TAIL(&nc_lruq, e, nc_lru);
+	mtx_leave(&nc_mtx);
 }
 
 static void
@@ -144,8 +153,10 @@ nc_remove(const void *mp, uint64_t dir, uint32_t gen, const char *name,
 
 	if (!nc_inited || len == 0 || len > NC_NAMELEN)
 		return;
+	mtx_enter(&nc_mtx);
 	if ((e = nc_find(mp, dir, gen, name, len, &b)) != NULL)
 		nc_free(e);
+	mtx_leave(&nc_mtx);
 }
 
 /* Everything in one directory (dir freed), or one mount (dir == 0). */
@@ -154,9 +165,11 @@ nc_purge(const void *mp, uint64_t dir)
 {
 	if (!nc_inited)
 		return;
+	mtx_enter(&nc_mtx);
 	for (int i = 0; i < NC_ENTRIES; i++) {
 		struct ncentry *e = &nc_pool[i];
 		if (e->nc_mount == mp && (dir == 0 || e->nc_dir == dir))
 			nc_free(e);
 	}
+	mtx_leave(&nc_mtx);
 }

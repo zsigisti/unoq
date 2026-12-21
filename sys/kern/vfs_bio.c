@@ -1,9 +1,14 @@
 /*
  * Buffer cache: hash of (dev, blkno), one LRU free list, write-behind
  * for delayed writes flushed by the syncer thread every few seconds.
- * The giant lock serialises users; drivers complete buffers with
- * biodone() from interrupt context, which only touches b_flags and
- * wakes sleepers.
+ *
+ * bcache_mtx covers the hash, the tree, the free and invalid lists, and
+ * the B_BUSY/B_WANTED handshake: a busy buffer belongs to whoever set
+ * B_BUSY, and others wait for it with msleep on bcache_mtx.  It is never
+ * held across I/O or a memory wait: buffer data is allocated, and dirty
+ * buffers written, with only B_BUSY held.  b_flags changes atomically
+ * (BUF_SET/BUF_CLR), since biodone() sets B_DONE at interrupt time.
+ * Counters are atomic so statistics can read them unlocked.
  */
 #include <sys/systm.h>
 #include <sys/malloc.h>
@@ -57,6 +62,10 @@ static int		 nbufs, ndirty;
 static size_t		 bufbytes;	/* b_bufsize summed over all buffers */
 extern int		 physmem;
 static struct spinlock	 biolock;
+static struct mutex	 bcache_mtx = MUTEX_INITIALIZER_FLAGS(IPL_HIGH,
+			    "bcache", 0);
+#define BC_ASSERT()	MUTEX_ASSERT_LOCKED(&bcache_mtx)
+#define CNT_ADD(v, n)	__atomic_add_fetch(&(v), (n), __ATOMIC_RELAXED)
 extern int		 pagedaemon_chan, uvm_freewait;	/* uvm_swap.c */	/* b_flags vs. interrupt completion */
 
 /*
@@ -83,6 +92,7 @@ incore(dev_t dev, daddr_t blkno)
 {
 	struct buf *bp;
 
+	BC_ASSERT();
 	LIST_FOREACH(bp, &bufhash[bhash(dev, blkno)], b_hash)
 		if (bp->b_dev == dev && bp->b_blkno == blkno &&
 		    !(bp->b_flags & B_INVAL))
@@ -93,6 +103,7 @@ incore(dev_t dev, daddr_t blkno)
 static void
 bremhash(struct buf *bp)
 {
+	BC_ASSERT();
 	LIST_REMOVE(bp, b_hash);
 	if (bp->b_inrb) {
 		RB_REMOVE(buftree, &bufrb, bp);
@@ -121,7 +132,7 @@ bdata_free(struct buf *bp)
 	if (bp->b_bufsize == 0)
 		return;
 	uvm_pages_free(DMAP_TO_PHYS(bp->b_data), bdata_order(bp->b_bufsize));
-	bufbytes -= bp->b_bufsize;
+	CNT_ADD(bufbytes, -bp->b_bufsize);
 	bp->b_data = NULL;
 	bp->b_bufsize = 0;
 }
@@ -144,7 +155,7 @@ bsetsize(struct buf *bp, size_t size)
 		}
 		bp->b_data = (void *)PHYS_TO_DMAP(pa);
 		bp->b_bufsize = (size_t)PAGE_SIZE << o;
-		bufbytes += bp->b_bufsize;
+		CNT_ADD(bufbytes, bp->b_bufsize);
 	}
 	bp->b_bcount = size;
 }
@@ -154,7 +165,7 @@ bsetsize(struct buf *bp, size_t size)
  * the page allocator; never below BUFMIN_BYTES of cache.  Called by the
  * pagedaemon under memory pressure (the cache otherwise only grows while
  * memory is plentiful and then keeps what it has) and by bsetsize.
- * Giant lock held.  Returns the pages freed.
+ * Returns the pages freed.
  */
 #define BUFMIN_BYTES	(8UL << 20)
 size_t
@@ -163,6 +174,7 @@ buf_shrink(size_t npages)
 	struct buf *bp, *nbp;
 	size_t freed = 0;
 
+	mtx_enter(&bcache_mtx);
 	for (bp = TAILQ_FIRST(&freelist); bp != NULL && freed < npages &&
 	    bufbytes > BUFMIN_BYTES; bp = nbp) {
 		nbp = TAILQ_NEXT(bp, b_lru);
@@ -171,19 +183,25 @@ buf_shrink(size_t npages)
 		TAILQ_REMOVE(&freelist, bp, b_lru);
 		bremhash(bp);
 		freed += bp->b_bufsize / PAGE_SIZE;
-		bdata_free(bp);
-		nbufs--;
+		bdata_free(bp);		/* frees pages: no sleep */
+		CNT_ADD(nbufs, -1);
 		free(bp, M_DEVBUF, sizeof(*bp));
 	}
+	mtx_leave(&bcache_mtx);
 	return freed;
 }
 
-/* Take a clean or flushed buffer off the free list, or make a new one. */
+/*
+ * Take a clean or flushed buffer off the free list, or make a new one.
+ * Called and returns without bcache_mtx; the buffer comes back B_BUSY,
+ * B_INVAL, on bufinval, with room for size bytes.
+ */
 static struct buf *
 getnewbuf(size_t size)
 {
 	struct buf *bp;
 
+	mtx_enter(&bcache_mtx);
 	for (;;) {
 		/*
 		 * Grow the cache while it is under its share of RAM and
@@ -198,24 +216,30 @@ getnewbuf(size_t size)
 		    uvm_page_nfree() > (size_t)physmem / BUFFREE_FRAC;
 
 		if (grow || TAILQ_EMPTY(&freelist)) {
+			mtx_leave(&bcache_mtx);
 			bp = malloc(sizeof(*bp), M_DEVBUF, M_WAITOK | M_ZERO);
-			nbufs++;
 			bp->b_flags = B_BUSY | B_INVAL;
+			mtx_enter(&bcache_mtx);
+			CNT_ADD(nbufs, 1);
 			LIST_INSERT_HEAD(&bufinval, bp, b_hash);
+			mtx_leave(&bcache_mtx);
 			bsetsize(bp, size);
 			return bp;
 		}
 		bp = TAILQ_FIRST(&freelist);
 		TAILQ_REMOVE(&freelist, bp, b_lru);
-		bp->b_flags |= B_BUSY;
+		BUF_SET(bp, B_BUSY);
 		if (bp->b_flags & B_DELWRI) {
+			mtx_leave(&bcache_mtx);
 			bwrite(bp);	/* releases it; try again */
+			mtx_enter(&bcache_mtx);
 			continue;
 		}
 		bremhash(bp);
 		LIST_INSERT_HEAD(&bufinval, bp, b_hash);
 		bp->b_flags = B_BUSY | B_INVAL;
 		bp->b_error = 0;
+		mtx_leave(&bcache_mtx);
 		bsetsize(bp, size);
 		return bp;
 	}
@@ -224,29 +248,42 @@ getnewbuf(size_t size)
 struct buf *
 getblk(dev_t dev, daddr_t blkno, size_t size)
 {
-	struct buf *bp;
+	struct buf *bp, *nbp = NULL;
 
+	mtx_enter(&bcache_mtx);
 	for (;;) {
 		if ((bp = incore(dev, blkno)) != NULL) {
 			if (bp->b_flags & B_BUSY) {
-				bp->b_flags |= B_WANTED;
-				tsleep(bp, 0, "getblk", 0);
+				BUF_SET(bp, B_WANTED);
+				msleep(bp, &bcache_mtx, 0, "getblk", 0);
 				continue;
 			}
 			TAILQ_REMOVE(&freelist, bp, b_lru);
-			bp->b_flags |= B_BUSY;
+			BUF_SET(bp, B_BUSY);
+			mtx_leave(&bcache_mtx);
+			if (nbp != NULL)	/* lost a race: give it back */
+				brelse(nbp);
 			if (bp->b_bcount != size) {
 				/* size changed (FFS fragments): flush, redo */
 				if (bp->b_flags & B_DELWRI) {
 					bwrite(bp);
+					nbp = NULL;
+					mtx_enter(&bcache_mtx);
 					continue;
 				}
-				bp->b_flags &= ~B_DONE;
+				BUF_CLR(bp, B_DONE);
 				bsetsize(bp, size);
 			}
 			return bp;
 		}
-		bp = getnewbuf(size);
+		if (nbp == NULL) {
+			/* a new buffer sleeps for memory: find it unlocked */
+			mtx_leave(&bcache_mtx);
+			nbp = getnewbuf(size);
+			mtx_enter(&bcache_mtx);
+			continue;	/* someone may have made ours meanwhile */
+		}
+		bp = nbp;
 		bremhash(bp);
 		bp->b_dev = dev;
 		bp->b_blkno = blkno;
@@ -254,6 +291,7 @@ getblk(dev_t dev, daddr_t blkno, size_t size)
 		LIST_INSERT_HEAD(&bufhash[bhash(dev, blkno)], bp, b_hash);
 		RB_INSERT(buftree, &bufrb, bp);
 		bp->b_inrb = 1;
+		mtx_leave(&bcache_mtx);
 		return bp;
 	}
 }
@@ -272,12 +310,12 @@ bstrategy(struct buf *bp)
 {
 	const struct bdevsw *bs = bdevsw_lookup(bp->b_dev);
 
-	bp->b_flags &= ~(B_DONE | B_ERROR);
+	BUF_CLR(bp, B_DONE | B_ERROR);
 	bp->b_error = 0;
 	bp->b_resid = bp->b_bcount;
 	if (bs == NULL || bs->d_strategy == NULL) {
 		bp->b_error = ENXIO;
-		bp->b_flags |= B_ERROR;
+		BUF_SET(bp, B_ERROR);
 		biodone(bp);
 		return;
 	}
@@ -301,7 +339,7 @@ void
 biodone(struct buf *bp)
 {
 	spin_lock(&biolock);
-	bp->b_flags |= B_DONE;
+	BUF_SET(bp, B_DONE);
 	spin_unlock(&biolock);
 	if (bp->b_flags & B_ASYNC)
 		brelse(bp);	/* async writes: nobody waits */
@@ -316,11 +354,11 @@ bread(dev_t dev, daddr_t blkno, size_t size, struct buf **bpp)
 	int err = 0;
 
 	if (!(bp->b_flags & B_DONE) || (bp->b_flags & B_ERROR)) {
-		bp->b_flags |= B_READ;
-		bp->b_flags &= ~B_ASYNC;
+		BUF_SET(bp, B_READ);
+		BUF_CLR(bp, B_ASYNC);
 		bstrategy(bp);
 		err = biowait(bp);
-		bp->b_flags &= ~B_READ;
+		BUF_CLR(bp, B_READ);
 	}
 	*bpp = bp;
 	return err;
@@ -331,11 +369,10 @@ bwrite(struct buf *bp)
 {
 	int err;
 
-	if (bp->b_flags & B_DELWRI) {
-		bp->b_flags &= ~B_DELWRI;
-		ndirty--;
-	}
-	bp->b_flags &= ~(B_READ | B_ASYNC);
+	if (__atomic_fetch_and(&bp->b_flags, ~B_DELWRI, __ATOMIC_ACQ_REL) &
+	    B_DELWRI)
+		CNT_ADD(ndirty, -1);
+	BUF_CLR(bp, B_READ | B_ASYNC);
 	bstrategy(bp);
 	err = biowait(bp);
 	if (err)	/* delayed writes have no caller to tell: never silent */
@@ -356,37 +393,41 @@ bawrite(struct buf *bp)
 void
 bdwrite(struct buf *bp)
 {
-	if (!(bp->b_flags & B_DELWRI)) {
-		bp->b_flags |= B_DELWRI;
-		ndirty++;
-	}
-	bp->b_flags |= B_DONE;
+	if (!(__atomic_fetch_or(&bp->b_flags, B_DELWRI, __ATOMIC_ACQ_REL) &
+	    B_DELWRI))
+		CNT_ADD(ndirty, 1);
+	BUF_SET(bp, B_DONE);
 	brelse(bp);
 }
 
+/* Give a busy buffer back (any context: biodone calls it for B_ASYNC). */
 void
 brelse(struct buf *bp)
 {
+	int wanted;
+
 	if (bp->b_flags & B_ERROR) {
 		/* don't keep failed contents around */
-		bp->b_flags |= B_INVAL;
-		bp->b_flags &= ~B_DONE;
+		BUF_SET(bp, B_INVAL);
+		BUF_CLR(bp, B_DONE);
 	}
+	mtx_enter(&bcache_mtx);
 	if (bp->b_flags & B_INVAL) {
 		/* an invalidated buffer has nothing left to write */
-		if (bp->b_flags & B_DELWRI) {
-			bp->b_flags &= ~B_DELWRI;
-			ndirty--;
-		}
+		if (__atomic_fetch_and(&bp->b_flags, ~B_DELWRI,
+		    __ATOMIC_ACQ_REL) & B_DELWRI)
+			CNT_ADD(ndirty, -1);
 		bremhash(bp);
 		LIST_INSERT_HEAD(&bufinval, bp, b_hash);
 		bp->b_dev = NODEV;
 		TAILQ_INSERT_HEAD(&freelist, bp, b_lru);
 	} else
 		TAILQ_INSERT_TAIL(&freelist, bp, b_lru);
-	if (bp->b_flags & B_WANTED)
-		wakeup(bp);
-	bp->b_flags &= ~(B_BUSY | B_WANTED | B_ASYNC);
+	wanted = __atomic_fetch_and(&bp->b_flags,
+	    ~(B_BUSY | B_WANTED | B_ASYNC), __ATOMIC_ACQ_REL) & B_WANTED;
+	if (wanted)
+		wakeup(bp);	/* the waiter looks again under bcache_mtx */
+	mtx_leave(&bcache_mtx);
 }
 
 /*
@@ -412,6 +453,7 @@ bflush(dev_t dev)
 		 * per fsync is what it used to cost.
 		 */
 		int seen = 0, want = ndirty;
+		mtx_enter(&bcache_mtx);
 		for (bp = TAILQ_LAST(&freelist, freelist_head);
 		    bp != NULL && n < BFLUSH_BATCH && seen < want; bp = nbp) {
 			nbp = TAILQ_PREV(bp, freelist_head, b_lru);
@@ -420,10 +462,11 @@ bflush(dev_t dev)
 			if ((bp->b_flags & B_DELWRI) &&
 			    (dev == NODEV || bp->b_dev == dev)) {
 				TAILQ_REMOVE(&freelist, bp, b_lru);
-				bp->b_flags |= B_BUSY;
+				BUF_SET(bp, B_BUSY);
 				batch[n++] = bp;
 			}
 		}
+		mtx_leave(&bcache_mtx);
 		for (int i = 0; i < n; i++)
 			bwrite(batch[i]);
 	} while (n == BFLUSH_BATCH);
@@ -434,9 +477,11 @@ binval(dev_t dev)
 {
 	struct buf *bp;
 
+	mtx_enter(&bcache_mtx);
 	TAILQ_FOREACH(bp, &freelist, b_lru)
 		if (bp->b_dev == dev && !(bp->b_flags & B_DELWRI))
-			bp->b_flags |= B_INVAL;
+			BUF_SET(bp, B_INVAL);
+	mtx_leave(&bcache_mtx);
 }
 
 /*
@@ -452,6 +497,7 @@ bdiscard(dev_t dev, daddr_t blkno, size_t size)
 	/* a buffer is at most MAXBSIZE: none starting earlier can overlap */
 	key.b_dev = dev;
 	key.b_blkno = blkno - btodb(MAXBSIZE);
+	mtx_enter(&bcache_mtx);
 	bp = RB_NFIND(buftree, &bufrb, &key);
 	for (; bp != NULL && bp->b_dev == dev && bp->b_blkno < end;
 	    bp = RB_NEXT(buftree, &bufrb, bp)) {
@@ -459,13 +505,13 @@ bdiscard(dev_t dev, daddr_t blkno, size_t size)
 			continue;
 		daddr_t bend = bp->b_blkno + (daddr_t)(bp->b_bcount / DEV_BSIZE);
 		if (bend > blkno) {
-			if (bp->b_flags & B_DELWRI) {
-				bp->b_flags &= ~B_DELWRI;
-				ndirty--;
-			}
-			bp->b_flags |= B_INVAL;
+			if (__atomic_fetch_and(&bp->b_flags, ~B_DELWRI,
+			    __ATOMIC_ACQ_REL) & B_DELWRI)
+				CNT_ADD(ndirty, -1);
+			BUF_SET(bp, B_INVAL);
 		}
 	}
+	mtx_leave(&bcache_mtx);
 }
 
 void
@@ -478,7 +524,7 @@ bufsync(void)
 static void
 syncer(void *arg)
 {
-	KERNEL_LOCK();
+	KERNEL_LOCK();	/* bwrite reaches drivers: still giant (step 7) */
 	for (;;) {
 		static int chan;
 		tsleep(&chan, 0, "syncer", 5 * hz);
@@ -508,17 +554,19 @@ buf_drain(void)
 	int n = 0;
 
 	bflush(NODEV);		/* may sleep; the list is walked after it */
+	mtx_enter(&bcache_mtx);
 	for (bp = TAILQ_FIRST(&freelist); bp != NULL; bp = nbp) {
 		nbp = TAILQ_NEXT(bp, b_lru);
-		if (bp->b_flags & (B_BUSY | B_DELWRI))
+		if (bp->b_flags & (B_BUSY | B_DELWRI | B_WANTED))
 			continue;
 		TAILQ_REMOVE(&freelist, bp, b_lru);
 		bremhash(bp);
-		nbufs--;
+		CNT_ADD(nbufs, -1);
 		bdata_free(bp);
 		free(bp, M_DEVBUF, sizeof(*bp));
 		n++;
 	}
+	mtx_leave(&bcache_mtx);
 	return n;
 }
 

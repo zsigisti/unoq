@@ -6,6 +6,7 @@
 #define WIT_VMLOCK	2
 #define WIT_RWLOCK	3
 #define WIT_MUTEX	4
+#define WIT_SRWLOCK	5
 
 #define WIT_HELD	16	/* classes a thread can hold at once */
 

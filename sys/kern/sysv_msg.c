@@ -5,12 +5,15 @@
  */
 #include <sys/systm.h>
 #include <sys/malloc.h>
+#include <sys/rwlock.h>
 #include <sys/proc.h>
 #include <sys/queue.h>
 #include <sys/ipc.h>
 #include <sys/msg.h>
 #include <machine/cpu.h>
 
+
+static struct rwlock msg_lock = RWLOCK_INITIALIZER("sysvmsg");
 #define MSGSSZ	8
 #define MSGSEG	2048
 #define MSGMNI	40
@@ -67,8 +70,8 @@ msg_free(struct msgq *q, struct kmsg *m)
 	free(m, M_DEVBUF, sizeof(*m) + m->m_len);
 }
 
-int
-sys_msgget(struct proc *p, uint64_t *args, register_t *retval)
+static int
+sys_msgget_l(struct proc *p, uint64_t *args, register_t *retval)
 {
 	key_t key = (key_t)args[0];
 	int flg = (int)args[1], ix, err;
@@ -114,8 +117,8 @@ sys_msgget(struct proc *p, uint64_t *args, register_t *retval)
 	return 0;
 }
 
-int
-sys_msgsnd(struct proc *p, uint64_t *args, register_t *retval)
+static int
+sys_msgsnd_l(struct proc *p, uint64_t *args, register_t *retval)
 {
 	int id = (int)args[0], flg = (int)args[3], err;
 	const char *uptr = (const char *)args[1];
@@ -153,7 +156,7 @@ sys_msgsnd(struct proc *p, uint64_t *args, register_t *retval)
 			err = EAGAIN;
 			goto bad;
 		}
-		if ((err = tsleep(q, PCATCH, "msgwait", 0)) != 0) {
+		if ((err = rwsleep(q, &msg_lock, PCATCH, "msgwait", 0)) != 0) {
 			err = msq_find(id) ? EINTR : EIDRM;
 			goto bad;
 		}
@@ -173,8 +176,8 @@ bad:
 	return err;
 }
 
-int
-sys_msgrcv(struct proc *p, uint64_t *args, register_t *retval)
+static int
+sys_msgrcv_l(struct proc *p, uint64_t *args, register_t *retval)
 {
 	int id = (int)args[0], flg = (int)args[4], err;
 	char *uptr = (char *)args[1];
@@ -206,7 +209,7 @@ sys_msgrcv(struct proc *p, uint64_t *args, register_t *retval)
 		}
 		if (flg & IPC_NOWAIT)
 			return ENOMSG;
-		if ((err = tsleep(q, PCATCH, "msgwait", 0)) != 0)
+		if ((err = rwsleep(q, &msg_lock, PCATCH, "msgwait", 0)) != 0)
 			return msq_find(id) == q ? EINTR : EIDRM;
 		if (msq_find(id) != q)
 			return EIDRM;
@@ -225,8 +228,8 @@ sys_msgrcv(struct proc *p, uint64_t *args, register_t *retval)
 	return 0;
 }
 
-int
-sys_msgctl(struct proc *p, uint64_t *args, register_t *retval)
+static int
+sys_msgctl_l(struct proc *p, uint64_t *args, register_t *retval)
 {
 	int id = (int)args[0], cmd = (int)args[1], err;
 	void *ubuf = (void *)args[2];
@@ -278,8 +281,8 @@ sys_msgctl(struct proc *p, uint64_t *args, register_t *retval)
 	return EINVAL;
 }
 
-int
-sysctl_sysvmsg(void *uold, size_t *oldlen)
+static int
+sysctl_sysvmsg_l(void *uold, size_t *oldlen)
 {
 	struct msqid_ds *ds;
 	int err;
@@ -294,4 +297,61 @@ sysctl_sysvmsg(void *uold, size_t *oldlen)
 	    sizeof(*ds), MSGMNI);
 	free(ds, M_TEMP, MSGMNI * sizeof(*ds));
 	return err;
+}
+
+/* everything above runs with msg_lock held (a sleeping rwlock: copyin may fault) */
+
+int
+sys_msgget(struct proc *p, uint64_t *args, register_t *retval)
+{
+	int r;
+
+	rw_enter_write(&msg_lock);
+	r = sys_msgget_l(p, args, retval);
+	rw_exit_write(&msg_lock);
+	return r;
+}
+
+int
+sys_msgsnd(struct proc *p, uint64_t *args, register_t *retval)
+{
+	int r;
+
+	rw_enter_write(&msg_lock);
+	r = sys_msgsnd_l(p, args, retval);
+	rw_exit_write(&msg_lock);
+	return r;
+}
+
+int
+sys_msgrcv(struct proc *p, uint64_t *args, register_t *retval)
+{
+	int r;
+
+	rw_enter_write(&msg_lock);
+	r = sys_msgrcv_l(p, args, retval);
+	rw_exit_write(&msg_lock);
+	return r;
+}
+
+int
+sys_msgctl(struct proc *p, uint64_t *args, register_t *retval)
+{
+	int r;
+
+	rw_enter_write(&msg_lock);
+	r = sys_msgctl_l(p, args, retval);
+	rw_exit_write(&msg_lock);
+	return r;
+}
+
+int
+sysctl_sysvmsg(void *uold, size_t *oldlen)
+{
+	int r;
+
+	rw_enter_write(&msg_lock);
+	r = sysctl_sysvmsg_l(uold, oldlen);
+	rw_exit_write(&msg_lock);
+	return r;
 }

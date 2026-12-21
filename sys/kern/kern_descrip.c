@@ -19,6 +19,7 @@
 #include <sys/malloc.h>
 #include <sys/proc.h>
 #include <sys/file.h>
+#include <sys/vnode.h>
 #include <sys/filedesc.h>
 #include <sys/resource.h>
 #include <machine/cpu.h>
@@ -100,6 +101,39 @@ file_setflags(struct file *fp, u_int clr, u_int set)
 {
 	mtx_enter(&fp->f_mtx);
 	fp->f_flag = (fp->f_flag & ~clr) | set;
+	mtx_leave(&fp->f_mtx);
+}
+
+int
+foffset_locks(struct file *fp)
+{
+	struct vnode *vp = fp->f_data;
+
+	return fp->f_type == DTYPE_VNODE &&
+	    (vp->v_type == VREG || vp->v_type == VDIR);
+}
+
+off_t
+foffset_lock(struct file *fp)
+{
+	off_t off;
+
+	mtx_enter(&fp->f_mtx);
+	while (fp->f_offbusy)
+		msleep(&fp->f_offbusy, &fp->f_mtx, 0, "foffset", 0);
+	fp->f_offbusy = 1;
+	off = fp->f_offset;
+	mtx_leave(&fp->f_mtx);
+	return off;
+}
+
+void
+foffset_unlock(struct file *fp, off_t off)
+{
+	mtx_enter(&fp->f_mtx);
+	fp->f_offset = off;
+	fp->f_offbusy = 0;
+	wakeup(&fp->f_offbusy);
 	mtx_leave(&fp->f_mtx);
 }
 

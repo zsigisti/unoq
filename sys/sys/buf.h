@@ -42,6 +42,14 @@ struct buf {
 #define B_ASYNC		0x0080
 #define B_RAW		0x0100		/* uncached transfer (physio) */
 
+/*
+ * b_flags changes from several places at once (the owner of a busy
+ * buffer, a thread marking it B_WANTED, biodone at interrupt time):
+ * every read-modify-write is atomic.
+ */
+#define BUF_SET(bp, f)	__atomic_or_fetch(&(bp)->b_flags, (f), __ATOMIC_RELEASE)
+#define BUF_CLR(bp, f)	__atomic_and_fetch(&(bp)->b_flags, ~(f), __ATOMIC_RELEASE)
+
 void		 bufinit(void);
 struct buf	*getblk(dev_t, daddr_t, size_t);
 struct buf	*geteblk(size_t);

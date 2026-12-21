@@ -9,6 +9,7 @@
 #include <sys/fcntl.h>
 #include <sys/filio.h>
 #include <sys/poll.h>
+#include <sys/rwlock.h>
 #include <sys/unistd.h>
 #include <machine/cpu.h>
 
@@ -108,7 +109,7 @@ vn_closefile(struct file *fp, struct proc *p)
 	int err = 0;
 
 	if (fp->f_flag & FWRITE)
-		vp->v_writecount--;
+		vn_write_put(vp);
 	if (vp->v_type == VFIFO)	/* wave1-ipc */
 		err = fifo_close(vp, fp->f_flag, p);
 	else if (VOP(vp, close))
@@ -131,19 +132,34 @@ filt_vndetach(struct knote *kn)
 	klist_remove(&vp->v_klist, kn);
 }
 
-static int
-filt_vnread(struct knote *kn, long hint)
+/*
+ * The file's size comes from getattr, which takes the mount lock: never
+ * under the klist lock.  f_modify/f_process fetch it first and leave it
+ * in kn_hook; a posted change (hint) only activates the knote, and the
+ * kevent that collects it computes the bytes left with a fresh size.
+ */
+#define KN_VSIZE(kn)	((off_t)(intptr_t)(kn)->kn_hook)
+
+static void
+filt_vnsize(struct knote *kn)
 {
 	struct vnode *vp = kn->kn_fp->f_data;
 	struct vattr va;
 
+	if (VOP(vp, getattr)(vp, &va) == 0)
+		kn->kn_hook = (void *)(intptr_t)va.va_size;
+}
+
+static int
+filt_vnread(struct knote *kn, long hint)
+{
 	if (hint == NOTE_REVOKE) {
 		kn->kn_flags |= (EV_EOF | EV_ONESHOT);
 		return 1;
 	}
-	if (VOP(vp, getattr)(vp, &va) != 0)
-		return 0;
-	kn->kn_data = va.va_size - kn->kn_fp->f_offset;
+	if (hint != 0)
+		return 1;	/* changed: f_process recomputes */
+	kn->kn_data = KN_VSIZE(kn) - kn->kn_fp->f_offset;
 	if (kn->kn_data == 0 && (kn->kn_sfflags & NOTE_EOF)) {
 		kn->kn_fflags |= NOTE_EOF;
 		return 1;
@@ -174,17 +190,57 @@ filt_vnode(struct knote *kn, long hint)
 	return kn->kn_fflags != 0;
 }
 
+/* the knote's klist lock: FIFOs' klists use fifo_lock */
+static struct rwlock *
+filt_vnlock(struct knote *kn)
+{
+	struct vnode *vp = kn->kn_fp->f_data;
+
+	return vp->v_type == VFIFO ? &fifo_lock : &vn_klock;
+}
+
+static int
+filt_vnmodify(struct kevent *kev, struct knote *kn)
+{
+	struct rwlock *l = filt_vnlock(kn);
+	int active;
+
+	if (kn->kn_fop->f_event == filt_vnread)
+		filt_vnsize(kn);
+	rw_enter_write(l);
+	active = knote_modify(kev, kn);
+	rw_exit_write(l);
+	return active;
+}
+
+static int
+filt_vnprocess(struct knote *kn, struct kevent *kev)
+{
+	struct rwlock *l = filt_vnlock(kn);
+	int active;
+
+	if (kn->kn_fop->f_event == filt_vnread)
+		filt_vnsize(kn);
+	rw_enter_write(l);
+	active = knote_process(kn, kev);
+	rw_exit_write(l);
+	return active;
+}
+
 static const struct filterops vn_rfiltops = {
-	.f_flags = FILTEROP_ISFD, .f_detach = filt_vndetach,
+	.f_flags = FILTEROP_ISFD | FILTEROP_MPSAFE, .f_detach = filt_vndetach,
 	.f_event = filt_vnread,
+	.f_modify = filt_vnmodify, .f_process = filt_vnprocess,
 };
 static const struct filterops vn_wfiltops = {
-	.f_flags = FILTEROP_ISFD, .f_detach = filt_vndetach,
+	.f_flags = FILTEROP_ISFD | FILTEROP_MPSAFE, .f_detach = filt_vndetach,
 	.f_event = filt_vnwrite,
+	.f_modify = filt_vnmodify, .f_process = filt_vnprocess,
 };
 static const struct filterops vn_vfiltops = {
-	.f_flags = FILTEROP_ISFD, .f_detach = filt_vndetach,
+	.f_flags = FILTEROP_ISFD | FILTEROP_MPSAFE, .f_detach = filt_vndetach,
 	.f_event = filt_vnode,
+	.f_modify = filt_vnmodify, .f_process = filt_vnprocess,
 };
 
 static int
@@ -230,7 +286,7 @@ vn_open(struct proc *p, int dirfd, const char *path, int fmode, mode_t cmode,
 	struct nameidata nd;
 	struct vnode *vp;
 	struct vattr va;
-	int err;
+	int err, wheld = 0;
 
 	if (fmode & O_CREAT) {
 		ndinit(&nd, CREATE, (fmode & O_NOFOLLOW) ? 0 : FOLLOW, p, dirfd,
@@ -295,11 +351,13 @@ vn_open(struct proc *p, int dirfd, const char *path, int fmode, mode_t cmode,
 	if ((fmode & (FWRITE | O_TRUNC)) &&
 	    (err = vn_access(vp, W_OK, p->p_ucred)) != 0)
 		goto bad;
-	/* a running program's file (pages of it are read back on demand) */
-	if ((fmode & (FWRITE | O_TRUNC)) && vp->v_textcount > 0) {
-		err = ETXTBSY;
+	/*
+	 * A running program's file (pages of it are read back on demand):
+	 * the write count is taken now, so no exec can start meanwhile.
+	 */
+	if ((fmode & (FWRITE | O_TRUNC)) && (err = vn_write_get(vp)) != 0)
 		goto bad;
-	}
+	wheld = (fmode & (FWRITE | O_TRUNC)) != 0;
 	if ((fmode & O_TRUNC) && vp->v_type == VREG) {
 		memset(&va, 0xff, sizeof(va));
 		va.va_size = 0;
@@ -315,15 +373,21 @@ vn_open(struct proc *p, int dirfd, const char *path, int fmode, mode_t cmode,
 		struct vnode *cvp;	/* the open gets its own vnode */
 		if ((err = spec_open_clone(vp, fmode, p, &cvp)) != 0)
 			goto bad;
+		if (wheld) {	/* the count moves to the clone */
+			vn_write_put(vp);
+			wheld = vn_write_get(cvp) == 0;
+		}
 		vrele(vp);
 		vp = cvp;
 	} else if (VOP(vp, open) && (err = VOP(vp, open)(vp, fmode, p)) != 0)
 		goto bad;
-	if (fmode & FWRITE)
-		vp->v_writecount++;
+	if (wheld && !(fmode & FWRITE))
+		vn_write_put(vp);	/* truncate only: checked, not kept */
 	*vpp = vp;
 	return 0;
 bad:
+	if (wheld)
+		vn_write_put(vp);
 	vrele(vp);
 	return err;
 }

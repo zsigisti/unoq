@@ -105,13 +105,13 @@ vioblk_strategy(struct disk *dk, struct buf *bp)
 
 	if (writing && sc->ro) {
 		bp->b_error = EROFS;
-		bp->b_flags |= B_ERROR;
+		BUF_SET(bp, B_ERROR);
 		biodone(bp);
 		return;
 	}
 	if (len > sc->bounce_size) {
 		bp->b_error = EINVAL;
-		bp->b_flags |= B_ERROR;
+		BUF_SET(bp, B_ERROR);
 		biodone(bp);
 		return;
 	}
@@ -168,7 +168,7 @@ vioblk_strategy(struct disk *dk, struct buf *bp)
 		dcache_inv_poc((vaddr_t)sc->status, 64);
 		if (*sc->status != 0) {
 			bp->b_error = EIO;
-			bp->b_flags |= B_ERROR;
+			BUF_SET(bp, B_ERROR);
 		} else {
 			if (!writing) {
 				dcache_inv_poc((vaddr_t)sc->bounce, len);

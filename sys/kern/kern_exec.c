@@ -429,8 +429,10 @@ again:
 		err = EACCES;
 		goto bad;
 	}
-	if (vp->v_writecount > 0) {	/* open for writing somewhere */
-		err = ETXTBSY;
+	/* not while open for writing; held until the mappings hold it */
+	if ((err = vn_text_get(vp)) != 0) {
+		vrele(vp);
+		vp = NULL;
 		goto bad;
 	}
 	if ((err = vn_access(vp, X_OK, p->p_ucred)) != 0)
@@ -478,6 +480,7 @@ again:
 		if ((err = args_shebang(&ea, interp, iarg, path)) != 0)
 			goto bad;
 		strlcpy(path, interp, MAXPATHLEN);
+		vn_text_put(vp);
 		vrele(vp);
 		vp = NULL;
 		goto again;
@@ -573,6 +576,7 @@ again:
 	}
 	if (p->p_p->ps_textvp)
 		vrele(p->p_p->ps_textvp);
+	vn_text_put(vp);	/* the text mappings count it now */
 	p->p_p->ps_textvp = vp;
 	vp = NULL;
 	PSFLAG_SET(p->p_p, PS_EXEC);
@@ -602,8 +606,10 @@ again:
 bad:
 	if (vm)
 		uvmspace_free(vm);
-	if (vp)
+	if (vp) {
+		vn_text_put(vp);
 		vrele(vp);
+	}
 	free(path, M_TEMP, MAXPATHLEN);
 	free(hdr, M_TEMP, PAGE_SIZE);
 	free(ea.buf, M_TEMP, ARGBUF_SIZE);

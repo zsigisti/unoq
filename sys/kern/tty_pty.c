@@ -12,6 +12,7 @@
  * writes fail with EIO until it is closed.
  */
 #include <sys/systm.h>
+#include <sys/rwlock.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
 #include <sys/tty.h>
@@ -36,6 +37,7 @@ struct pt_softc {
 	u_char		pt_send;	/* TIOCPKT_* status for the master */
 	u_char		pt_ucntl;
 	int		pt_masteropen;
+	int		pt_reserved;	/* PTMGET picked it, master not open yet */
 	int		pt_rchan;	/* master readers sleep here */
 	char		pt_pn[16];	/* /dev/ptyXX */
 	char		pt_sn[16];	/* /dev/ttyXX */
@@ -60,7 +62,8 @@ pty_sc(dev_t dev)
 {
 	int m = minor(dev);
 
-	return m >= 0 && m < npty ? pt_softc[m] : NULL;
+	return m >= 0 && m < __atomic_load_n(&npty, __ATOMIC_ACQUIRE) ?
+	    pt_softc[m] : NULL;
 }
 
 static void
@@ -122,20 +125,37 @@ ptydevname(int minor, struct pt_softc *pti)
 	snprintf(pti->pt_sn, sizeof(pti->pt_sn), "/dev/tty%c%c", l, s);
 }
 
-/* A free pair: both sides closed.  Grows the table (and /dev) on demand. */
+/*
+ * A free pair: both sides closed and not handed out by another PTMGET
+ * that has yet to open the master (pt_reserved, cleared there).  Grows
+ * the table (and /dev) on demand.  pty_tablelock serialises this;
+ * pt_softc[] entries are published before npty (pty_sc reads unlocked).
+ */
+static struct rwlock pty_tablelock = RWLOCK_INITIALIZER("ptytable");
+
 static int
 pty_getfree(void)
 {
 	struct pt_softc *pti;
 	int i;
 
+	rw_enter_write(&pty_tablelock);
 	for (i = 0; i < npty; i++) {
 		pti = pt_softc[i];
-		if (!pti->pt_masteropen && pti->pt_tty.t_openers == 0)
+		srw_enter(&pti->pt_tty.t_lock);
+		if (!pti->pt_masteropen && pti->pt_tty.t_openers == 0 &&
+		    !pti->pt_reserved) {
+			pti->pt_reserved = 1;
+			srw_exit(&pti->pt_tty.t_lock);
+			rw_exit_write(&pty_tablelock);
 			return i;
+		}
+		srw_exit(&pti->pt_tty.t_lock);
 	}
-	if (npty >= NPTY_MAX)
+	if (npty >= NPTY_MAX) {
+		rw_exit_write(&pty_tablelock);
 		return -1;
+	}
 	pti = malloc(sizeof(*pti), M_DEVBUF, M_WAITOK | M_ZERO);
 	i = npty;
 	tty_setup(&pti->pt_tty, NULL, pty_oproc);
@@ -145,17 +165,19 @@ pty_getfree(void)
 	pti->pt_tty.t_sc = pti;
 	ptydevname(i, pti);
 	pti->pt_tty.t_name = pti->pt_sn + 5;
+	pti->pt_reserved = 1;
 	pt_softc[i] = pti;
-	npty++;
+	__atomic_store_n(&npty, npty + 1, __ATOMIC_RELEASE);
 	make_node(pti->pt_pn, VCHR, 0666, makedev(CDEV_PTC, i));
 	make_node(pti->pt_sn, VCHR, 0666, makedev(CDEV_PTS, i));
+	rw_exit_write(&pty_tablelock);
 	return i;
 }
 
 /* ---------------- slave ---------------- */
 
 static int
-ptsopen(dev_t dev, int flag, struct proc *p)
+ptsopen_l(dev_t dev, int flag, struct proc *p)
 {
 	struct pt_softc *pti = pty_sc(dev);
 	struct tty *tp;
@@ -176,7 +198,7 @@ ptsopen(dev_t dev, int flag, struct proc *p)
 }
 
 static int
-ptsclose(dev_t dev, int flag, struct proc *p)
+ptsclose_l(dev_t dev, int flag, struct proc *p)
 {
 	struct pt_softc *pti = pty_sc(dev);
 	struct tty *tp = &pti->pt_tty;
@@ -197,7 +219,7 @@ ptsclose(dev_t dev, int flag, struct proc *p)
 }
 
 static int
-ptsread(dev_t dev, struct uio *uio, int flag)
+ptsread_l(dev_t dev, struct uio *uio, int flag)
 {
 	struct pt_softc *pti = pty_sc(dev);
 	int err;
@@ -208,7 +230,7 @@ ptsread(dev_t dev, struct uio *uio, int flag)
 }
 
 static int
-ptswrite(dev_t dev, struct uio *uio, int flag)
+ptswrite_l(dev_t dev, struct uio *uio, int flag)
 {
 	struct pt_softc *pti = pty_sc(dev);
 
@@ -216,7 +238,7 @@ ptswrite(dev_t dev, struct uio *uio, int flag)
 }
 
 static int
-ptspoll(dev_t dev, int events, struct proc *p)
+ptspoll_l(dev_t dev, int events, struct proc *p)
 {
 	return ttpoll(&pty_sc(dev)->pt_tty, events, p);
 }
@@ -232,7 +254,7 @@ ptytty(dev_t dev)
 /* ---------------- master ---------------- */
 
 static int
-ptcopen(dev_t dev, int flag, struct proc *p)
+ptcopen_l(dev_t dev, int flag, struct proc *p)
 {
 	struct pt_softc *pti = pty_sc(dev);
 	struct tty *tp;
@@ -243,6 +265,7 @@ ptcopen(dev_t dev, int flag, struct proc *p)
 	if (pti->pt_masteropen)
 		return EIO;
 	pti->pt_masteropen = 1;
+	pti->pt_reserved = 0;
 	tp->t_state &= ~(TS_ZOMBIE | TS_STOPPED);
 	ttyq_flush(&tp->t_outq);
 	tp->t_lflag &= ~EXTPROC;
@@ -253,7 +276,7 @@ ptcopen(dev_t dev, int flag, struct proc *p)
 }
 
 static int
-ptcclose(dev_t dev, int flag, struct proc *p)
+ptcclose_l(dev_t dev, int flag, struct proc *p)
 {
 	struct pt_softc *pti = pty_sc(dev);
 	struct tty *tp = &pti->pt_tty;
@@ -276,7 +299,7 @@ pty_readc(int c, struct uio *uio)
 }
 
 static int
-ptcread(dev_t dev, struct uio *uio, int flag)
+ptcread_l(dev_t dev, struct uio *uio, int flag)
 {
 	struct pt_softc *pti = pty_sc(dev);
 	struct tty *tp = &pti->pt_tty;
@@ -312,7 +335,8 @@ ptcread(dev_t dev, struct uio *uio, int flag)
 			return 0;		/* EOF */
 		if (flag & IO_NDELAY)
 			return EWOULDBLOCK;
-		if ((err = tsleep(&pti->pt_rchan, PCATCH, "ptcin", 0)) != 0)
+		if ((err = srw_sleep(&pti->pt_rchan, &tp->t_lock, PCATCH,
+		    "ptcin", 0)) != 0)
 			return err;
 	}
 	if (pti->pt_flags & (PF_PKT | PF_UCNTL))
@@ -334,7 +358,7 @@ ptcread(dev_t dev, struct uio *uio, int flag)
 }
 
 static int
-ptcwrite(dev_t dev, struct uio *uio, int flag)
+ptcwrite_l(dev_t dev, struct uio *uio, int flag)
 {
 	struct pt_softc *pti = pty_sc(dev);
 	struct tty *tp = &pti->pt_tty;
@@ -396,7 +420,7 @@ block:
 			err = EWOULDBLOCK;
 		goto done;
 	}
-	err = tsleep(&tp->t_rawq, PCATCH, "ptcout", 0);
+	err = srw_sleep(&tp->t_rawq, &tp->t_lock, PCATCH, "ptcout", 0);
 	if (err == 0)
 		goto again;
 done:
@@ -408,7 +432,7 @@ done:
 }
 
 static int
-ptcpoll(dev_t dev, int events, struct proc *p)
+ptcpoll_l(dev_t dev, int events, struct proc *p)
 {
 	struct pt_softc *pti = pty_sc(dev);
 	struct tty *tp = &pti->pt_tty;
@@ -555,16 +579,49 @@ ptyioctl(struct pt_softc *pti, int master, u_long cmd, void *data, int flag,
 }
 
 static int
-ptsioctl(dev_t dev, u_long cmd, void *data, int flag, struct proc *p)
+ptsioctl_l(dev_t dev, u_long cmd, void *data, int flag, struct proc *p)
 {
 	return ptyioctl(pty_sc(dev), 0, cmd, data, flag, p);
 }
 
 static int
-ptcioctl(dev_t dev, u_long cmd, void *data, int flag, struct proc *p)
+ptcioctl_l(dev_t dev, u_long cmd, void *data, int flag, struct proc *p)
 {
 	return ptyioctl(pty_sc(dev), 1, cmd, data, flag, p);
 }
+
+/*
+ * Both sides of a pair run under the slave tty's t_lock (the master
+ * reads its t_outq and feeds its discipline); sleeps let go of it.
+ */
+#define PTY_LOCKED(name, decl, args)					\
+static int								\
+name decl								\
+{									\
+	struct pt_softc *pti = pty_sc(dev);				\
+	int r;								\
+									\
+	if (pti == NULL)						\
+		return ENXIO;						\
+	srw_enter(&pti->pt_tty.t_lock);					\
+	r = name##_l args;						\
+	srw_exit(&pti->pt_tty.t_lock);					\
+	return r;							\
+}
+PTY_LOCKED(ptsopen, (dev_t dev, int flag, struct proc *p), (dev, flag, p))
+PTY_LOCKED(ptsclose, (dev_t dev, int flag, struct proc *p), (dev, flag, p))
+PTY_LOCKED(ptsread, (dev_t dev, struct uio *uio, int flag), (dev, uio, flag))
+PTY_LOCKED(ptswrite, (dev_t dev, struct uio *uio, int flag), (dev, uio, flag))
+PTY_LOCKED(ptspoll, (dev_t dev, int events, struct proc *p), (dev, events, p))
+PTY_LOCKED(ptsioctl, (dev_t dev, u_long cmd, void *data, int flag,
+    struct proc *p), (dev, cmd, data, flag, p))
+PTY_LOCKED(ptcopen, (dev_t dev, int flag, struct proc *p), (dev, flag, p))
+PTY_LOCKED(ptcclose, (dev_t dev, int flag, struct proc *p), (dev, flag, p))
+PTY_LOCKED(ptcread, (dev_t dev, struct uio *uio, int flag), (dev, uio, flag))
+PTY_LOCKED(ptcwrite, (dev_t dev, struct uio *uio, int flag), (dev, uio, flag))
+PTY_LOCKED(ptcpoll, (dev_t dev, int events, struct proc *p), (dev, events, p))
+PTY_LOCKED(ptcioctl, (dev_t dev, u_long cmd, void *data, int flag,
+    struct proc *p), (dev, cmd, data, flag, p))
 
 static const struct cdevsw pts_sw = {
 	"pts", ptsopen, ptsclose, ptsread, ptswrite, ptsioctl, ptspoll, ptytty, NULL
@@ -633,8 +690,12 @@ ptmioctl(dev_t dev, u_long cmd, void *data, int flag, struct proc *p)
 	if ((m = pty_getfree()) < 0)
 		return ENXIO;
 	pti = pt_softc[m];
-	if ((err = ptm_vn_open(p, pti->pt_pn, &cfp)) != 0)
+	if ((err = ptm_vn_open(p, pti->pt_pn, &cfp)) != 0) {
+		srw_enter(&pti->pt_tty.t_lock);
+		pti->pt_reserved = 0;
+		srw_exit(&pti->pt_tty.t_lock);
 		return err;
+	}
 	pty_chown(p, pti);
 	if ((err = ptm_vn_open(p, pti->pt_sn, &sfp)) != 0)
 		goto bad;

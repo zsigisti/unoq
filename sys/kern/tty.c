@@ -73,6 +73,7 @@ tty_setup(struct tty *tp, const char *name, void (*oproc)(struct tty *, int))
 	static const cc_t defcc[NCCS] = TTYDEF_CC_INIT;
 
 	memset(tp, 0, sizeof(*tp));
+	srw_init(&tp->t_lock, "tty");
 	tp->t_name = name;
 	tp->t_oproc = oproc;
 	tp->t_dev = NODEV;
@@ -100,6 +101,7 @@ ttyflush(struct tty *tp, int rw)
 {
 	int pkt = 0;
 
+	srw_enter(&tp->t_lock);
 	if (rw & FREAD) {
 		tp->t_canq.head = tp->t_canq.tail;
 		tp->t_linelen = 0;
@@ -119,6 +121,7 @@ ttyflush(struct tty *tp, int rw)
 	}
 	if (pkt && tp->t_notify)
 		tp->t_notify(tp, pkt);
+	srw_exit(&tp->t_lock);
 }
 
 /*
@@ -141,6 +144,7 @@ tty_pgsignal(struct tty *tp, int sig)
 void
 ttyhangup(struct tty *tp)
 {
+	srw_enter(&tp->t_lock);
 	tp->t_state |= TS_ZOMBIE;
 	PROCTREE_LOCK();
 	if (tp->t_session && tp->t_session->s_leader)
@@ -151,6 +155,7 @@ ttyhangup(struct tty *tp)
 	ttyflush(tp, FREAD | FWRITE);
 	wakeup(&tp->t_canq);
 	wakeup(&tp->t_outq);
+	srw_exit(&tp->t_lock);
 }
 
 /* Interrupt context: just queue. */
@@ -235,10 +240,11 @@ tty_signal(struct tty *tp, int sig, int c)
 	tty_pgsignal(tp, sig);
 }
 
-/* Run the discipline on one input character.  Giant lock held. */
+/* Run the discipline on one input character.  t_lock held. */
 void
 ttyinput(struct tty *tp, int c)
 {
+	KASSERT(srw_held_excl(&tp->t_lock));
 	tcflag_t lf = tp->t_lflag, iflag = tp->t_iflag;
 	cc_t *cc = tp->t_cc;
 
@@ -362,6 +368,7 @@ tty_process_input(struct tty *tp)
 {
 	int c, moved = 0;
 
+	srw_enter(&tp->t_lock);
 	while (tty_canroom(tp)) {
 		spin_lock(&tp->t_rawlock);
 		c = q_get(&tp->t_rawq);
@@ -377,6 +384,7 @@ tty_process_input(struct tty *tp)
 		tp->t_start(tp);
 	if (moved && tp->t_async && q_len(&tp->t_canq) > 0)
 		pgsigio(&tp->t_sigio, SIGIO, 0);
+	srw_exit(&tp->t_lock);
 }
 
 static void
@@ -411,8 +419,10 @@ ttyopen(struct tty *tp, struct proc *p, int flags)
 {
 	struct session *s;
 
+	srw_enter(&tp->t_lock);
 	tp->t_state |= TS_ISOPEN;
 	tp->t_openers++;
+	srw_exit(&tp->t_lock);
 	/* session leader without a tty acquires this one */
 	PROCTREE_LOCK();
 	s = p->p_p->ps_pgrp ? p->p_p->ps_pgrp->pg_session : NULL;
@@ -430,15 +440,17 @@ ttyopen(struct tty *tp, struct proc *p, int flags)
 int
 ttyclose(struct tty *tp, struct proc *p)
 {
+	srw_enter(&tp->t_lock);
 	if (--tp->t_openers <= 0) {
 		tp->t_openers = 0;
 		tp->t_state &= ~TS_ISOPEN;
 	}
+	srw_exit(&tp->t_lock);
 	return 0;
 }
 
-int
-ttread(struct tty *tp, struct uio *uio, int flag)
+static int
+ttread_locked(struct tty *tp, struct uio *uio, int flag)
 {
 	struct proc *p = curproc;
 	int err, c, first = 1;
@@ -455,7 +467,8 @@ ttread(struct tty *tp, struct uio *uio, int flag)
 			}
 			pgsignal(p->p_p->ps_pgrp, SIGTTIN, 1);
 			PROCTREE_UNLOCK();
-			if ((err = tsleep(&lbolt_chan, PCATCH, "ttybg", hz)) &&
+			if ((err = srw_sleep(&lbolt_chan, &tp->t_lock, PCATCH,
+			    "ttybg", hz)) &&
 			    err != EWOULDBLOCK)
 				return err;
 			continue;
@@ -485,7 +498,7 @@ ttread(struct tty *tp, struct uio *uio, int flag)
 		}
 		if (flag & IO_NDELAY)
 			return EWOULDBLOCK;
-		err = tsleep(&tp->t_canq, PCATCH, "ttyin",
+		err = srw_sleep(&tp->t_canq, &tp->t_lock, PCATCH, "ttyin",
 		    deadline ? MAX(1, (int)(deadline - ticks)) : 0);
 		if (err && err != EWOULDBLOCK)
 			return err;
@@ -519,8 +532,8 @@ tty_outroom(struct tty *tp)
 	return freeb > 0 ? (size_t)freeb / 2 : 0;
 }
 
-int
-ttwrite(struct tty *tp, struct uio *uio, int flag)
+static int
+ttwrite_locked(struct tty *tp, struct uio *uio, int flag)
 {
 	struct proc *p = curproc;
 	size_t orig = uio->uio_resid;
@@ -551,7 +564,8 @@ ttwrite(struct tty *tp, struct uio *uio, int flag)
 				if (flag & IO_NDELAY)
 					return uio->uio_resid == orig ?
 					    EWOULDBLOCK : 0;
-				err = tsleep(&tp->t_outq, PCATCH, "ttyout", 0);
+				err = srw_sleep(&tp->t_outq, &tp->t_lock,
+				    PCATCH, "ttyout", 0);
 				if (err)
 					return uio->uio_resid == orig ? err : 0;
 			}
@@ -625,8 +639,8 @@ tty_jobctl(struct tty *tp, struct proc *p, u_long cmd, void *data, int root)
 	return ENOTTY;
 }
 
-int
-ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
+static int
+ttioctl_locked(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
 {
 	switch (cmd) {
 	case TIOCGETD:
@@ -728,8 +742,8 @@ ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
 	return ENOTTY;
 }
 
-int
-ttpoll(struct tty *tp, int events, struct proc *p)
+static int
+ttpoll_locked(struct tty *tp, int events, struct proc *p)
 {
 	int rev = 0;
 
@@ -743,6 +757,51 @@ ttpoll(struct tty *tp, int events, struct proc *p)
 	if ((events & (POLLOUT | POLLWRNORM)) &&
 	    (tp->t_start == NULL || tty_outroom(tp) > 0))
 		rev |= events & (POLLOUT | POLLWRNORM);
+	return rev;
+}
+
+/* entry points: the discipline under t_lock */
+int
+ttread(struct tty *tp, struct uio *uio, int flag)
+{
+	int err;
+
+	srw_enter(&tp->t_lock);
+	err = ttread_locked(tp, uio, flag);
+	srw_exit(&tp->t_lock);
+	return err;
+}
+
+int
+ttwrite(struct tty *tp, struct uio *uio, int flag)
+{
+	int err;
+
+	srw_enter(&tp->t_lock);
+	err = ttwrite_locked(tp, uio, flag);
+	srw_exit(&tp->t_lock);
+	return err;
+}
+
+int
+ttioctl(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
+{
+	int err;
+
+	srw_enter(&tp->t_lock);
+	err = ttioctl_locked(tp, cmd, data, flag, p);
+	srw_exit(&tp->t_lock);
+	return err;
+}
+
+int
+ttpoll(struct tty *tp, int events, struct proc *p)
+{
+	int rev;
+
+	srw_enter(&tp->t_lock);
+	rev = ttpoll_locked(tp, events, p);
+	srw_exit(&tp->t_lock);
 	return rev;
 }
 
@@ -776,7 +835,7 @@ filt_dead(struct knote *kn, long hint)
 }
 static void filt_deaddetach(struct knote *kn) { }
 static const struct filterops dead_filtops_tty = {
-	.f_flags = FILTEROP_ISFD, .f_detach = filt_deaddetach,
+	.f_flags = FILTEROP_ISFD | FILTEROP_MPSAFE, .f_detach = filt_deaddetach,
 	.f_event = filt_dead,
 };
 static int

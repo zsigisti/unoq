@@ -1,16 +1,19 @@
 /*
  * futex(2), __thrsleep/__thrwakeup and thread names.
  *
- * Everything runs under the giant lock, which makes the futex protocol
- * simple: futex_wait reads the user word and gets on the sleep queue
- * without letting go of the lock, so a FUTEX_WAKE (which needs the lock)
- * cannot slip in between.  Waiters are records on the waiting thread's
+ * The queues are under ftlock, a sleeping rwlock as in OpenBSD:
+ * futex_wait reads the user word and gets on the sleep queue without
+ * letting go of it (rwsleep drops it only once asleep), so a FUTEX_WAKE
+ * (which needs it) cannot slip in between.  The user word is read with
+ * ftlock held, so a fault there takes vm_lock after it; the key lookup
+ * (vm_lock too) happens before.  __thrsleep's queue works the same.  Waiters are records on the waiting thread's
  * stack, as in OpenBSD's sys_futex.c; a waker clears ft_proc and wakes
  * the record, a requeue rewrites its key.
  */
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/futex.h>
+#include <sys/rwlock.h>
 #include <sys/mman.h>
 #include <machine/cpu.h>
 #include <uvm/uvm_extern.h>
@@ -27,6 +30,7 @@ struct futex {
 };
 
 static TAILQ_HEAD(, futex) futexq = TAILQ_HEAD_INITIALIZER(futexq);
+static struct rwlock ftlock = RWLOCK_INITIALIZER("futex");
 
 /*
  * Private futexes (all librthread uses) are keyed by process and
@@ -105,14 +109,18 @@ futex_wait(struct proc *p, uint32_t *uaddr, uint32_t val,
 	}
 	if ((err = futex_key(p, uaddr, flags, &f)) != 0)
 		return err;
+	rw_enter_write(&ftlock);
 	if ((err = copyin(uaddr, &cval, sizeof(cval))) != 0)
-		return err;
-	if (cval != val)
-		return EAGAIN;
+		goto out;
+	if (cval != val) {
+		err = EAGAIN;
+		goto out;
+	}
 
 	f.ft_proc = p;
 	TAILQ_INSERT_TAIL(&futexq, &f, ft_entry);
-	err = tsleep_nsec(&f, PCATCH, "fsleep", nsecs);
+	err = rwsleep_nsec(&f, &ftlock, PCATCH, "fsleep",
+	    nsecs ? nsecs : INFSLP);
 	if (f.ft_proc != NULL) {
 		/* not woken by FUTEX_WAKE: timeout, signal or spurious */
 		TAILQ_REMOVE(&futexq, &f, ft_entry);
@@ -129,6 +137,8 @@ futex_wait(struct proc *p, uint32_t *uaddr, uint32_t val,
 		}
 	} else
 		err = 0;
+out:
+	rw_exit_write(&ftlock);
 	return err;
 }
 
@@ -146,6 +156,7 @@ futex_wake(struct proc *p, uint32_t *uaddr, uint32_t n, uint32_t *uaddr2,
 	if (uaddr2 != NULL && m > 0 &&
 	    (err = futex_key(p, uaddr2, flags, &nkey)) != 0)
 		return err;
+	rw_enter_write(&ftlock);
 	for (f = TAILQ_FIRST(&futexq); f != NULL; f = nf) {
 		nf = TAILQ_NEXT(f, ft_entry);
 		if (!futex_is_eq(f, &key))
@@ -162,6 +173,7 @@ futex_wake(struct proc *p, uint32_t *uaddr, uint32_t n, uint32_t *uaddr2,
 		} else
 			break;
 	}
+	rw_exit_write(&ftlock);
 	retval[0] = count;
 	return 0;
 }
@@ -199,6 +211,7 @@ struct tslpentry {
 };
 
 static TAILQ_HEAD(, tslpentry) thrsleepq = TAILQ_HEAD_INITIALIZER(thrsleepq);
+static struct rwlock thrsleep_lock = RWLOCK_INITIALIZER("thrsleep");
 
 /*
  * __thrsleep(ident, clock_id, abstime, lock, abort): release the
@@ -235,26 +248,35 @@ sys___thrsleep(SYSARGS)
 		}
 		nsecs = when - now;
 	}
-	/* the giant lock is held to the sleep: unlocking first is safe */
+	/*
+	 * thrsleep_lock is held to the sleep, so unlocking the user lock
+	 * first is safe: a __thrwakeup after it waits for us to be queued.
+	 */
+	rw_enter_write(&thrsleep_lock);
 	if (lock && (err = copyout(&unlocked, lock, sizeof(unlocked))))
-		return err;
+		goto out;
 	if (abortp != NULL) {
 		if ((err = copyin(abortp, &abort, sizeof(abort))) != 0)
-			return err;
-		if (abort)
-			return EINTR;
+			goto out;
+		if (abort) {
+			err = EINTR;
+			goto out;
+		}
 	}
 	entry.tslp_ident = ident;
 	entry.tslp_ps = p->p_p;
 	entry.tslp_p = p;
 	TAILQ_INSERT_TAIL(&thrsleepq, &entry, tslp_link);
-	err = tsleep_nsec(&entry, PCATCH, "thrsleep", nsecs);
+	err = rwsleep_nsec(&entry, &thrsleep_lock, PCATCH, "thrsleep",
+	    nsecs ? nsecs : INFSLP);
 	if (entry.tslp_p != NULL) {
 		TAILQ_REMOVE(&thrsleepq, &entry, tslp_link);
 		if (err == ERESTART)
 			err = ECANCELED;
 	} else
 		err = 0;
+out:
+	rw_exit_write(&thrsleep_lock);
 	return err;
 }
 
@@ -269,6 +291,7 @@ sys___thrwakeup(SYSARGS)
 		retval[0] = EINVAL;
 		return 0;
 	}
+	rw_enter_write(&thrsleep_lock);
 	for (e = TAILQ_FIRST(&thrsleepq); e != NULL; e = ne) {
 		ne = TAILQ_NEXT(e, tslp_link);
 		if (e->tslp_ident != ident ||
@@ -280,6 +303,7 @@ sys___thrwakeup(SYSARGS)
 		if (++found == n && ident != -1)
 			break;
 	}
+	rw_exit_write(&thrsleep_lock);
 	retval[0] = found ? 0 : ESRCH;
 	return 0;
 }

@@ -366,6 +366,7 @@ main(void)
 		gpio_mknodes();
 	}
 	syncer_start();
+	vrele_init();
 	{
 		extern void memstat_start(void);
 		memstat_start();	/* boot option memstat=<secs> */

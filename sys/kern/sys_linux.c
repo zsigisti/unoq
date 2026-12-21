@@ -486,11 +486,13 @@ getdents64_file(struct proc *p, struct file *fp, uint64_t *args,
 	obuf = malloc(ksize, M_TEMP, M_WAITOK);
 	iov.iov_base = kbuf;
 	iov.iov_len = ksize;
-	uio = (struct uio){ &iov, 1, fp->f_offset, ksize, UIO_SYSSPACE,
+	off_t off = foffset_lock(fp);
+	uio = (struct uio){ &iov, 1, off, ksize, UIO_SYSSPACE,
 	    UIO_READ, p };
-	if ((err = VOP(vp, readdir)(vp, &uio, &eof)) != 0)
+	err = VOP(vp, readdir)(vp, &uio, &eof);
+	foffset_unlock(fp, err ? off : uio.uio_offset);
+	if (err)
 		goto out;
-	fp->f_offset = uio.uio_offset;
 	resid = uio.uio_resid;
 
 	{

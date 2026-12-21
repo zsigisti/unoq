@@ -55,19 +55,26 @@ ffs_iget(struct ffsmount *ump, ino_t ino, struct vnode **vpp)
 
 	struct inode *xp;
 
+	struct mutex *m = &ump->um_mount->mnt_vmtx;
+
 	if (ino < ROOTINO || ino >= (ino_t)fs->fs_ipg * fs->fs_ncg)
 		return EINVAL;
+	/* under mnt_vmtx: a vnode found unused can't be freed meanwhile */
+	mtx_enter(m);
 	LIST_FOREACH(ip, FFS_IHASHHEAD(ump, ino), i_hash)
 		if (ip->i_number == ino) {
 			vref(ip->i_vnode);
+			mtx_leave(m);
 			*vpp = ip->i_vnode;
 			return 0;
 		}
+	mtx_leave(m);
 	/*
-	 * malloc, bread and vnalloc can sleep and drop the giant lock: by the
-	 * time we have the inode another thread may have loaded the same one.
-	 * Two in-core copies of one inode corrupt the file system, so look
-	 * again after the last sleep and keep the copy that got there first.
+	 * malloc, bread and vnalloc can sleep, and lookups run in parallel
+	 * (the mount lock is shared): by the time we have the inode another
+	 * thread may have loaded the same one.  Two in-core copies of one
+	 * inode corrupt the file system, so look again after the last sleep
+	 * and keep the copy that got there first.
 	 */
 	ip = malloc(sizeof(*ip), M_DEVBUF, M_WAITOK | M_ZERO);
 	if ((err = bread(ump->um_dev, fsbtodb(fs, ino_to_fsba(fs, ino)),
@@ -86,17 +93,20 @@ ffs_iget(struct ffsmount *ump, ino_t ino, struct vnode **vpp)
 	    &ffs_vops, ip, ump->um_mount);
 	if (t == VCHR || t == VBLK)
 		ip->i_vnode->v_rdev = (dev_t)ip->i_din.di_db[0];
+	mtx_enter(m);
 	LIST_FOREACH(xp, FFS_IHASHHEAD(ump, ino), i_hash)
 		if (xp->i_number == ino) {
+			vref(xp->i_vnode);
+			mtx_leave(m);
 			free(ip->i_vnode, M_DEVBUF, sizeof(struct vnode));
 			free(ip, M_DEVBUF, sizeof(*ip));
-			vref(xp->i_vnode);
 			*vpp = xp->i_vnode;
 			return 0;
 		}
 	TAILQ_INSERT_TAIL(&ump->um_inodes, ip, i_list);
 	ump->um_ninodes++;
 	LIST_INSERT_HEAD(FFS_IHASHHEAD(ump, ino), ip, i_hash);
+	mtx_leave(m);
 	*vpp = ip->i_vnode;
 	return 0;
 }
@@ -202,7 +212,7 @@ bmap_ind(struct inode *ip, daddr_t lbn, int alloc, daddr_t *bnp)
 		struct buf *nbp = getblk(ump->um_dev, fsbtodb(fs, bn),
 		    fs->fs_bsize);
 		memset(nbp->b_data, 0, fs->fs_bsize);
-		nbp->b_flags |= B_DONE;
+		BUF_SET(nbp, B_DONE);
 		bdwrite(nbp);
 		DIP(ip)->di_ib[levels - 1] = bn;
 		ip->i_flag |= IN_MODIFIED;
@@ -224,7 +234,7 @@ bmap_ind(struct inode *ip, daddr_t lbn, int alloc, daddr_t *bnp)
 			struct buf *nbp = getblk(ump->um_dev, fsbtodb(fs, nb),
 			    fs->fs_bsize);
 			memset(nbp->b_data, 0, fs->fs_bsize);
-			nbp->b_flags |= B_DONE;
+			BUF_SET(nbp, B_DONE);
 			bdwrite(nbp);
 			ent[idx[l]] = nb;
 			bdwrite(bp);
@@ -256,7 +266,7 @@ zero_new(struct inode *ip, daddr_t bn, long size)
 	struct buf *bp = getblk(ip->i_ump->um_dev, fsbtodb(ip->i_fs, bn), size);
 
 	memset(bp->b_data, 0, size);
-	bp->b_flags |= B_DONE;
+	BUF_SET(bp, B_DONE);
 	bdwrite(bp);
 	return 0;
 }

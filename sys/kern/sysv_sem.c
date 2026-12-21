@@ -7,12 +7,15 @@
  */
 #include <sys/systm.h>
 #include <sys/malloc.h>
+#include <sys/rwlock.h>
 #include <sys/proc.h>
 #include <sys/queue.h>
 #include <sys/ipc.h>
 #include <sys/sem.h>
 #include <machine/cpu.h>
 
+
+static struct rwlock sem_lock = RWLOCK_INITIALIZER("sysvsem");
 #define SEMMNI		64
 #define SEMMNS		1024
 #define SEMMSL		256
@@ -139,8 +142,8 @@ undo_clear(int semid, int semnum)
 	}
 }
 
-int
-sys_semget(struct proc *p, uint64_t *args, register_t *retval)
+static int
+sys_semget_l(struct proc *p, uint64_t *args, register_t *retval)
 {
 	key_t key = (key_t)args[0];
 	int nsems = (int)args[1], flg = (int)args[2], ix, err;
@@ -195,8 +198,8 @@ sys_semget(struct proc *p, uint64_t *args, register_t *retval)
 	return 0;
 }
 
-int
-sys_semop(struct proc *p, uint64_t *args, register_t *retval)
+static int
+sys_semop_l(struct proc *p, uint64_t *args, register_t *retval)
 {
 	int semid = (int)args[0], err, i, j, do_wakeup, do_undos;
 	size_t nsops = (size_t)args[2];
@@ -268,7 +271,7 @@ again:
 			semptr->semzcnt++;
 		else
 			semptr->semncnt++;
-		err = tsleep(s, PCATCH, "semwait", 0);
+		err = rwsleep(s, &sem_lock, PCATCH, "semwait", 0);
 		/* the set may be gone, or reused under another id */
 		if (sem_find(semid) != s) {
 			err = EIDRM;
@@ -333,8 +336,8 @@ sem_remove(int ix)
 	free(s, M_DEVBUF, sizeof(*s));
 }
 
-int
-sys___semctl(struct proc *p, uint64_t *args, register_t *retval)
+static int
+sys___semctl_l(struct proc *p, uint64_t *args, register_t *retval)
 {
 	int semid = (int)args[0], semnum = (int)args[1], cmd = (int)args[2];
 	union semun *uarg = (union semun *)args[3], arg;
@@ -432,8 +435,8 @@ sys___semctl(struct proc *p, uint64_t *args, register_t *retval)
 }
 
 /* Process exit: apply its SEM_UNDO adjustments. */
-void
-semexit(struct proc *p)
+static void
+semexit_l(struct proc *p)
 {
 	struct sem_undo *u = undo_find(p->p_p->ps_pid, 0);
 	struct semaset *s;
@@ -454,8 +457,8 @@ semexit(struct proc *p)
 	undo_free(u);
 }
 
-int
-sysctl_sysvsem(int *mib, u_int namelen, void *uold, size_t *oldlen)
+static int
+sysctl_sysvsem_l(int *mib, u_int namelen, void *uold, size_t *oldlen)
 {
 	struct semid_ds *ds;
 	int err;
@@ -488,4 +491,60 @@ sysctl_sysvsem(int *mib, u_int namelen, void *uold, size_t *oldlen)
 	    sizeof(*ds), SEMMNI);
 	free(ds, M_TEMP, SEMMNI * sizeof(*ds));
 	return err;
+}
+
+/* everything above runs with sem_lock held (a sleeping rwlock: copyin may fault) */
+
+int
+sys_semget(struct proc *p, uint64_t *args, register_t *retval)
+{
+	int r;
+
+	rw_enter_write(&sem_lock);
+	r = sys_semget_l(p, args, retval);
+	rw_exit_write(&sem_lock);
+	return r;
+}
+
+int
+sys_semop(struct proc *p, uint64_t *args, register_t *retval)
+{
+	int r;
+
+	rw_enter_write(&sem_lock);
+	r = sys_semop_l(p, args, retval);
+	rw_exit_write(&sem_lock);
+	return r;
+}
+
+int
+sys___semctl(struct proc *p, uint64_t *args, register_t *retval)
+{
+	int r;
+
+	rw_enter_write(&sem_lock);
+	r = sys___semctl_l(p, args, retval);
+	rw_exit_write(&sem_lock);
+	return r;
+}
+
+int
+sysctl_sysvsem(int *mib, u_int namelen, void *uold, size_t *oldlen)
+{
+	int r;
+
+	rw_enter_write(&sem_lock);
+	r = sysctl_sysvsem_l(mib, namelen, uold, oldlen);
+	rw_exit_write(&sem_lock);
+	return r;
+}
+
+void
+semexit(struct proc *p)
+{
+	if (SLIST_EMPTY(&undohead))	/* racy peek: our own undos can't */
+		return;			/* appear while we are exiting */
+	rw_enter_write(&sem_lock);
+	semexit_l(p);
+	rw_exit_write(&sem_lock);
 }

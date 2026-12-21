@@ -35,15 +35,24 @@ nddone(struct nameidata *ndp)
 	ndp->ni_dvp = ndp->ni_vp = NULL;
 }
 
+/*
+ * Down through mount points.  vfs_mountlock keeps the mount on top from
+ * going away before its root is referenced (an unmount then fails with
+ * EBUSY); going up needs nothing, a referenced root pins its mount.
+ */
 static struct vnode *
 crossmounts(struct vnode *vp)
 {
+	if (vp->v_type != VDIR || vp->v_mountedhere == NULL)
+		return vp;
+	srw_enter_shared(&vfs_mountlock);
 	while (vp->v_type == VDIR && vp->v_mountedhere) {
 		struct vnode *r = vp->v_mountedhere->mnt_root;
 		vref(r);
-		vrele(vp);
+		vrele_deferred(vp);	/* a covered directory stays referenced */
 		vp = r;
 	}
+	srw_exit(&vfs_mountlock);
 	return vp;
 }
 

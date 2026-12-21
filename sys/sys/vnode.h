@@ -1,9 +1,28 @@
 /*
- * Vnodes: a small BSD-style VFS.  The giant lock serialises the kernel,
- * so vnodes carry a reference count but no lock.
+ * Vnodes: a small BSD-style VFS.
+ *
+ * Locking (see docs/nogiant.md):
+ *  - Each mount has one sleeping reader/writer lock, mnt_lock, taken by
+ *    the VOP wrappers (vfs_vops.c) around every operation: shared for
+ *    the ones that only read the file system (lookup, read, readdir,
+ *    getattr, ...), exclusive for the ones that change it.  Device and
+ *    FIFO I/O on a file system's special files runs without it.
+ *  - No file system lock is held while touching user memory with an
+ *    exclusive hold: a write copies the user's data into the kernel
+ *    first.  Reads copy out under the shared lock, and a page fault
+ *    under it takes the faulted file's mount lock shared without
+ *    waiting behind queued writers, so a fault can't close a cycle.
+ *  - Order: vfs_mountlock -> address-space lock -> mnt_lock -> buffer
+ *    cache -> mnt_vmtx/v_mtx.  One mnt_lock at a time per thread.
+ *  - v_usecount is atomic.  Its last drop and every lookup that takes a
+ *    reference to an unused cached vnode run under mnt_vmtx, so a file
+ *    system's cache never hands out a vnode its inactive is freeing.
+ *    v_holdcnt pins a vnode's memory (inactive in progress, sync).
  */
 #ifndef _SYS_VNODE_H_
 #define _SYS_VNODE_H_
+#include <sys/mutex.h>
+#include <sys/srwlock.h>
 #include <sys/param.h>
 #include <sys/queue.h>
 #include <sys/time.h>
@@ -85,11 +104,18 @@ struct vops {
 	    daddr_t *blknop, size_t *contigp);
 };
 
+/*
+ * v_usecount is atomic (vref/vrele).  v_writecount and v_textcount
+ * change together with their ETXTBSY checks under v_mtx (vn_write_get,
+ * vn_text_get).
+ */
 struct vnode {
 	enum vtype	 v_type;
-	int		 v_usecount;
+	u_int		 v_usecount;
+	u_int		 v_holdcnt;	/* under mnt_vmtx: memory pinned */
 	int		 v_writecount;
 	int		 v_textcount;	/* executable mappings (ETXTBSY) */
+	struct mutex	 v_mtx;
 	const struct vops *v_op;
 	void		*v_data;
 	struct mount	*v_mount;	/* fs this vnode lives on */
@@ -102,7 +128,14 @@ struct vnode {
 	struct klist	 v_klist;	/* kqueue: EVFILT_VNODE, FIFO filters */
 	struct posixlock_head v_advlocks;	/* fcntl(2) POSIX record locks */
 };
-/* kqueue: report a change to EVFILT_VNODE watchers (NOTE_* hint) */
+/*
+ * kqueue: report a change to EVFILT_VNODE watchers (NOTE_* hint).  The
+ * klists of all vnodes share vn_klock, FIFOs' fifo_lock (which also
+ * guards their buffers); filters never call into a file system under
+ * it.  Not called with a mount lock held.
+ */
+struct rwlock;
+extern struct rwlock vn_klock, fifo_lock;
 #define VN_KNOTE(vp, hint)	knote(&(vp)->v_klist, (hint))
 #define VROOT		0x01		/* root of its file system */
 
@@ -120,8 +153,15 @@ struct mount {
 	int		 (*mnt_sync)(struct mount *);
 	int		 (*mnt_unmount)(struct mount *);
 	int		 (*mnt_shutdown)(struct mount *);	/* reboot: leave clean */
+	struct srwlock	 mnt_lock;	/* the file system (see above) */
+	struct mutex	 mnt_vmtx;	/* vnode cache, last references */
 };
 extern TAILQ_HEAD(mntlist, mount) mountlist;
+/* mountlist, v_mountedhere, mount and unmount */
+extern struct srwlock vfs_mountlock;
+void	mount_init(struct mount *);
+void	vinact_done(struct vnode *);	/* end of a vop_inactive that kept vp */
+int	vfs_fslocked(void);		/* curproc holds a mount lock */
 
 /* ioflag */
 #define IO_APPEND	0x01
@@ -132,6 +172,12 @@ extern TAILQ_HEAD(mntlist, mount) mountlist;
 struct vnode	*vnalloc(enum vtype, const struct vops *, void *, struct mount *);
 void		 vref(struct vnode *);
 void		 vrele(struct vnode *);
+void		 vrele_deferred(struct vnode *);	/* no fs lock taken */
+void		 vrele_init(void);
+int		 vn_write_get(struct vnode *);	/* ETXTBSY if running */
+void		 vn_write_put(struct vnode *);
+int		 vn_text_get(struct vnode *);	/* ETXTBSY if open to write */
+void		 vn_text_put(struct vnode *);
 int		 vn_stat(struct vnode *, struct stat *);
 int		 vn_access(struct vnode *, int mode, struct ucred *);
 int		 vn_rdwr(int rw, struct vnode *, void *base, size_t len,
@@ -180,5 +226,33 @@ int	fifo_ioctl(struct vnode *, u_long, void *, int fflag);
 int	fifo_kqfilter(struct vnode *, int fflag, struct knote *);
 int	spec_kqfilter(struct vnode *, struct knote *);
 
-#define VOP(vp, op)	((vp)->v_op->vop_##op)
+/*
+ * VOP(vp, op) is the locking wrapper for op, or NULL where the file
+ * system has no such operation.  vp is evaluated twice.
+ */
+#define VOP(vp, op)	((vp)->v_op->vop_##op ? vopw_##op : NULL)
+int	vopw_lookup(struct vnode *, struct componentname *, struct vnode **);
+int	vopw_create(struct vnode *, struct componentname *, struct vattr *,
+	    struct vnode **);
+int	vopw_remove(struct vnode *, struct componentname *, struct vnode *);
+int	vopw_rmdir(struct vnode *, struct componentname *, struct vnode *);
+int	vopw_link(struct vnode *, struct componentname *, struct vnode *);
+int	vopw_rename(struct vnode *, struct componentname *, struct vnode *,
+	    struct vnode *, struct componentname *, struct vnode *);
+int	vopw_symlink(struct vnode *, struct componentname *, struct vattr *,
+	    const char *, struct vnode **);
+int	vopw_readlink(struct vnode *, struct uio *);
+int	vopw_read(struct vnode *, struct uio *, int);
+int	vopw_write(struct vnode *, struct uio *, int);
+int	vopw_getattr(struct vnode *, struct vattr *);
+int	vopw_setattr(struct vnode *, struct vattr *);
+int	vopw_readdir(struct vnode *, struct uio *, int *);
+int	vopw_open(struct vnode *, int, struct proc *);
+int	vopw_close(struct vnode *, int, struct proc *);
+int	vopw_ioctl(struct vnode *, u_long, void *, int, struct proc *);
+int	vopw_poll(struct vnode *, int, struct proc *);
+int	vopw_fsync(struct vnode *);
+int	vopw_bmap(struct vnode *, off_t, dev_t *, daddr_t *, size_t *);
+int	vfs_sync_mount(struct mount *);		/* mnt_sync, locked */
+int	vfs_statfs_mount(struct mount *, void *);	/* mnt_statfs, locked */
 #endif

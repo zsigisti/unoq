@@ -85,6 +85,9 @@ sys_reboot(SYSARGS)
 		return err;
 	if (!(opt & RB_NOSYNC))
 		TAILQ_FOREACH(mp, &mountlist, mnt_list) {
+			/* for good: other threads stay out of it now */
+			srw_enter(&mp->mnt_lock);
+			curproc->p_fsdepth++;
 			if (mp->mnt_shutdown)
 				mp->mnt_shutdown(mp);
 			else if (mp->mnt_sync)

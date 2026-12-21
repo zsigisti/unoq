@@ -277,22 +277,27 @@ entry_alloc(void)
 static void
 e_vref(struct vm_map_entry *e)
 {
-	KERNEL_LOCK();
 	vref(e->e_vp);
-	if (e->e_flags & ME_TEXT)
+	if (e->e_flags & ME_TEXT) {
+		/* a copy of a text mapping: exec's check already passed */
+		mtx_enter(&e->e_vp->v_mtx);
 		e->e_vp->v_textcount++;
-	KERNEL_UNLOCK();
+		mtx_leave(&e->e_vp->v_mtx);
+	}
 }
 
+/*
+ * Freed under the address-space lock: the vnode's last reference goes
+ * to the vrele thread (its inactive takes the file system's lock, which
+ * a write(2) holds while it faults: the other order).
+ */
 static void
 entry_free(struct vm_map_entry *e)
 {
 	if (e->e_vp) {
-		KERNEL_LOCK();
 		if (e->e_flags & ME_TEXT)
-			e->e_vp->v_textcount--;
-		vrele(e->e_vp);
-		KERNEL_UNLOCK();
+			vn_text_put(e->e_vp);
+		vrele_deferred(e->e_vp);
 	}
 	free(e, M_DEVBUF, sizeof(*e));
 }
@@ -812,9 +817,11 @@ fault_around(struct vmspace *vm, struct vm_map_entry *e, vaddr_t va)
 	uvm_pages_split(blk, order);
 	bytes = MIN((off_t)(n * PAGE_SIZE), e->e_filesz - (off_t)(s - e->e_start));
 	vref(e->e_vp);
+	curproc->p_faultio++;	/* see vfs_vops.c */
 	err = vn_rdwr(UIO_READ, e->e_vp, (void *)PHYS_TO_DMAP(blk), bytes,
 	    e->e_off + (s - e->e_start), &resid);
-	vrele(e->e_vp);
+	curproc->p_faultio--;
+	vrele_deferred(e->e_vp);	/* the address-space lock is held */
 	if (err == 0)
 		memset((char *)PHYS_TO_DMAP(blk) + (bytes - resid), 0,
 		    n * PAGE_SIZE - (bytes - resid));
@@ -976,10 +983,12 @@ fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
 			int err;
 
 			vref(vp);
+			curproc->p_faultio++;
 			err = vn_rdwr(UIO_READ, vp,
 			    (void *)PHYS_TO_DMAP(npa), n, e->e_off + rel,
 			    &resid);
-			vrele(vp);
+			curproc->p_faultio--;
+			vrele_deferred(vp);
 			if (err) {
 				uvm_page_free_pa(npa);
 				return err;

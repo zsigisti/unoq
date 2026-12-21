@@ -38,7 +38,7 @@ ffs_sbupdate(struct ffsmount *ump)
 		    numfrags(fs, i)), fragroundup(fs, n));
 		memset(bp->b_data, 0, fragroundup(fs, n));
 		memcpy(bp->b_data, cs + i, n);
-		bp->b_flags |= B_DONE;
+		BUF_SET(bp, B_DONE);
 		if ((err = bwrite(bp)) != 0)
 			return err;
 	}
@@ -55,7 +55,7 @@ ffs_sbupdate(struct ffsmount *ump)
 	dfs->fs_active = NULL;
 	dfs->fs_ronly = 0;
 	dfs->fs_fmod = 0;
-	bp->b_flags |= B_DONE;
+	BUF_SET(bp, B_DONE);
 	return bwrite(bp);
 }
 
@@ -76,19 +76,28 @@ ffs_sync(struct mount *mp)
 	 * write that may have slept.  An inode whose write fails keeps
 	 * IN_MODIFIED, so the passes are capped.
 	 */
+	/*
+	 * The exclusive mount lock is held, but an inactive that keeps its
+	 * inode cached trims the list under mnt_vmtx alone: walk under it
+	 * and pin (v_holdcnt) the inode across the write.
+	 */
 again:
+	mtx_enter(&mp->mnt_vmtx);
 	TAILQ_FOREACH(ip, &ump->um_inodes, i_list) {
 		struct vnode *vp = ip->i_vnode;
 
 		if (!(ip->i_flag & IN_MODIFIED))
 			continue;
-		vref(vp);
+		vp->v_holdcnt++;
+		mtx_leave(&mp->mnt_vmtx);
 		ffs_iupdate(ip);
-		vrele(vp);
+		vinact_done(vp);
 		if (++passes <= ump->um_ninodes)
 			goto again;
+		mtx_enter(&mp->mnt_vmtx);
 		break;
 	}
+	mtx_leave(&mp->mnt_vmtx);
 	bflush(ump->um_dev);
 	if (ump->um_fs->fs_fmod)
 		ffs_sbupdate(ump);
@@ -140,12 +149,19 @@ ffs_unmount(struct mount *mp)
 	struct ffsmount *ump = mp->mnt_data;
 	struct inode *ip, *nip;
 
-	/* busy if anything but the root vnode is referenced */
+	/* busy if anything but the root vnode is referenced or pinned */
+	mtx_enter(&mp->mnt_vmtx);
 	TAILQ_FOREACH(ip, &ump->um_inodes, i_list)
-		if (ip->i_vnode != mp->mnt_root && ip->i_vnode->v_usecount > 0)
+		if ((ip->i_vnode != mp->mnt_root &&
+		    ip->i_vnode->v_usecount > 0) || ip->i_vnode->v_holdcnt) {
+			mtx_leave(&mp->mnt_vmtx);
 			return EBUSY;
-	if (mp->mnt_root->v_usecount > 1)
+		}
+	if (mp->mnt_root->v_usecount > 1) {
+		mtx_leave(&mp->mnt_vmtx);
 		return EBUSY;
+	}
+	mtx_leave(&mp->mnt_vmtx);
 	ffs_sync(mp);
 	nc_purge(ump, 0);
 	if (!ump->um_ronly) {
@@ -202,7 +218,7 @@ ffs_mountfs(dev_t dev, int ronly, const char *from, struct mount **mpp)
 	ump = malloc(sizeof(*ump), M_DEVBUF, M_WAITOK | M_ZERO);
 	ump->um_fs = malloc(fs->fs_sbsize, M_DEVBUF, M_WAITOK);
 	memcpy(ump->um_fs, fs, fs->fs_sbsize);
-	bp->b_flags |= B_INVAL;
+	BUF_SET(bp, B_INVAL);
 	brelse(bp);
 	fs = ump->um_fs;
 	ump->um_dev = dev;
@@ -233,6 +249,7 @@ ffs_mountfs(dev_t dev, int ronly, const char *from, struct mount **mpp)
 	fs->fs_fmod = 0;
 
 	mp = malloc(sizeof(*mp), M_DEVBUF, M_WAITOK | M_ZERO);
+	mount_init(mp);
 	mp->mnt_type = "ffs";
 	mp->mnt_data = ump;
 	mp->mnt_dev = dev;
@@ -375,11 +392,20 @@ sys_unmount(SYSARGS)
 		goto out;
 	}
 	struct vnode *covered = mp->mnt_vnodecovered;
-	if ((err = mp->mnt_unmount(mp)) != 0)
+	srw_enter(&vfs_mountlock);
+	srw_enter(&mp->mnt_lock);
+	p->p_fsdepth++;
+	err = mp->mnt_unmount(mp);
+	p->p_fsdepth--;
+	srw_exit(&mp->mnt_lock);
+	if (err) {
+		srw_exit(&vfs_mountlock);
 		goto out;
+	}
 	covered->v_mountedhere = NULL;
-	vrele(covered);
 	TAILQ_REMOVE(&mountlist, mp, mnt_list);
+	srw_exit(&vfs_mountlock);
+	vrele(covered);
 	free(mp, M_DEVBUF, sizeof(*mp));
 out:
 	free(path, M_TEMP, MAXPATHLEN);

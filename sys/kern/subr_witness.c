@@ -47,7 +47,7 @@ static int wit_overflow;
 unsigned witness_reports;
 
 static const char *const wit_kinds[] = { "?", "giant", "vm_lock", "rwlock",
-    "mutex" };
+    "mutex", "srwlock" };
 
 void
 witness_init(void)

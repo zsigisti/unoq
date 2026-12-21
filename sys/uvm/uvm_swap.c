@@ -127,18 +127,27 @@ swap_blk_free(void)
 	swap_nblkpg = 0;
 }
 
-/* Map every slot of a swap file; 0 and swap_blk NULL means "use vn_rdwr". */
-static void
+/*
+ * Map every slot of a swap file to its disk block.  A device swaps
+ * through vn_rdwr (swap_blk NULL), which takes no file system lock.  A
+ * regular file must map: through the file it would take its file
+ * system's lock under an address-space lock, the reverse of a read's
+ * copyout, and swapping into a RAM file system (no block map) is
+ * pointless anyway.  ENODEV if it can't.
+ */
+static int
 swap_blk_build(struct vnode *vp)
 {
 	size_t npg = howmany(swap_nslots, SWB_PER);
 	uint32_t n = 0;
 
-	if (vp->v_type != VREG || vp->v_op->vop_bmap == NULL)
-		return;
+	if (vp->v_type != VREG)
+		return 0;
+	if (VOP(vp, bmap) == NULL)
+		return ENODEV;
 	/* dirty cached blocks of the file must not land on swapped pages later */
-	if (vp->v_op->vop_fsync != NULL)
-		vp->v_op->vop_fsync(vp);
+	if (VOP(vp, fsync) != NULL)
+		VOP(vp, fsync)(vp);
 	swap_blk = malloc(npg * sizeof(*swap_blk), M_DEVBUF, M_WAITOK | M_ZERO);
 	swap_nblkpg = npg;
 	for (size_t i = 0; i < npg; i++) {
@@ -151,7 +160,7 @@ swap_blk_build(struct vnode *vp)
 		dev_t dev;
 		daddr_t blk;
 		size_t contig;
-		if (vp->v_op->vop_bmap(vp, (off_t)n * PAGE_SIZE, &dev, &blk,
+		if (VOP(vp, bmap)(vp, (off_t)n * PAGE_SIZE, &dev, &blk,
 		    &contig) != 0 || contig < PAGE_SIZE ||
 		    (n > 0 && dev != swap_dev) || blk < 0 || blk > UINT32_MAX)
 			break;
@@ -164,12 +173,12 @@ swap_blk_build(struct vnode *vp)
 		paddr_t bpa = uvm_pages_alloc(SWCL_ORDER, 0);
 		if (bpa != 0)		/* without it: one page per write */
 			swap_bounce = (char *)PHYS_TO_DMAP(bpa);
-		return;
+		return 0;
 	}
 fail:
-	printf("swap: %s: can't map its blocks, swapping through the file\n",
-	    swap_path);
+	printf("swap: %s: can't map its blocks\n", swap_path);
 	swap_blk_free();
+	return ENODEV;
 }
 
 static int
@@ -754,7 +763,18 @@ swap_on(struct proc *p, const char *upath)
 	    M_WAITOK | M_ZERO);
 	swap_used = 0;
 	strlcpy(swap_path, path, sizeof(swap_path));
-	swap_blk_build(vp);
+	if ((err = swap_blk_build(vp)) != 0) {
+		free(swap_map, M_DEVBUF, 0);
+		free(swap_busy, M_DEVBUF, 0);
+		free(swap_dead, M_DEVBUF, 0);
+		free(swap_refs, M_DEVBUF, 0);
+		swap_map = swap_busy = swap_dead = NULL;
+		swap_refs = NULL;
+		swap_nslots = 0;
+		vrele(vp);
+		free(path, M_TEMP, MAXPATHLEN);
+		return err;
+	}
 	free(path, M_TEMP, MAXPATHLEN);
 	swap_vp = vp;		/* keeps our reference */
 	printf("swap: %s, %u MiB%s\n", swap_path,

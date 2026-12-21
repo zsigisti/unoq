@@ -557,7 +557,7 @@ done:
 	disk_io_wait_end(depth);
 	if (err) {
 		bp->b_error = err;
-		bp->b_flags |= B_ERROR;
+		BUF_SET(bp, B_ERROR);
 	} else
 		bp->b_resid = 0;
 	biodone(bp);

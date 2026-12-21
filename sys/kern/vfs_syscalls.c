@@ -1035,9 +1035,10 @@ sys_sync(SYSARGS)
 {
 	struct mount *mp;
 
+	srw_enter_shared(&vfs_mountlock);
 	TAILQ_FOREACH(mp, &mountlist, mnt_list)
-		if (mp->mnt_sync)
-			mp->mnt_sync(mp);
+		vfs_sync_mount(mp);
+	srw_exit(&vfs_mountlock);
 	return 0;
 }
 
@@ -1077,25 +1078,34 @@ lseek_file(struct proc *p, struct file *fp, off_t off, int whence,
 	vp = fp->f_data;
 	if (vp->v_type == VFIFO)
 		return ESPIPE;
+	int lk = foffset_locks(fp);
+	off_t cur = lk ? foffset_lock(fp) : fp->f_offset;
+
+	err = 0;
 	switch (whence) {
 	case SEEK_CUR:
-		off += fp->f_offset;
+		off += cur;
 		break;
 	case SEEK_END:
-		if ((err = VOP(vp, getattr)(vp, &va)) != 0)
-			return err;
-		off += va.va_size;
+		if ((err = VOP(vp, getattr)(vp, &va)) == 0)
+			off += va.va_size;
 		break;
 	case SEEK_SET:
 		break;
 	default:
-		return EINVAL;
+		err = EINVAL;
 	}
-	if (off < 0 && vp->v_type != VCHR)
-		return EINVAL;
-	fp->f_offset = off;
-	retval[0] = off;
-	return 0;
+	if (err == 0 && off < 0 && vp->v_type != VCHR)
+		err = EINVAL;
+	if (err == 0) {
+		cur = off;
+		retval[0] = off;
+	}
+	if (lk)
+		foffset_unlock(fp, cur);
+	else if (err == 0)
+		fp->f_offset = cur;
+	return err;
 }
 
 int
@@ -1116,12 +1126,14 @@ sys_getdents(SYSARGS)
 	else if (len < DIRENT_RECSIZE(1))
 		err = EINVAL;
 	else {
-		uio = (struct uio){ &iov, 1, fp->f_offset, len, UIO_USERSPACE,
+		off_t off = foffset_lock(fp);
+		uio = (struct uio){ &iov, 1, off, len, UIO_USERSPACE,
 		    UIO_READ, p };
 		if ((err = VOP(vp, readdir)(vp, &uio, &eof)) == 0) {
-			fp->f_offset = uio.uio_offset;
+			off = uio.uio_offset;
 			retval[0] = len - uio.uio_resid;
 		}
+		foffset_unlock(fp, off);
 	}
 	FRELE(fp, p);
 	return err;
@@ -1313,8 +1325,7 @@ fill_statfs(struct mount *mp, struct statfs *sf)
 	strlcpy(sf->f_mntonname, mp->mnt_on, sizeof(sf->f_mntonname));
 	strlcpy(sf->f_mntfromname, mp->mnt_from, sizeof(sf->f_mntfromname));
 	strlcpy(sf->f_mntfromspec, mp->mnt_from, sizeof(sf->f_mntfromspec));
-	if (mp->mnt_statfs)
-		mp->mnt_statfs(mp, sf);	/* real numbers from the fs */
+	vfs_statfs_mount(mp, sf);	/* real numbers from the fs */
 }
 
 static int
@@ -1368,15 +1379,19 @@ sys_getfsstat(SYSARGS)
 	struct statfs sf;
 	int err;
 
+	srw_enter_shared(&vfs_mountlock);
 	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
 		if (ubuf && n < room) {
 			fill_statfs(mp, &sf);
 			if ((err = copyout(&sf, ubuf + n * sizeof(sf),
-			    sizeof(sf))) != 0)
+			    sizeof(sf))) != 0) {
+				srw_exit(&vfs_mountlock);
 				return err;
+			}
 		}
 		n++;
 	}
+	srw_exit(&vfs_mountlock);
 	retval[0] = ubuf ? MIN(n, room) : n;
 	return 0;
 }
