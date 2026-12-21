@@ -221,7 +221,17 @@ cg_alloc_frags(struct fs *fs, struct cg *cgp, int nfrags)
 			break;
 		}
 	if (have) {
-		for (daddr_t h = 0; h < nblks; h++) {
+		/*
+		 * From where the last search ended (cg_frotor), as FFS does.
+		 * From block 0, a partial block far into the group cost a
+		 * walk over the whole map, ~500 us, for every small write.
+		 */
+		daddr_t start = cgp->cg_frotor >= 0 &&
+		    cgp->cg_frotor < cgp->cg_ndblk ?
+		    fragstoblks(fs, cgp->cg_frotor) : 0;	/* disk data */
+
+		for (daddr_t n = 0; n < nblks; n++) {
+			daddr_t h = (start + n) % nblks;
 			daddr_t b0 = blkstofrags(fs, h);
 			if (isblock(fs, map, h))
 				continue;
@@ -241,6 +251,7 @@ cg_alloc_frags(struct fs *fs, struct cg *cgp, int nfrags)
 				cgp->cg_cs.cs_nffree -= nfrags;
 				fs->fs_cstotal.cs_nffree -= nfrags;
 				fs->fs_cs(fs, cg).cs_nffree -= nfrags;
+				cgp->cg_frotor = b0;
 				return b0 + i;
 			}
 		}
@@ -256,6 +267,7 @@ cg_alloc_frags(struct fs *fs, struct cg *cgp, int nfrags)
 	fs->fs_cstotal.cs_nffree += left;
 	fs->fs_cs(fs, cg).cs_nffree += left;
 	cgp->cg_frsum[left]++;
+	cgp->cg_frotor = bno;	/* the tail is the next partial block */
 	return bno;
 }
 
