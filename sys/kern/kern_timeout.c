@@ -3,7 +3,8 @@
  *
  * hardclock (CPU 0, interrupt context) only compares ticks with the
  * earliest deadline and wakes the softclock thread; the thread finds the
- * due timeouts and runs them one at a time, giant-locked.  The check is
+ * due timeouts and runs them one at a time; each callback locks what it
+ * touches.  The check is
  * level-triggered (every tick until softclock catches up), so a wakeup
  * that races with the thread going to sleep only costs a tick.
  */
@@ -180,7 +181,7 @@ softclock_thread(void *arg)
 	struct timeout *to, *nto;
 
 	(void)arg;
-	/* no giant lock: every callback locks what it touches (nogiant.md) */
+	/* every callback locks what it touches (docs/nogiant.md) */
 	mtx_enter(&tmo_mtx);
 	for (;;) {
 		uint64_t next = UINT64_MAX;

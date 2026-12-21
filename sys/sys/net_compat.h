@@ -190,9 +190,8 @@ extern int pdevinit_done;
 /* -DQUEUE_MACRO_DEBUG: removed entries are poisoned, as DIAGNOSTIC
  * kernels do; OpenBSD asserts that and our KASSERT is always on */
 
-/* giant lock; unoq has no MP-safe paths, everything runs under it */
-#define KERNEL_ASSERT_LOCKED()	KASSERT(KERNEL_LOCKED())
-#define KERNEL_ASSERT_UNLOCKED() do {} while (0)
+/* no giant lock (docs/nogiant.md): KERNEL_* is deliberately undefined,
+ * so vendored code that relies on it fails to build instead of racing */
 
 /* ---- syscalls: OpenBSD's argument structs over unoq's args[] ---- */
 #define SCARG(p, k)	((p)->k.le.datum)

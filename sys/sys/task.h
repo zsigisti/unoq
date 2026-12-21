@@ -2,8 +2,8 @@
 #define _SYS_TASK_H_
 /*
  * task(9) on unoq: each taskq is a set of kernel threads that run queued
- * tasks with the giant lock held.  task_add() is safe from interrupt
- * context.
+ * tasks; a task takes the locks of what it touches.  task_add() is safe
+ * from interrupt context.
  */
 #include <sys/types.h>
 #include <sys/queue.h>
@@ -21,12 +21,6 @@ struct task {
 #define TASK_BARRIER		2
 #define TASKQ_MPSAFE		(1 << 0)
 #define TASKQ_MPSAFE_ALL	TASKQ_MPSAFE
-/*
- * unoq: run the threads without the giant lock.  TASKQ_MPSAFE alone does
- * not, because OpenBSD code sets it where it relies on locks unoq does
- * not have yet; each user is switched over on its own (softnet first).
- */
-#define TASKQ_UNLOCKED		(1 << 8)
 
 #define TASK_INITIALIZER(_f, _a)	{ { NULL, NULL }, (_f), (_a), 0 }
 #define task_pending(_t)		((_t)->t_flags & TASK_ONQUEUE)

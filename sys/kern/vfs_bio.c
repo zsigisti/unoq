@@ -36,7 +36,7 @@ static LIST_HEAD(, buf)	 bufhash[NBUFHASH];
  * Every hashed buffer is also in this tree, ordered by (dev, blkno), so
  * bdiscard() finds the buffers overlapping a freed extent without a walk
  * of the whole free list (unlinking a 64 MiB file freed ~2000 extents and
- * walked 2000 buffers for each: 184 ms under the giant lock).  The
+ * walked 2000 buffers for each: 184 ms).  The
  * buffer address breaks ties: an invalidated buffer may still sit in the
  * hash next to a valid one for the same block.
  */

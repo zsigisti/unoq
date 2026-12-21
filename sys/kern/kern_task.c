@@ -38,9 +38,7 @@ taskq_thread(void *arg)
 	struct taskq *tq = arg;
 	struct task *t;
 
-	/* TASKQ_UNLOCKED: tasks take the giant lock themselves if needed */
-	if (!(tq->tq_flags & TASKQ_UNLOCKED))
-		KERNEL_LOCK();
+	/* every task takes the locks of what it touches */
 	mtx_enter(&tq->tq_mtx);
 	for (;;) {
 		while ((t = TAILQ_FIRST(&tq->tq_worklist)) == NULL) {
@@ -79,12 +77,8 @@ taskq_start(struct taskq *tq, const char *name, unsigned int nthreads)
 void
 taskq_init(void)
 {
-	/*
-	 * Neither takes the giant lock: their tasks lock for themselves
-	 * (tty tx under t_lock, bpf sigio, SMR, pf purge, art/unp gc, kq).
-	 */
-	taskq_sys.tq_flags = TASKQ_UNLOCKED;
-	taskq_sysmp.tq_flags = TASKQ_UNLOCKED;
+	/* their tasks lock for themselves (tty tx under t_lock, bpf
+	 * sigio, SMR, pf purge, art/unp gc, kq) */
 	taskq_start(&taskq_sys, "systq", 1);
 	taskq_start(&taskq_sysmp, "systqmp", 1);
 }
@@ -96,14 +90,6 @@ taskq_create(const char *name, unsigned int nthreads, int ipl,
 	struct taskq *tq = malloc(sizeof(*tq), M_DEVBUF, M_WAITOK | M_ZERO);
 
 	(void)ipl;
-	/*
-	 * softnet runs unlocked (its swaptest segfault was the dangling
-	 * vm_hint, not the packet path).  Boot option softnet=giant puts
-	 * it back under the giant lock, for bisecting until step 9.
-	 */
-	if ((flags & TASKQ_UNLOCKED) && cmdline_get("softnet") != NULL &&
-	    strcmp(cmdline_get("softnet"), "giant") == 0)
-		flags &= ~TASKQ_UNLOCKED;
 	tq->tq_flags = flags;
 	taskq_start(tq, name, nthreads);
 	return tq;

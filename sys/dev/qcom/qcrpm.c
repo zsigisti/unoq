@@ -21,8 +21,9 @@
  * SMEM FIFOs the RPM keeps both FIFOs in its message RAM, found through a
  * table of contents at the end of that RAM, and the channel is
  * "intentless" (data goes out without waiting for receive intents).
- * Everything is polled under the giant lock: requests happen at attach
- * time and are rare.
+ * Everything is polled.  Attach runs alone; after it, rpm_lock (an
+ * rwlock: a request polls up to 200 ms, too long to spin with interrupts
+ * off) keeps one request on the FIFOs at a time.  Requests are rare.
  *
  * On top: SMD-RPM requests for PMIC regulators ("ldoa"/"smpa" resources
  * with swen/uv keys), used for supplies named in the device tree.
@@ -30,6 +31,7 @@
 #include <sys/systm.h>
 #include <sys/malloc.h>
 #include <sys/device.h>
+#include <sys/rwlock.h>
 #include <machine/cpufunc.h>
 #include <machine/pmap.h>
 #include <dev/ofw/fdt.h>
@@ -92,6 +94,8 @@ static struct {
 	uint32_t	reply_id;
 	int		up;
 } rpm;
+
+static struct rwlock rpm_lock = RWLOCK_INITIALIZER("qcrpm");
 
 static const char RPM_CHANNEL[] = "rpm_requests";
 
@@ -326,6 +330,7 @@ qcrpm_write(uint32_t type, uint32_t id, const uint32_t *kv, int nkv)
 
 	if (!rpm.up || nkv > 4)
 		return ENXIO;
+	rw_enter_write(&rpm_lock);
 	req[0] = RPM_SERVICE_TYPE_REQUEST;
 	req[1] = 20 + 12 * nkv;
 	req[2] = ++rpm.msg_id;
@@ -348,6 +353,7 @@ qcrpm_write(uint32_t type, uint32_t id, const uint32_t *kv, int nkv)
 	if (err == 0 && (err = poll_for(&rpm.reply, 200)) == 0 &&
 	    rpm.reply < 0)
 		err = EIO;
+	rw_exit_write(&rpm_lock);
 	return err;
 }
 

@@ -1,9 +1,10 @@
 /*
- * glocktest: the syscalls that run without the giant lock, under SMP.
+ * glocktest: syscalls that race other threads' changes, under SMP.  It
+ * began as the test of the giant lock's lock-free syscalls; the giant
+ * lock is gone (docs/nogiant.md), the checks still matter.
  *
  *   glocktest stress [secs]          correctness checks, PASS/FAIL lines
- *   glocktest bench [threads] [secs] calls/s and giant-lock contention for
- *                                    each lock-free syscall and a locked one
+ *   glocktest bench [threads] [secs] calls/s for each syscall
  *
  * stress runs every check with all CPUs busy: lock-free syscalls whose
  * copyout faults (fresh, COW and bad pages), credential changes by
@@ -27,8 +28,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "../../sys/sys/glockstat.h"
-
 static int npass, nfail;
 #define CHECK(name, cond, ...) do {					\
 	if (cond) { npass++; printf("PASS %s\n", name); }		\
@@ -39,18 +38,6 @@ static int npass, nfail;
 static atomic_int stop;
 static int ncpu = 4;
 static int secs = 5;
-
-static int
-glockstat(struct glockstat *s)
-{
-	int mib[2] = { CTL_KERN, KERN_GLOCKSTAT };
-	size_t len = sizeof(*s);
-
-	if (sysctl(mib, 2, s, &len, NULL, 0) == -1 || len != sizeof(*s) ||
-	    s->gs_version != GLOCKSTAT_VERSION)
-		return -1;
-	return 0;
-}
 
 static uint64_t
 nsnow(void)
@@ -385,8 +372,6 @@ stress(void)
 {
 	pthread_t t[32];
 	int n = 0;
-	struct glockstat a, b;
-	int have = glockstat(&a) == 0;
 
 	signal(SIGALRM, alarm_hang);
 	alarm(secs * 4 + 60);
@@ -417,11 +402,6 @@ stress(void)
 	cow_check();
 	cred_check();
 	time_check();
-	if (have && glockstat(&b) == 0)
-		printf("info: %llu syscalls without the giant lock, %llu with "
-		    "it during stress\n",
-		    (unsigned long long)(b.gs_sys_unlocked - a.gs_sys_unlocked),
-		    (unsigned long long)(b.gs_sys_locked - a.gs_sys_locked));
 	alarm(0);
 	printf("glocktest: %d passed, %d failed\n", npass, nfail);
 	return nfail != 0;
@@ -432,7 +412,7 @@ stress(void)
 enum { B_GETPID, B_GETTHRID, B_CLOCK, B_GTOD, B_YIELD, B_GETPPID, B_N };
 static const char *const bname[B_N] = {
 	"getpid", "getthrid", "clock_gettime", "gettimeofday", "sched_yield",
-	"getppid(locked)"
+	"getppid"
 };
 static int bkind;
 static atomic_ullong bcount;
@@ -465,50 +445,18 @@ bench_worker(void *arg)
 static int
 bench(int nthr)
 {
-	struct glockstat a, b;
-	int have = glockstat(&a) == 0;
-
-	int mib[2] = { CTL_KERN, KERN_SYSCALL_NOLOCK }, on = -1;
-	size_t len = sizeof(on);
-
-	if (!have)
-		printf("(no kern.%d: kernel without giant-lock statistics)\n",
-		    KERN_GLOCKSTAT);
-	if (sysctl(mib, 2, &on, &len, NULL, 0) == 0)
-		printf("lock-free syscalls: %s\n", on ? "on" : "off");
-	printf("%-16s %4s %12s %12s %10s %8s %10s\n", "syscall", "thr",
-	    "calls/s", "unlocked", "contended", "cont%", "maxspin_us");
+	printf("%-16s %4s %12s\n", "syscall", "thr", "calls/s");
 	for (bkind = 0; bkind < B_N; bkind++) {
 		int counts[] = { 1, nthr };
 		for (int k = 0; k < 2; k++) {
 			if (k == 1 && nthr == 1)
 				break;
 			atomic_store(&bcount, 0);
-			if (have) {
-				/* reset (root) so maxspin is this run's */
-				int mib[2] = { CTL_KERN, KERN_GLOCKSTAT };
-				size_t len = sizeof(a);
-				int one = 1;
-				sysctl(mib, 2, &a, &len, &one, sizeof(one));
-				glockstat(&a);
-			}
 			uint64_t t0 = nsnow();
 			run_threads(counts[k], bench_worker, NULL, secs);
 			uint64_t dt = nsnow() - t0;
-			double rate = (double)atomic_load(&bcount) * 1e9 / dt;
-			if (have && glockstat(&b) == 0) {
-				unsigned long long acq = b.gs_acquire - a.gs_acquire;
-				unsigned long long con = b.gs_contended -
-				    a.gs_contended;
-				printf("%-16s %4d %12.0f %12llu %10llu %7.2f%% "
-				    "%10.0f\n", bname[bkind], counts[k], rate,
-				    (unsigned long long)(b.gs_sys_unlocked -
-				    a.gs_sys_unlocked), con,
-				    acq ? 100.0 * con / acq : 0,
-				    (double)b.gs_spin_max * 1e6 / b.gs_freq);
-			} else
-				printf("%-16s %4d %12.0f\n", bname[bkind],
-				    counts[k], rate);
+			printf("%-16s %4d %12.0f\n", bname[bkind], counts[k],
+			    (double)atomic_load(&bcount) * 1e9 / dt);
 		}
 	}
 	return 0;

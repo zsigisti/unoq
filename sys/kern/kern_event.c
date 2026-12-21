@@ -55,10 +55,8 @@
 
 #ifdef DIAGNOSTIC
 #define KLIST_ASSERT_LOCKED(kl) do {					\
-	if ((kl)->kl_ops != NULL)					\
-		(kl)->kl_ops->klo_assertlk((kl)->kl_arg);		\
-	else								\
-		KERNEL_ASSERT_LOCKED();					\
+	KASSERT((kl)->kl_ops != NULL);	/* every klist has a lock */	\
+	(kl)->kl_ops->klo_assertlk((kl)->kl_arg);			\
 } while (0)
 #else
 #define KLIST_ASSERT_LOCKED(kl)	((void)(kl))
@@ -1023,82 +1021,39 @@ const struct filterops badfd_filtops = {
 	.f_process	= filt_seltrueprocess,
 };
 
+/*
+ * Every filter is FILTEROP_MPSAFE and every klist has a lock: there is
+ * no giant lock to fall back on (docs/nogiant.md).
+ */
 static int
 filter_attach(struct knote *kn)
 {
-	int error;
-
-	if (kn->kn_fop->f_flags & FILTEROP_MPSAFE) {
-		error = kn->kn_fop->f_attach(kn);
-	} else {
-		KERNEL_LOCK();
-		error = kn->kn_fop->f_attach(kn);
-		KERNEL_UNLOCK();
-	}
-	return (error);
+	KASSERT(kn->kn_fop->f_flags & FILTEROP_MPSAFE);
+	return (kn->kn_fop->f_attach(kn));
 }
 
 static void
 filter_detach(struct knote *kn)
 {
-	if (kn->kn_fop->f_flags & FILTEROP_MPSAFE) {
-		kn->kn_fop->f_detach(kn);
-	} else {
-		KERNEL_LOCK();
-		kn->kn_fop->f_detach(kn);
-		KERNEL_UNLOCK();
-	}
+	kn->kn_fop->f_detach(kn);
 }
 
 static int
 filter_event(struct knote *kn, long hint)
 {
-	if ((kn->kn_fop->f_flags & FILTEROP_MPSAFE) == 0)
-		KERNEL_ASSERT_LOCKED();
-
 	return (kn->kn_fop->f_event(kn, hint));
 }
 
 static int
 filter_modify(struct kevent *kev, struct knote *kn)
 {
-	int active, s;
-
-	if (kn->kn_fop->f_flags & FILTEROP_MPSAFE) {
-		active = kn->kn_fop->f_modify(kev, kn);
-	} else {
-		KERNEL_LOCK();
-		if (kn->kn_fop->f_modify != NULL) {
-			active = kn->kn_fop->f_modify(kev, kn);
-		} else {
-			s = splhigh();
-			active = knote_modify(kev, kn);
-			splx(s);
-		}
-		KERNEL_UNLOCK();
-	}
-	return (active);
+	return (kn->kn_fop->f_modify(kev, kn));
 }
 
 static int
 filter_process(struct knote *kn, struct kevent *kev)
 {
-	int active, s;
-
-	if (kn->kn_fop->f_flags & FILTEROP_MPSAFE) {
-		active = kn->kn_fop->f_process(kn, kev);
-	} else {
-		KERNEL_LOCK();
-		if (kn->kn_fop->f_process != NULL) {
-			active = kn->kn_fop->f_process(kn, kev);
-		} else {
-			s = splhigh();
-			active = knote_process(kn, kev);
-			splx(s);
-		}
-		KERNEL_UNLOCK();
-	}
-	return (active);
+	return (kn->kn_fop->f_process(kn, kev));
 }
 
 /*
@@ -2378,9 +2333,6 @@ knote_dequeue(struct knote *kn)
 void
 knote_assign(const struct kevent *kev, struct knote *kn)
 {
-	if ((kn->kn_fop->f_flags & FILTEROP_MPSAFE) == 0)
-		KERNEL_ASSERT_LOCKED();
-
 	kn->kn_sfflags = kev->fflags;
 	kn->kn_sdata = kev->data;
 	kn->kn_udata = kev->udata;
@@ -2394,9 +2346,6 @@ knote_assign(const struct kevent *kev, struct knote *kn)
 void
 knote_submit(struct knote *kn, struct kevent *kev)
 {
-	if ((kn->kn_fop->f_flags & FILTEROP_MPSAFE) == 0)
-		KERNEL_ASSERT_LOCKED();
-
 	if (kev != NULL) {
 		*kev = kn->kn_kevent;
 		if (kn->kn_flags & EV_CLEAR) {
@@ -2501,29 +2450,18 @@ klist_invalidate(struct klist *list)
 	klist_unlock(list, ls);
 }
 
+/* every klist is initialized with its lock (klist_init_mutex/rwlock) */
 static int
 klist_lock(struct klist *list)
 {
-	int ls = 0;
-
-	if (list->kl_ops != NULL) {
-		ls = list->kl_ops->klo_lock(list->kl_arg);
-	} else {
-		KERNEL_LOCK();
-		ls = splhigh();
-	}
-	return ls;
+	KASSERT(list->kl_ops != NULL);
+	return list->kl_ops->klo_lock(list->kl_arg);
 }
 
 static void
 klist_unlock(struct klist *list, int ls)
 {
-	if (list->kl_ops != NULL) {
-		list->kl_ops->klo_unlock(list->kl_arg, ls);
-	} else {
-		splx(ls);
-		KERNEL_UNLOCK();
-	}
+	list->kl_ops->klo_unlock(list->kl_arg, ls);
 }
 
 static void

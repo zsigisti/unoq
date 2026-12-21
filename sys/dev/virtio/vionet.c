@@ -236,7 +236,7 @@ vionet_rxeof(struct vionet_softc *sc)
 }
 
 /* once a tick: drain whatever the interrupt left behind.  Runs in
- * the softclock thread (giant lock held), so it may take the rx mutex
+ * the softclock thread, so it may take the rx mutex
  * and queue to softnet just like the interrupt handler does. */
 static void
 vionet_rxtmo(void *arg)

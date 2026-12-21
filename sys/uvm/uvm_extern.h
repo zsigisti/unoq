@@ -55,8 +55,7 @@ struct vm_map_entry {
  * writer, and an exclusive owner taking it shared just nests.  Asking
  * for it exclusive while holding it shared is a bug (it would deadlock).
  *
- * Order: giant -> vmspace lock.  Faults take the giant lock too only for
- * file and swap I/O (the VFS still runs under it).
+ * Order: vfs_mountlock -> vmspace lock -> mnt_lock (sys/vnode.h).
  */
 struct vmlock {
 	struct spinlock	 vl_spin;

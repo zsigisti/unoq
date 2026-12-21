@@ -4,7 +4,7 @@
  *
  * Mutexes are spinlocks that mask interrupts (safe from interrupt
  * handlers).  Rwlocks sleep; their state is guarded by their own
- * spinlock, so they work with or without the giant lock.  A waiter goes
+ * spinlock.  A waiter goes
  * on the sleep queue before it lets go of that spinlock
  * (sleep_interlocked), so the rw_exit() that will wake it can only run
  * afterwards: no wakeup is lost.
@@ -376,7 +376,7 @@ refcnt_rele_wake(struct refcnt *r)
 
 /*
  * Drop the caller's reference and wait until all others are gone.  The
- * releasers may not hold the giant lock, so re-check every tick as well.
+ * releasers run on other CPUs, so re-check every tick as well.
  */
 void
 refcnt_finalize(struct refcnt *r, const char *wmesg)

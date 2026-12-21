@@ -49,8 +49,7 @@ struct sdhc {
 	int		smmu_cb;
 
 	/*
-	 * Waiting: a request runs without the giant lock (sleepok set
-	 * while it may sleep).  With an interrupt (the front end sets
+	 * Waiting: sleepok is set while a request may sleep.  With an interrupt (the front end sets
 	 * fdt_node, 0 = none, before sdhc_attach_common) the slow part of a wait sleeps until the
 	 * controller signals; without one it polls, yielding the CPU.
 	 */

@@ -2,20 +2,16 @@
  * witness-lite: lock-order checking, on with the boot option "witness"
  * ("witness=panic" panics on the first report instead of printing).
  *
- * Locks are grouped into classes: the giant lock, the address-space lock
- * (every vmspace's vm_lock is one class), rwlocks by name, mutexes by
+ * Locks are grouped into classes: the address-space lock (every
+ * vmspace's vm_lock is one class), rwlocks by name, mutexes by
  * name or by the code that initialised them.  Each thread keeps the
  * classes it holds.  Taking class B while holding A records the order
  * A -> B; if B already reaches A through recorded orders, the two paths
  * can deadlock against each other, and the first such cycle per pair is
  * reported with the call chain.
  *
- * The giant lock is not in the graph: every wait for a sleeping lock
- * (rwlock, vm_lock) goes through sleep_interlocked, which lets go of the
- * giant lock, so "giant -> rwlock" and "rwlock -> giant" cannot deadlock
- * against each other.  Two rules are checked directly instead, because
- * mutexes spin with interrupts masked: no giant lock and no sleeping
- * lock may be taken while a mutex is held.
+ * One rule is checked directly as well, because mutexes spin with
+ * interrupts masked: no sleeping lock may be taken while a mutex is held.
  *
  * Left out: raw spinlocks (sched_lock and friends, inline everywhere),
  * locks taken in interrupt context, and try-locks (they never wait, so
@@ -46,7 +42,7 @@ int witness_on, witness_panic;
 static int wit_overflow;
 unsigned witness_reports;
 
-static const char *const wit_kinds[] = { "?", "giant", "vm_lock", "rwlock",
+static const char *const wit_kinds[] = { "?", "?", "vm_lock", "rwlock",
     "mutex", "srwlock" };
 
 void
@@ -138,7 +134,7 @@ wit_name(int c, char *buf, size_t len)
 
 	if (k->name)
 		snprintf(buf, len, "%s \"%s\"", wit_kinds[k->kind], k->name);
-	else if (k->kind == WIT_GIANT || k->kind == WIT_VMLOCK)
+	else if (k->kind == WIT_VMLOCK)
 		snprintf(buf, len, "%s", wit_kinds[k->kind]);
 	else
 		snprintf(buf, len, "%s %p", wit_kinds[k->kind], k->key);
@@ -164,22 +160,20 @@ witness_acquire(int kind, const void *key, const char *name, int trylock,
 	if (c < 0)
 		goto out;
 	for (int i = 0; i < p->p_wit_n; i++)
-		if (p->p_wit_held[i] == c)	/* recursion (giant, vm_lock) */
+		if (p->p_wit_held[i] == c)	/* recursion (vm_lock) */
 			goto push;
 	if (!trylock) {
 		for (int i = 0; i < p->p_wit_n; i++) {
 			int a = p->p_wit_held[i];
 
 			if (kind != WIT_MUTEX && wit_cls[a].kind == WIT_MUTEX) {
-				/* rule: nothing that sleeps or spins on giant */
+				/* rule: nothing that sleeps under a mutex */
 				if (!wit_get(wit_told, a, c)) {
 					wit_set(wit_told, a, c);
 					bad = a;
 				}
 				continue;
 			}
-			if (kind == WIT_GIANT || wit_cls[a].kind == WIT_GIANT)
-				continue;	/* not in the graph (above) */
 			if (wit_get(wit_after, a, c))
 				continue;
 			if (wit_reaches(c, a)) {
@@ -207,7 +201,7 @@ out:
 		witness_reports++;
 		if (wit_cls[bad].kind == WIT_MUTEX && kind != WIT_MUTEX)
 			printf("witness: %s taken at %p while holding %s "
-			    "(a mutex: may not sleep or take giant; pid %d "
+			    "(a mutex: may not sleep; pid %d "
 			    "%s)\n", cn, site, an, p->p_p->ps_pid,
 			    p->p_p->ps_comm);
 		else {
@@ -293,10 +287,10 @@ witness_selftest(void)
 	witness_acquire(WIT_MUTEX, &a, "selftest-a", 0, NULL);
 	witness_release(WIT_MUTEX, &a);
 	witness_release(WIT_MUTEX, &b);
-	/* the mutex rule: no giant lock under a mutex */
+	/* the mutex rule: no sleeping lock under a mutex */
 	witness_acquire(WIT_MUTEX, &a, "selftest-a", 0, NULL);
-	witness_acquire(WIT_GIANT, &b, NULL, 0, NULL);
-	witness_release(WIT_GIANT, &b);
+	witness_acquire(WIT_RWLOCK, &b, "selftest-rw", 0, NULL);
+	witness_release(WIT_RWLOCK, &b);
 	witness_release(WIT_MUTEX, &a);
 	printf("witness: selftest %s\n",
 	    witness_reports == before + 2 ? "PASS" : "FAIL");

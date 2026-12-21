@@ -16,9 +16,9 @@
 
 /*
  * Realtime at uptime 0.  boottime_nsec is the authority: one 64-bit
- * word, so clock_gettime() running without the giant lock (and any
- * other lock-free reader) can never see half of an update.  Writers
- * are serialized (boot, or the giant lock) and keep boottime_ts, the
+ * word, so clock_gettime() (and any other lock-free reader) can never
+ * see half of an update.  Writers are serialized (boot, or
+ * settime_lock) and keep boottime_ts, the
  * struct older code reads, in step.
  */
 static int64_t	boottime_nsec;
@@ -48,7 +48,7 @@ nsecboottime(void)
 	return __atomic_load_n(&boottime_nsec, __ATOMIC_RELAXED);
 }
 
-/* writers: the RTC at boot, settimeofday under the giant lock */
+/* writers: the RTC at boot, settimeofday under settime_lock */
 static void
 boottime_set(int64_t ns)
 {
@@ -98,13 +98,17 @@ hardclock(struct trapframe *tf)
 		}
 	}
 	sched_tick();
+	{
+		void stall_tick(int);
+		stall_tick(TRAPF_USERMODE(tf));
+	}
 	if (cpu_number() == 0) {
 		rnd_tick();
 		dwc3_tick();
 		qcgeni_tick();
 		{
-			void biglock_watch(void);
-			biglock_watch();
+			void stall_watch(void);
+			stall_watch();
 		}
 		if (ticks % hz == 0) {
 			qcwdt_pet();

@@ -45,7 +45,6 @@
 #include <sys/witness.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
-#include <sys/glockstat.h>
 #include <machine/cpu.h>
 #include <machine/cpufunc.h>
 #include <machine/intr.h>
@@ -69,44 +68,34 @@ static volatile int	nrunq;		/* threads on runq (not running) */
 static TAILQ_HEAD(, proc) sleepq = TAILQ_HEAD_INITIALIZER(sleepq);
 int			sched_bore = 1;	/* kern.1002 (KERN_SCHED_BORE) */
 
-/* ---- giant lock ---- */
-
-static volatile uint32_t biglock;
-static int		 biglock_owner = -1;
-static int		 biglock_depth;
-static volatile unsigned long biglock_gen;	/* acquisitions, for the watch */
+/* ---- stall watchdog ---- */
 
 /*
- * Hang report, from hardclock on CPU 0: the giant lock held by the same
- * CPU for 5 s means something spins with it.  Printed once per stretch.
+ * Hang report.  The kernel does not preempt kernel code, so a CPU that
+ * stays in kernel mode (not idle, not in user mode) for 5 s without
+ * passing through mi_switch() is spinning; one whose clock stopped
+ * ticking spins with interrupts off.  Every CPU counts its own stall in
+ * its tick; CPU 0 checks them all and reports once per stretch, and
+ * with panic=reboot resets the board after 15 s.
  */
 void
-biglock_watch(void)
+stall_tick(int user)
 {
-	static unsigned long last = ~0UL;
-	static int reported;
-	static uint64_t since;
-	int o = biglock_owner;
-	unsigned long g = biglock_gen;
+	struct cpu_info *ci = curcpu();
 
-	/* same acquisition still held: back-to-back syscalls do not count */
-	if (o < 0 || g != last) {
-		last = g;
-		since = ticks;
-		reported = 0;
-		return;
-	}
-	if (reported == 1 && ticks - since >= 15 * (uint64_t)hz &&
-	    cmdline_get("panic") && strcmp(cmdline_get("panic"), "reboot") == 0) {
-		reported = 2;
-		printf("hang: still held after 15 s, resetting (panic=reboot)\n");
-		cpu_reset();
-	}
-	if (reported || ticks - since < 5 * (uint64_t)hz)
-		return;
-	reported = 1;
-	printf("\nhang: giant lock held by cpu%d for 5 s (depth %d)\n", o,
-	    biglock_depth);
+	if (user || ci->ci_curproc == NULL ||
+	    ci->ci_curproc == ci->ci_idleproc ||
+	    ci->ci_nswitch != ci->ci_stall_seen) {
+		ci->ci_stall_seen = ci->ci_nswitch;
+		ci->ci_stall_ticks = 0;
+	} else
+		ci->ci_stall_ticks++;
+}
+
+static void
+stall_report(int cpu, const char *why)
+{
+	printf("\nhang: cpu%d %s for 5 s\n", cpu, why);
 	for (int i = 0; i < MAXCPUS; i++) {
 		struct proc *p = cpu_info[i].ci_curproc;
 
@@ -124,281 +113,52 @@ biglock_watch(void)
 	}
 }
 
-/*
- * Statistics (sys/glockstat.h, sysctl kern.1000).  Always on: every
- * field is written only by the lock holder, so they cost two counter
- * reads and a few stores per outermost hold, no atomics.
- */
-static struct glockstat	gls;
-static uint64_t		gls_t0;		/* counter when the hold began */
-static uint64_t		gls_top_min;	/* smallest gt_max in a full table */
-static int		gls_top_full;
-
-extern const int nsysent;
-extern const char *const syscallnames[];
-static const char *const gls_kind[] = {
-	"?", "kthread", "fault", "user", "boot", "linux"
-};
-
-static inline uint64_t
-gls_now(void)
+/* hardclock, CPU 0 */
+void
+stall_watch(void)
 {
-	return READ_SPECIALREG(cntvct_el0);
-}
+	static uint64_t last_ticks[MAXCPUS], frozen_since[MAXCPUS];
+	static int reported[MAXCPUS];
+	uint64_t five = 5 * (uint64_t)hz;
 
-static int
-gls_site(struct proc *p)
-{
-	if (p == NULL || p == curcpu()->ci_idleproc)
-		return GLS_SITE_BOOT;
-	if (p->p_flag & P_SYSTEM)
-		return GLS_SITE_KTHREAD;
-	if (p->p_glsite > 0)
-		return p->p_glsite - 1;
-	if (p->p_glsite == P_GLSITE_FAULT)
-		return GLS_SITE_FAULT;
-	if (p->p_glsite == P_GLSITE_LINUX)
-		return GLS_SITE_LINUX;
-	return GLS_SITE_USER;
-}
+	for (int i = 0; i < MAXCPUS; i++) {
+		struct cpu_info *ci = &cpu_info[i];
+		uint64_t t = __atomic_load_n(&ci->ci_ticks, __ATOMIC_RELAXED);
+		uint64_t stalled;
+		const char *why = "in the kernel without switching";
 
-/* a hold longer than the shortest one in the table: keep it */
-static void
-gls_top_update(uint64_t hold)
-{
-	struct proc *p = curproc;
-	int site = gls_site(p), tid = p ? p->p_tid : -1, slot = -1;
-	struct glockstat_top *t;
-
-	/* syscalls and faults are one site each; threads are their own */
-	for (int i = 0; i < GLS_NTOP; i++) {
-		t = &gls.gs_top[i];
-		if (t->gt_count == 0) {
-			if (slot < 0)
-				slot = i;
+		if (!(ci->ci_flags & CPUF_RUNNING))
+			continue;
+		/* its clock stopped: count from our ticks instead (an idle
+		 * CPU may legitimately stop its timer) */
+		if (t != last_ticks[i] || ci->ci_curproc == NULL ||
+		    ci->ci_curproc == ci->ci_idleproc) {
+			last_ticks[i] = t;
+			frozen_since[i] = ticks;
+		}
+		stalled = __atomic_load_n(&ci->ci_stall_ticks,
+		    __ATOMIC_RELAXED);
+		if (ticks - frozen_since[i] >= five) {
+			stalled = ticks - frozen_since[i];
+			why = "without clock ticks (interrupts off)";
+		}
+		if (stalled < five) {
+			reported[i] = 0;
 			continue;
 		}
-		if (t->gt_site == site && (site >= 0 ||
-		    site == GLS_SITE_FAULT || site == GLS_SITE_LINUX ||
-		    t->gt_tid == tid)) {
-			slot = i;
-			break;
+		if (reported[i] == 0) {
+			reported[i] = 1;
+			stall_report(i, why);
+		}
+		if (reported[i] == 1 && stalled >= 3 * five &&
+		    cmdline_get("panic") &&
+		    strcmp(cmdline_get("panic"), "reboot") == 0) {
+			reported[i] = 2;
+			printf("hang: cpu%d still stuck after 15 s, resetting "
+			    "(panic=reboot)\n", i);
+			cpu_reset();
 		}
 	}
-	if (slot < 0) {		/* full: replace the shortest */
-		slot = 0;
-		for (int i = 1; i < GLS_NTOP; i++)
-			if (gls.gs_top[i].gt_max < gls.gs_top[slot].gt_max)
-				slot = i;
-		gls.gs_top[slot].gt_max = 0;
-		gls.gs_top[slot].gt_count = 0;
-	}
-	t = &gls.gs_top[slot];
-	t->gt_count++;
-	t->gt_site = site;
-	t->gt_tid = tid;
-	if (hold > t->gt_max) {
-		t->gt_max = hold;
-		strlcpy(t->gt_what, site >= 0 && site < nsysent ?
-		    syscallnames[site] :
-		    gls_kind[site < 0 && -site < 6 ? -site : 0],
-		    sizeof(t->gt_what));
-		if (p && p->p_p)
-			strlcpy(t->gt_comm, p->p_p->ps_comm, sizeof(t->gt_comm));
-		else
-			strlcpy(t->gt_comm, "-", sizeof(t->gt_comm));
-	}
-	gls_top_full = 1;
-	gls_top_min = ~0ULL;
-	for (int i = 0; i < GLS_NTOP; i++) {
-		if (gls.gs_top[i].gt_count == 0)
-			gls_top_full = 0;
-		else if (gls.gs_top[i].gt_max < gls_top_min)
-			gls_top_min = gls.gs_top[i].gt_max;
-	}
-}
-
-/* the outermost hold ends; still holding the lock */
-static void
-gls_release(void)
-{
-	uint64_t hold = gls_now() - gls_t0;
-	int b = hold ? 63 - __builtin_clzll(hold) : 0;
-
-	gls.gs_hold += hold;
-	if (hold > gls.gs_hold_max)
-		gls.gs_hold_max = hold;
-	gls.gs_hist[b < GLS_NHIST ? b : GLS_NHIST - 1]++;
-	if (!gls_top_full || hold > gls_top_min)
-		gls_top_update(hold);
-}
-
-/* a syscall ran under the giant lock (caller holds it) */
-void
-glockstat_syscall_locked(void)
-{
-	gls.gs_sys_locked++;
-}
-
-/*
- * Syscalls that ran without the giant lock: per CPU, a cache line
- * each, so the lock-free path shares no written memory between CPUs.
- */
-static struct {
-	uint64_t	n;
-} __attribute__((aligned(64))) gls_unlocked[MAXCPUS];
-static uint64_t	gls_unlocked_base[MAXCPUS];	/* at the last reset */
-
-void
-glockstat_syscall_unlocked(void)
-{
-	gls_unlocked[cpu_number()].n++;		/* interrupts can't touch it */
-}
-
-/* kern.1000: read the statistics; a write (root) resets them */
-int
-glockstat_sysctl(struct proc *p, void *uold, size_t *oldlenp, void *unew,
-    size_t newlen)
-{
-	struct glockstat *s;
-	uint64_t f = READ_SPECIALREG(cntfrq_el0);
-	int err = 0;
-
-	KASSERT(KERNEL_LOCKED());
-	if (unew != NULL && newlen > 0) {
-		if ((err = suser(p)) != 0)
-			return err;
-		memset(&gls, 0, sizeof(gls));
-		for (int i = 0; i < MAXCPUS; i++)
-			gls_unlocked_base[i] = gls_unlocked[i].n;
-		gls.gs_since = gls_now();
-		gls_top_full = 0;
-		gls_top_min = 0;
-	}
-	if (uold == NULL) {
-		*oldlenp = sizeof(*s);
-		return 0;
-	}
-	if (*oldlenp < sizeof(*s)) {
-		*oldlenp = sizeof(*s);
-		return ENOMEM;
-	}
-	/* snapshot under the lock, then copy out (which may fault) */
-	s = malloc(sizeof(*s), M_TEMP, M_WAITOK);
-	*s = gls;
-	s->gs_version = GLOCKSTAT_VERSION;
-	s->gs_ncpu = ncpus;
-	s->gs_freq = f;
-	s->gs_now = gls_now();
-	for (int i = 0; i < MAXCPUS; i++)	/* racy reads, fine for a count */
-		s->gs_sys_unlocked += __atomic_load_n(&gls_unlocked[i].n,
-		    __ATOMIC_RELAXED) - gls_unlocked_base[i];
-	err = copyout(s, uold, sizeof(*s));
-	free(s, M_TEMP, sizeof(*s));
-	*oldlenp = sizeof(*s);
-	return err;
-}
-
-/*
- * The giant lock must not be taken in interrupt context: it is
- * recursive per CPU, so a handler interrupting this CPU's holder would
- * "get" it in the middle of the holder's update, and a holder on
- * another CPU may be spinning for a mutex the handler's CPU holds.
- * Report it (once, plus a count in kern.1000) rather than panic, so a
- * board-only path shows up in the log instead of a reset.
- */
-static void
-gls_intr_check(void *pc)
-{
-	static int reported;
-
-	if (__atomic_exchange_n(&reported, 1, __ATOMIC_RELAXED) == 0)
-		printf("glock: KERNEL_LOCK in interrupt context on cpu%d "
-		    "from %p\n", cpu_number(), pc);
-}
-
-void
-KERNEL_LOCK(void)
-{
-	int me = cpu_number();
-	uint64_t t;
-	int inintr = curcpu()->ci_idepth != 0;
-
-	if (inintr)
-		gls_intr_check(__builtin_return_address(0));
-	WITNESS_ACQ(WIT_GIANT, &biglock, NULL, 0);
-	if (biglock_owner == me) {
-		biglock_depth++;
-		if (inintr && gls.gs_intr++ == 0)
-			gls.gs_intr_pc = (uint64_t)__builtin_return_address(0);
-		return;
-	}
-	if (__atomic_exchange_n(&biglock, 1, __ATOMIC_ACQUIRE)) {
-		uint64_t s = gls_now();
-
-		do
-			while (biglock)
-				__asm volatile("yield");
-		while (__atomic_exchange_n(&biglock, 1, __ATOMIC_ACQUIRE));
-		t = gls_now();
-		gls.gs_contended++;
-		gls.gs_spin += t - s;
-		if (t - s > gls.gs_spin_max)
-			gls.gs_spin_max = t - s;
-	} else
-		t = gls_now();
-	biglock_owner = me;
-	biglock_depth = 1;
-	biglock_gen++;
-	gls.gs_acquire++;
-	gls_t0 = t;
-	if (inintr && gls.gs_intr++ == 0)
-		gls.gs_intr_pc = (uint64_t)__builtin_return_address(0);
-}
-
-void
-KERNEL_UNLOCK(void)
-{
-	KASSERT(biglock_owner == cpu_number());
-	WITNESS_REL(WIT_GIANT, &biglock);
-	if (--biglock_depth == 0) {
-		gls_release();
-		biglock_owner = -1;
-		__atomic_store_n(&biglock, 0, __ATOMIC_RELEASE);
-	}
-}
-
-int
-KERNEL_LOCKED(void)
-{
-	return biglock_owner == cpu_number();
-}
-
-int
-kernel_lock_release_all(void)
-{
-	int d;
-
-	if (biglock_owner != cpu_number())
-		return 0;
-	d = biglock_depth;
-	WITNESS_REL_ALL(WIT_GIANT, &biglock);
-	gls_release();
-	biglock_depth = 0;
-	biglock_owner = -1;
-	__atomic_store_n(&biglock, 0, __ATOMIC_RELEASE);
-	return d;
-}
-
-void
-kernel_lock_reacquire(int depth)
-{
-	if (depth == 0)
-		return;
-	KERNEL_LOCK();
-	biglock_depth = depth;
-	for (int i = 1; i < depth; i++)	/* witness: one hold per level */
-		WITNESS_ACQ(WIT_GIANT, &biglock, NULL, 1);
 }
 
 /* ---- run queue (EEVDF + BORE) ---- */
@@ -672,7 +432,7 @@ enqueue_entity(struct proc *p)
 	p->p_onrq = 1;
 }
 
-/* nice(1)/renice(8): new nice for every thread of pr (giant lock held) */
+/* nice(1)/renice(8): new nice for every thread of pr (ps_mtx held) */
 void
 sched_setnice(struct process *pr, int n)
 {
@@ -833,6 +593,7 @@ mi_switch(void)
 	uint64_t now = nsecuptime();
 
 	KASSERT(spin_held(&sched_lock));
+	ci->ci_nswitch++;		/* progress, for the stall watchdog */
 	if (old != ci->ci_idleproc && old->p_stat != SRUN) {
 		update_curr(old, now);
 		if (old->p_stat == SSLEEP || old->p_stat == SSTOP)
@@ -860,7 +621,6 @@ static void
 requeue_switch(int skip)
 {
 	struct proc *p = curproc;
-	int depth = kernel_lock_release_all();
 
 	spin_lock(&sched_lock);
 	if (p != curcpu()->ci_idleproc) {
@@ -879,7 +639,6 @@ requeue_switch(int skip)
 	}
 	mi_switch();
 	spin_unlock(&sched_lock);
-	kernel_lock_reacquire(depth);
 }
 
 static void
@@ -972,7 +731,7 @@ sleep_interlocked(const volatile void *chan, int pri, const char *wmesg,
     int timo, uint64_t (*unlock)(void *), void *arg)
 {
 	struct proc *p = curproc;
-	int depth, err = 0;
+	int err = 0;
 	uint64_t daif = INTR_KEEP;
 
 	KASSERT(p != curcpu()->ci_idleproc);
@@ -987,11 +746,10 @@ sleep_interlocked(const volatile void *chan, int pri, const char *wmesg,
 			goto signalled_unlock;
 	}
 	/*
-	 * Get on the sleep queue before letting go of the giant lock: the
-	 * caller checked its condition under that lock, and a wakeup() from
-	 * another CPU in between would otherwise find nobody to wake and be
-	 * lost (sleeps without a timeout then hang for good).  Releasing the
-	 * giant lock is a plain store, fine under sched_lock.
+	 * Get on the sleep queue before letting go of the interlock: the
+	 * caller checked its condition under it, and a wakeup() from another
+	 * CPU in between would otherwise find nobody to wake and be lost
+	 * (sleeps without a timeout then hang for good).
 	 */
 	spin_lock(&sched_lock);
 	/*
@@ -1043,7 +801,6 @@ sleep_interlocked(const volatile void *chan, int pri, const char *wmesg,
 	TAILQ_INSERT_TAIL(&sleepq, p, p_runq);
 	if (unlock)
 		daif = unlock(arg);
-	depth = kernel_lock_release_all();
 	mi_switch();
 	PFLAG_CLR(p, P_SINTR);
 	p->p_wchan = NULL;
@@ -1054,7 +811,6 @@ sleep_interlocked(const volatile void *chan, int pri, const char *wmesg,
 	spin_unlock(&sched_lock);
 	if (daif != INTR_KEEP)
 		intr_restore(daif);
-	kernel_lock_reacquire(depth);
 	if (err)
 		return err;
 	if ((pri & PCATCH) && (err = sleep_signal_check(p)) != 0)

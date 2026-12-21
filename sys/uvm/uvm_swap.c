@@ -23,10 +23,10 @@
  *
  * Locking: the slot tables (map, busy, refs, dead, used, hint) are under
  * swap_slk, a spinlock, since fork, unmap and faults reach them under
- * their address-space lock only.  The pagedaemon holds no giant lock while
- * it scans: it takes each address-space lock with vm_trylock (a busy one
- * is skipped: its holder may be waiting for this very memory), and the
- * giant lock only for the writes to the swap vnode.  The read side
+ * their address-space lock only.  The pagedaemon takes each address-space
+ * lock with vm_trylock (a busy one is skipped: its holder may be waiting
+ * for this very memory); the writes to the swap vnode take the mount
+ * lock through the VOP wrappers.  The read side
  * (uvm_swap_in) runs from a fault that holds both locks.
  */
 #include <sys/systm.h>
@@ -398,7 +398,7 @@ uvm_swap_in(struct vmspace *vm, vaddr_t va, struct vm_map_entry *e,
 
 /*
  * One page out: returns 1 if it went to swap.  Called with the address-
- * space lock held (not the giant lock); both are juggled around the write:
+ * space lock held; it is dropped around the write:
  * the PTE is a swap marker before the lock is dropped, so nothing can
  * write the page meanwhile, and a fault on it waits for the busy slot.
  */
