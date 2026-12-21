@@ -4,6 +4,7 @@
  * giant lock: canonical editing, echo, ISIG signals, input mapping.
  */
 #include <sys/systm.h>
+#include <sys/malloc.h>
 #include <sys/proc.h>
 #include <sys/tty.h>
 #include <sys/uio.h>
@@ -796,25 +797,53 @@ ttyrevoke(dev_t dev, struct proc *cp)
 	struct process *pr;
 	struct file *fp;
 	struct vnode *vp;
+	int nmax = 1024, n = 0;
+	struct process **prs = mallocarray(nmax, sizeof(*prs), M_TEMP,
+	    M_WAITOK);
+	struct filedesc **fdps = mallocarray(nmax, sizeof(*fdps), M_TEMP,
+	    M_WAITOK);
 
-	/* threads share their process's table: one pass per process */
+	/*
+	 * Threads share their process's table: one pass per process.  The
+	 * tables are held and gone through under their fdplock (the close
+	 * sleeps), as knote_fdclose wants.
+	 */
+	PROCTREE_LOCK();
 	LIST_FOREACH(pr, &allprocess, ps_list) {
-		if (pr->ps_fd == NULL)
-			continue;
-		for (int i = 0; i <= pr->ps_fd->fd_lastfile; i++) {
-			if ((fp = pr->ps_fd->fd_ofiles[i]) == NULL ||
+		if (n == nmax)
+			break;
+		mtx_enter(&pr->ps_mtx);
+		if (pr->ps_fd != NULL) {
+			fdhold(pr->ps_fd);
+			fdps[n] = pr->ps_fd;
+			process_hold(pr);
+			prs[n++] = pr;
+		}
+		mtx_leave(&pr->ps_mtx);
+	}
+	PROCTREE_UNLOCK();
+	for (int j = 0; j < n; j++) {
+		struct filedesc *fdp = fdps[j];
+
+		fdplock(fdp);
+		for (int i = 0; i <= fdp->fd_lastfile; i++) {
+			if ((fp = fd_slot(fdp, i)) == NULL ||
 			    fp->f_type != DTYPE_VNODE)
 				continue;
 			vp = fp->f_data;
 			if (vp->v_type != VCHR || vp->v_rdev != dev)
 				continue;
 			/* knotes on it would outlive its vnode: drop them */
-			if (pr->ps_mainproc != NULL)
-				knote_fdclose(pr->ps_mainproc, i);
+			knote_fdclose_table(fdp, cp, i);
 			fp->f_ops->fo_close(fp, cp);
 			fp->f_ops = &deadops;
 			fp->f_data = NULL;
 			fp->f_type = 0;	/* no vnode behind it any more */
 		}
+		fdpunlock(fdp);
+		fdrele(fdp);
+		process_rele(prs[j]);
 	}
+	free(prs, M_TEMP, nmax * sizeof(*prs));
+	free(fdps, M_TEMP, nmax * sizeof(*fdps));
 }

@@ -28,7 +28,8 @@ struct fileops {
 
 /*
  * Field names and meaning as in OpenBSD, which socket code and
- * sysctl(KERN_FILE) rely on.  The giant lock serialises f_count.
+ * sysctl(KERN_FILE) rely on.  f_count is atomic; f_flag changes under
+ * f_mtx (file_setflags).
  */
 struct file {
 	LIST_ENTRY(file)	 f_list;	/* filehead: every open file */
@@ -63,9 +64,12 @@ struct file {
 LIST_HEAD(filelist, file);
 extern struct filelist filehead;	/* all open files */
 extern int numfiles, maxfiles;
+extern struct mutex filelist_mtx;	/* filehead, numfiles */
 
 struct file	*falloc(void);
 void		 fhold(struct file *);
+int		 fhold_live(struct file *);
+void		 file_setflags(struct file *, u_int clr, u_int set);
 int		 frele(struct file *, struct proc *);
 void		 file_locks_revoke(struct file *, struct proc *);
 int		 posixlock_advlock(struct proc *, struct file *, int,

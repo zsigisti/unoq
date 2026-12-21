@@ -207,7 +207,7 @@ extern int pdevinit_done;
 /* ---- files ---- */
 #define FDUP_MAX_COUNT	(INT_MAX - 2 * MAXCPUS)
 #define DTYPE_VMM	0x7fff		/* no such files on unoq */
-struct file	*fd_getfile_ref(struct filedesc *, int);
+/* fd_getfile_ref: a macro in sys/filedesc.h */
 int	getsock(struct proc *, int, struct file **);
 typedef struct { int32_t val[2]; char fid[16]; } fhandle_t;	/* opaque here */
 #ifndef IOV_MAX

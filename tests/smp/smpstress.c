@@ -5,12 +5,17 @@
  * phase that never prints PASS.
  *
  *   smpstress [-n workers] [-s seconds] [phase...]
- *   phases: syscall faults mmap fork tfaults tmmap mix   (default: all)
+ *   phases: syscall faults mmap fork tfaults tmmap fds tforkfd mix
+ *   (default: all)
  *
  * faults/mmap/fork run as N processes (no shared address space), tfaults
  * and tmmap as N threads of one process (one vmspace, its lock contended),
+ * fds runs N threads changing one descriptor table at once (open, dup,
+ * dup2 onto fds the others use, pipe, fcntl, read, close: EBADF is
+ * expected and fine), tforkfd forks from them while they do;
  * mix runs every kind at the same time.
  */
+#include <fcntl.h>
 #include <sys/types.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -81,6 +86,46 @@ op_fork(void)
 	waitpid(pid, NULL, 0);
 }
 
+/* one table, many threads: races on purpose, only crashes count */
+static void
+op_fds(void)
+{
+	static unsigned seq;
+	unsigned r = __atomic_add_fetch(&seq, 2654435761U, __ATOMIC_RELAXED);
+	int fd, d, pfd[2];
+	char c;
+
+	if ((fd = open("/etc/passwd", O_RDONLY)) == -1)
+		err(1, "open");
+	(void)read(fd, &c, 1);
+	d = dup(fd);
+	(void)dup2(fd, 100 + (r >> 28));	/* shared range: others' too */
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+	(void)fcntl(100 + ((r >> 24) & 15), F_GETFL);
+	if (pipe(pfd) == 0) {
+		(void)write(pfd[1], "x", 1);
+		(void)read(pfd[0], &c, 1);
+		close(pfd[0]);
+		close(pfd[1]);
+	}
+	(void)close(100 + ((r >> 20) & 15));
+	if (d != -1)
+		close(d);
+	close(fd);
+}
+
+/* fork while the other threads change the table */
+static void
+op_tforkfd(void)
+{
+	static unsigned n;
+
+	if (__atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) % 4 == 0)
+		op_fork();
+	else
+		op_fds();
+}
+
 struct phase {
 	const char *name;
 	void (*op)(void);
@@ -94,6 +139,8 @@ static struct phase phases[] = {
 	{ "fork", op_fork, 0 },
 	{ "tfaults", op_faults, 1 },
 	{ "tmmap", op_mmap, 1 },
+	{ "fds", op_fds, 1 },
+	{ "tforkfd", op_tforkfd, 1 },
 };
 #define NPHASES	(sizeof(phases) / sizeof(phases[0]))
 
