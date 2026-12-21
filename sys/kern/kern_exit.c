@@ -378,12 +378,21 @@ process_zap_unlink(struct process *pr)
 	nprocs--;
 }
 
+static int
+process_unheld(const void *arg)
+{
+	const struct process *pr = arg;
+
+	return __atomic_load_n(&pr->ps_holdcnt, __ATOMIC_ACQUIRE) == 0;
+}
+
 /* Free a zombie no list points at, once nothing holds it any more. */
 void
 process_zap_free(struct process *pr)
 {
-	while (__atomic_load_n(&pr->ps_holdcnt, __ATOMIC_ACQUIRE) != 0)
-		tsleep(&pr->ps_holdcnt, 0, "zaphold", hz / 100);
+	while (!process_unheld(pr))
+		tsleep_unless(&pr->ps_holdcnt, 0, "zaphold", hz / 100,
+		    process_unheld, pr);
 	crfree(pr->ps_ucred);
 	if (pr->ps_sigacts != process0.ps_sigacts)
 		free(pr->ps_sigacts, M_DEVBUF, sizeof(struct sigacts));
@@ -538,6 +547,13 @@ proc_reap(void)
 	}
 }
 
+/* sched_lock held, as thread_die has it when it queues itself */
+static int
+reaper_work(const void *arg)
+{
+	return !TAILQ_EMPTY(&deadproc);
+}
+
 /*
  * Free dead threads.  Taking sched_lock guarantees each one has
  * finished switching away (it held sched_lock across its last switch).
@@ -565,8 +581,12 @@ reaper(void *arg)
 				process_rele(pr);
 		}
 		proc_reap();
-		/* a death between the check and the sleep waits a second */
-		tsleep(&deadproc, 0, "reaper", hz);
+		/*
+		 * Not a plain tsleep: wait4 waits for the hold dropped above,
+		 * so a death missed on the way to sleep stalled the parent
+		 * for the whole timeout.
+		 */
+		tsleep_unless(&deadproc, 0, "reaper", hz, reaper_work, NULL);
 	}
 }
 
