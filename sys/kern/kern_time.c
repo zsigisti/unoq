@@ -6,6 +6,7 @@
 #include <sys/time.h>
 #include <sys/resource.h>
 #include <sys/lock.h>
+#include <sys/rwlock.h>
 #include <machine/cpu.h>
 #include <machine/frame.h>
 #include <machine/cpufunc.h>
@@ -236,22 +237,26 @@ sys_clock_getres(SYSARGS)
 	return 0;
 }
 
+/* the boot time and the RTC's offset change together */
+static struct rwlock settime_lock = RWLOCK_INITIALIZER("settime");
+
 static int
 kt_settime(struct proc *p, const struct timespec *ts)
 {
 	int err;
 
-	KASSERT(KERNEL_LOCKED());
 	if ((err = suser(p)) != 0)
 		return err;
 	/* before 1970 or past the year 2255 does not fit boottime_nsec */
 	if (ts->tv_sec < 0 || ts->tv_sec > 9000000000LL ||
 	    ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000)
 		return EINVAL;
+	rw_enter_write(&settime_lock);
 	boottime_set(ts->tv_sec * 1000000000LL + ts->tv_nsec -
 	    (int64_t)nsecuptime());
 	if (clock_set_hook)	/* a read-only RTC keeps its offset */
 		clock_set_hook(ts->tv_sec);
+	rw_exit_write(&settime_lock);
 	return 0;
 }
 
@@ -414,14 +419,40 @@ sys_setitimer(SYSARGS)
 
 /* ---- resources ---- */
 
+/*
+ * A limit is two words that change together, and raising rlim_max is
+ * checked against the current one: both under ps_mtx.  Kernel readers
+ * of a single rlim_cur word need no lock.
+ */
+int
+proc_setrlimit(struct proc *p, int r, const struct rlimit *rl)
+{
+	struct process *pr = p->p_p;
+	int err = 0;
+
+	if (rl->rlim_cur > rl->rlim_max)
+		return EINVAL;
+	mtx_enter(&pr->ps_mtx);
+	if (rl->rlim_max > pr->ps_rlimit[r].rlim_max && suser(p))
+		err = EPERM;
+	else
+		pr->ps_rlimit[r] = *rl;
+	mtx_leave(&pr->ps_mtx);
+	return err;
+}
+
 int
 sys_getrlimit(SYSARGS)
 {
 	int r = (int)args[0];
+	struct rlimit rl;
 
 	if (r < 0 || r >= RLIM_NLIMITS)
 		return EINVAL;
-	return copyout(&p->p_p->ps_rlimit[r], (void *)args[1], sizeof(struct rlimit));
+	mtx_enter(&p->p_p->ps_mtx);
+	rl = p->p_p->ps_rlimit[r];
+	mtx_leave(&p->p_p->ps_mtx);
+	return copyout(&rl, (void *)args[1], sizeof(rl));
 }
 
 int
@@ -434,12 +465,7 @@ sys_setrlimit(SYSARGS)
 		return EINVAL;
 	if ((err = copyin((void *)args[1], &rl, sizeof(rl))) != 0)
 		return err;
-	if (rl.rlim_cur > rl.rlim_max)
-		return EINVAL;
-	if (rl.rlim_max > p->p_p->ps_rlimit[r].rlim_max && suser(p))
-		return EPERM;
-	p->p_p->ps_rlimit[r] = rl;
-	return 0;
+	return proc_setrlimit(p, r, &rl);
 }
 
 int

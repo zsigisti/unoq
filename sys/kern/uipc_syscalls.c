@@ -1553,7 +1553,6 @@ sys_ypconnect(struct proc *p, void *v, register_t *retval)
 
 	if (PROC_FLAGS(p) & PS_CHROOT)
 		return EACCES;
-	KERNEL_LOCK();
 	name = pool_get(&namei_pool, PR_WAITOK);
 	snprintf(name, MAXPATHLEN, "/var/yp/binding/%s.2", domainname);
 	NDINIT(&nid, 0, NOFOLLOW|LOCKLEAF|KERNELPATH, UIO_SYSSPACE, name, p);
@@ -1604,11 +1603,9 @@ verror:
 		if (nid.ni_vp)
 			vput(nid.ni_vp);
 out:
-		KERNEL_UNLOCK();
 		return (error);
 	}
 	vput(nid.ni_vp);
-	KERNEL_UNLOCK();
 
 	bzero(&ypsin, sizeof ypsin);
 	ypsin.sin_len = sizeof ypsin;

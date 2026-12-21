@@ -14,6 +14,7 @@
 #include <sys/poll.h>
 #include <sys/signal.h>
 #include <sys/lock.h>
+#include <sys/mutex.h>
 #include <dev/uart/uart.h>
 #include <sys/vnode.h>
 #include <sys/filedesc.h>
@@ -91,9 +92,15 @@ tty_setup(struct tty *tp, const char *name, void (*oproc)(struct tty *, int))
 void
 tty_init(struct tty *tp, const char *name, void (*oproc)(struct tty *, int))
 {
+	static struct mutex ttys_mtx = MUTEX_INITIALIZER(IPL_HIGH);
+
 	tty_setup(tp, name, oproc);
-	if (nttys < (int)nitems(ttys))
-		ttys[nttys++] = tp;
+	mtx_enter(&ttys_mtx);		/* attach: never removed again */
+	if (nttys < (int)nitems(ttys)) {
+		ttys[nttys] = tp;
+		__atomic_store_n(&nttys, nttys + 1, __ATOMIC_RELEASE);
+	}
+	mtx_leave(&ttys_mtx);
 }
 
 void
@@ -391,9 +398,11 @@ static void
 ttyd(void *arg)
 {
 	(void)arg;
-	KERNEL_LOCK();
+	/* tty_process_input takes each tty's t_lock */
 	for (;;) {
-		for (int i = 0; i < nttys; i++)
+		int n = __atomic_load_n(&nttys, __ATOMIC_ACQUIRE);
+
+		for (int i = 0; i < n; i++)
 			tty_process_input(ttys[i]);
 		tsleep(&ttyd_chan, 0, "ttyin", hz / 10);
 	}

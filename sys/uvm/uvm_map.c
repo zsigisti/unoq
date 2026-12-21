@@ -685,18 +685,14 @@ uvm_sigcode_map(struct vmspace *vm)
 static int fault_locked(struct vmspace *, vaddr_t, int, int);
 
 /*
- * A fault takes the address-space lock only.  The giant lock is added
- * for the paths that read a file or swap (the VFS and the swap area
- * still run under it): a page backed by a vnode that is not resident,
- * or a swap marker.  Everything else (zero-fill, copy-on-write, the
- * pagedaemon's access-flag faults) runs beside other CPUs' syscalls.
+ * A fault takes the address-space lock only, shared, also to read a page
+ * back from a file or from swap.
  */
 int
 uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
 {
-	struct vm_map_entry *e;
-	uint64_t *pte, t0 = 0, t1;
-	int giant = 0, err;
+	uint64_t t0 = 0, t1;
+	int err;
 
 	if (faultprof.fp_on)
 		t0 = fp_now();
@@ -705,21 +701,12 @@ uvm_fault(struct vmspace *vm, vaddr_t va, int write, int exec)
 		t1 = fp_now();
 		FP_ADD(fp_lock, t1 - t0);
 	}
-	e = uvm_lookup(vm, trunc_page(va));
-	if (e != NULL && !KERNEL_LOCKED()) {
-		pte = pmap_pte_raw(vm->vm_pmap, trunc_page(va));
-		if ((pte && IS_SWP(*pte)) ||
-		    (e->e_vp && (pte == NULL || !(*pte & 1)))) {
-			/* giant -> vmspace lock: let go, take both in order */
-			int d = vm_lock_release_all(vm);
-			KERNEL_LOCK();
-			vm_lock_reacquire(vm, d);
-			giant = 1;
-		}
-	}
+	/*
+	 * Swap-in and file reads too run under the shared lock: threads
+	 * racing for one page each read into a frame of their own, and the
+	 * first to get pm_lock maps it (uvm_swap_in, fault_locked).
+	 */
 	err = fault_locked(vm, va, write, exec);
-	if (giant)
-		KERNEL_UNLOCK();
 	vm_unlock(vm);
 	if (t0) {
 		FP_ADD(fp_faults, 1);
@@ -873,10 +860,8 @@ fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
 		return EACCES;
 
 	pte = pmap_pte_raw(vm->vm_pmap, va);
-	if (pte && IS_SWP(*pte)) {
-		KASSERT(KERNEL_LOCKED());
+	if (pte && IS_SWP(*pte))
 		return uvm_swap_in(vm, va, e, *pte);
-	}
 	if (pte && (*pte & 1)) {
 		pmap_t pm = vm->vm_pmap;
 		uint64_t v;
@@ -945,7 +930,7 @@ fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
 	}
 
 	/*
-	 * The waits below drop the giant lock: another thread may unmap or
+	 * The waits below may sleep: another thread may unmap or
 	 * remap this range meanwhile, freeing e.  vm_gen is sampled before
 	 * the first sleep and rechecked after it (and again after the file
 	 * read), so a stale entry is never used.
@@ -975,7 +960,6 @@ fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
 	}
 	if (e->e_vp) {
 		off_t rel = va - e->e_start;
-		KASSERT(KERNEL_LOCKED());
 		if (rel < e->e_filesz) {
 			size_t n = MIN((off_t)PAGE_SIZE, e->e_filesz - rel);
 			size_t resid;
@@ -1111,10 +1095,11 @@ uvmspace_fork(struct vmspace *old)
 	struct vm_map_entry *e, *n;
 
 	/*
-	 * Still under the giant lock: the swap-out path drops this
-	 * address-space lock around its disk write and relies on the giant
-	 * lock to keep fork (and munmap etc.) out meanwhile.  Running fork
-	 * without it made swaptest segfault.
+	 * The swap-out path drops this address-space lock around its disk
+	 * write: fork may copy a swap marker whose write is still running.
+	 * The child takes a reference to the busy slot (uvm_swap_ref), and
+	 * waits for it like the parent when it faults; if the write fails,
+	 * the slot stays the child's, marked bad (uvm_swap_in gives EIO).
 	 */
 	vm_lock(old);
 	vm->vm_daddr = old->vm_daddr;
@@ -1151,9 +1136,7 @@ uvmspace_fork(struct vmspace *old)
 		fork_private(old->vm_pmap, vm->vm_pmap, e);
 	}
 	vm->vm_hint = NULL;
-	KERNEL_LOCK();
-	shmfork(old, vm);	/* wave1-ipc */
-	KERNEL_UNLOCK();
+	shmfork(old, vm);	/* wave1-ipc; shm_mtx */
 	vm_unlock(old);
 	return vm;
 }
@@ -1165,10 +1148,7 @@ uvmspace_free(struct vmspace *vm)
 
 	if (__atomic_sub_fetch(&vm->vm_refs, 1, __ATOMIC_ACQ_REL) > 0)
 		return;
-	/* no giant lock needed but for shm and vnodes (entry_free) */
-	KERNEL_LOCK();
-	shmexit(vm);		/* wave1-ipc */
-	KERNEL_UNLOCK();
+	shmexit(vm);		/* wave1-ipc; shm_mtx */
 	while ((e = TAILQ_FIRST(&vm->vm_entries)) != NULL) {
 		release_range(vm, e, e->e_start, e->e_end);
 		if (e->e_flags & ME_SIGCODE)

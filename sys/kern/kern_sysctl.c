@@ -1,5 +1,6 @@
 /* A small sysctl: the nodes libc and the base utilities ask for. */
 #include <sys/systm.h>
+#include <sys/rwlock.h>
 #include <sys/proc.h>
 #include <sys/msgbuf.h>
 #include <sys/malloc.h>
@@ -115,8 +116,8 @@ rw_str(struct proc *p, void *uold, size_t *oldlen, void *unew, size_t newlen,
 	return err;
 }
 
-int
-sys_sysctl(SYSARGS)
+static int
+do_sysctl(SYSARGS)
 {
 	int mib[8];
 	u_int namelen = (u_int)args[1];
@@ -501,5 +502,30 @@ sys_sysctl(SYSARGS)
 		if (e2)
 			err = e2;
 	}
+	return err;
+}
+
+/*
+ * As OpenBSD's sysctl_lock: outermost, exclusive for a change, shared for
+ * a read, so a reader never sees a half-written string or a value
+ * between a check and its update.  The handlers take their subsystem's
+ * own locks (NET_LOCK, PROCTREE_LOCK, ...) inside it.
+ */
+static struct rwlock sysctl_lock = RWLOCK_INITIALIZER("sysctl");
+
+int
+sys_sysctl(SYSARGS)
+{
+	int write = args[4] != 0 && args[5] != 0, err;
+
+	if (write)
+		rw_enter_write(&sysctl_lock);
+	else
+		rw_enter_read(&sysctl_lock);
+	err = do_sysctl(p, args, retval);
+	if (write)
+		rw_exit_write(&sysctl_lock);
+	else
+		rw_exit_read(&sysctl_lock);
 	return err;
 }

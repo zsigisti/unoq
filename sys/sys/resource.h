@@ -112,6 +112,7 @@ struct loadavg {
 extern struct loadavg averunnable;
 struct process;
 int	dosetrlimit(struct proc *, u_int, struct rlimit *);
+int	proc_setrlimit(struct proc *, int, const struct rlimit *);
 int	donice(struct proc *, struct process *, int);
 int	dogetrusage(struct proc *, int, struct rusage *);
 

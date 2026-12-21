@@ -202,11 +202,6 @@ exit1(struct proc *p, int xstat, int flags)
 {
 	struct process *pr = p->p_p;
 
-	/*
-	 * Files, vnodes and the other subsystems the teardown touches still
-	 * want the giant lock; thread_die lets go of it.
-	 */
-	KERNEL_LOCK();
 	PFLAG_SET(p, P_WEXIT);
 	mtx_enter(&pr->ps_mtx);
 	p->p_sigmask = ~0U;

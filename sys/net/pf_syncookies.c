@@ -103,6 +103,7 @@ static struct {
 } pf_syncookie_status;
 
 void		pf_syncookie_rotate(void *);
+static void	pf_syncookie_rotate_tmo(void *);
 void		pf_syncookie_newkey(void);
 uint32_t	pf_syncookie_mac(struct pf_pdesc *, union pf_syncookie,
 		    uint32_t);
@@ -112,7 +113,7 @@ void
 pf_syncookies_init(void)
 {
 	timeout_set(&pf_syncookie_status.keytimeout,
-	    pf_syncookie_rotate, NULL);
+	    pf_syncookie_rotate_tmo, NULL);
 	pf_syncookie_status.hiwat = PFSTATE_HIWAT * PF_SYNCOOKIES_HIWATPCT/100;
 	pf_syncookie_status.lowat = PFSTATE_HIWAT * PF_SYNCOOKIES_LOWATPCT/100;
 	pf_syncookies_setmode(PF_SYNCOOKIES_NEVER);
@@ -221,6 +222,17 @@ pf_syncookie_validate(struct pf_pdesc *pd)
 /*
  * all following functions private
  */
+/* the timeout: as the ioctls that change the mode and watermarks */
+static void
+pf_syncookie_rotate_tmo(void *arg)
+{
+	NET_LOCK();
+	PF_LOCK();
+	pf_syncookie_rotate(arg);
+	PF_UNLOCK();
+	NET_UNLOCK();
+}
+
 void
 pf_syncookie_rotate(void *arg)
 {

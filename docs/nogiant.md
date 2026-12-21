@@ -199,3 +199,29 @@ hour of mixed load, `fsck` of root and /home.
   reads and FFS writes; 4 writers on a virtio console (all 800 lines
   arrive); devkqtest; the full regression set: pass, fsck clean.
   Board-only, untested: qcuart, gpio, SPMI RTC, qcgcc.
+- **Step 8, kernel threads, timeouts, tasks, syscalls**: softclock, systq and
+  systqmp run without the giant lock (every callback was checked: they take
+  NET_LOCK, PF_LOCK, `t_lock`, `bd_mtx`, `ft_mtx` or touch only their own
+  state; pf's syncookie key rotation now takes NET_LOCK + PF_LOCK as its
+  ioctls do).  softnet is unlocked by default: its old swaptest segfault was
+  the dangling `vm_hint`; `softnet=giant` puts it back for bisecting.  ttyd,
+  schedcpu and the syncer run unlocked; exit1, ktrace (one record = one VOP
+  write under the mount lock) and ypconnect lost their giant sections.
+  Swap: `swapctl_lock` serializes ON/OFF/STATS; the area appears and goes
+  under `swap_slk` (`slot_alloc` hands out slots only while `swap_vp` is
+  set, swapoff detaches with `swap_used == 0` checked under the same lock).
+  Faults read swap and files under the shared `vm_lock` without the giant
+  lock; a fault on a slot still being written waits with `vm_lock`
+  dropped (the writer needs it back).  fork may now copy a marker during
+  the write: the child holds a slot reference; if the write fails, the slot
+  stays allocated, marked bad (`swap_bad`, swap-in gives EIO) until its last
+  reference goes, instead of being freed under the child.  The pagedaemon
+  releases an address space whose process is gone (only its reference is
+  left) at once instead of swapping it out and keeping its slots until the
+  pass ends (swaptest's "slots freed after munmap" now waits up to 3 s).
+  Credentials: `cred_lock` makes each set*id/setgroups a refresh + check +
+  publish; rlimits under `ps_mtx` (`proc_setrlimit`, also for Linux
+  prlimit64); settime under `settime_lock`; sysctl under `sysctl_lock`
+  (exclusive for writes).  Trap: `tools/mksyscalls.py` finds `sys_*` by
+  their definitions in the source text, so a macro-generated `sys_*` is
+  wired to ENOSYS (it broke ping once); compare the generated table.
