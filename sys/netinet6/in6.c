@@ -283,7 +283,6 @@ in6_ioctl_change_ifaddr(u_long cmd, caddr_t data, struct ifnet *ifp)
 			return (error);
 	}
 
-	KERNEL_LOCK();
 	NET_LOCK();
 
 	if (sa6 != NULL) {
@@ -390,7 +389,6 @@ in6_ioctl_change_ifaddr(u_long cmd, caddr_t data, struct ifnet *ifp)
 
 err:
 	NET_UNLOCK();
-	KERNEL_UNLOCK();
 	return (error);
 }
 
@@ -964,7 +962,7 @@ in6_ifinit(struct ifnet *ifp, struct in6_ifaddr *ia6, int newhost)
 
 	if ((ifacount <= 1 || ifp->if_type == IFT_CARP ||
 	    (ifp->if_flags & (IFF_LOOPBACK|IFF_POINTOPOINT))) &&
-	    (error = (*ifp->if_ioctl)(ifp, SIOCSIFADDR, (caddr_t)ia6))) {
+	    (error = if_drvioctl(ifp, SIOCSIFADDR, (caddr_t)ia6))) {
 		return (error);
 	}
 
@@ -1056,9 +1054,7 @@ in6_addmulti(const struct in6_addr *addr, struct ifnet *ifp, int *errorp)
 	ifr.ifr_addr.sin6_len = sizeof(struct sockaddr_in6);
 	ifr.ifr_addr.sin6_family = AF_INET6;
 	ifr.ifr_addr.sin6_addr = *addr;
-	KERNEL_LOCK();
-	*errorp = (*ifp->if_ioctl)(ifp, SIOCADDMULTI, (caddr_t)&ifr);
-	KERNEL_UNLOCK();
+	*errorp = if_drvioctl(ifp, SIOCADDMULTI, (caddr_t)&ifr);
 	if (*errorp)
 		goto out;
 
@@ -1132,9 +1128,7 @@ in6_delmulti(struct in6_multi *in6m)
 		ifr.ifr_addr.sin6_len = sizeof(struct sockaddr_in6);
 		ifr.ifr_addr.sin6_family = AF_INET6;
 		ifr.ifr_addr.sin6_addr = in6m->in6m_addr;
-		KERNEL_LOCK();
-		(*ifp->if_ioctl)(ifp, SIOCDELMULTI, (caddr_t)&ifr);
-		KERNEL_UNLOCK();
+		if_drvioctl(ifp, SIOCDELMULTI, (caddr_t)&ifr);
 
 		if_put(ifp);
 	}

@@ -280,7 +280,6 @@ in_ioctl(u_long cmd, caddr_t data, struct ifnet *ifp, int privileged)
 	}
 
 	NET_LOCK();
-	KERNEL_LOCK();
 
 	TAILQ_FOREACH(ifa, &ifp->if_addrlist, ifa_list) {
 		if (ifa->ifa_addr->sa_family != AF_INET)
@@ -312,7 +311,7 @@ in_ioctl(u_long cmd, caddr_t data, struct ifnet *ifp, int privileged)
 			break;
 		oldaddr = ia->ia_dstaddr;
 		ia->ia_dstaddr = *sin;
-		error = (*ifp->if_ioctl)(ifp, SIOCSIFDSTADDR, (caddr_t)ia);
+		error = if_drvioctl(ifp, SIOCSIFDSTADDR, (caddr_t)ia);
 		if (error) {
 			ia->ia_dstaddr = oldaddr;
 			break;
@@ -350,7 +349,6 @@ in_ioctl(u_long cmd, caddr_t data, struct ifnet *ifp, int privileged)
 		break;
 	}
 err:
-	KERNEL_UNLOCK();
 	NET_UNLOCK();
 	return (error);
 }
@@ -373,7 +371,6 @@ in_ioctl_set_ifaddr(u_long cmd, caddr_t data, struct ifnet *ifp)
 		return (error);
 
 	NET_LOCK();
-	KERNEL_LOCK();
 
 	TAILQ_FOREACH(ifa, &ifp->if_addrlist, ifa_list) {
 		if (ifa->ifa_addr->sa_family != AF_INET)
@@ -406,7 +403,6 @@ in_ioctl_set_ifaddr(u_long cmd, caddr_t data, struct ifnet *ifp)
 	if (!error)
 		if_addrhooks_run(ifp);
 
-	KERNEL_UNLOCK();
 	NET_UNLOCK();
 	return error;
 }
@@ -429,7 +425,6 @@ in_ioctl_change_ifaddr(u_long cmd, caddr_t data, struct ifnet *ifp)
 	}
 
 	NET_LOCK();
-	KERNEL_LOCK();
 
 	TAILQ_FOREACH(ifa, &ifp->if_addrlist, ifa_list) {
 		if (ifa->ifa_addr->sa_family != AF_INET)
@@ -546,7 +541,6 @@ in_ioctl_change_ifaddr(u_long cmd, caddr_t data, struct ifnet *ifp)
 		panic("%s: invalid ioctl %lu", __func__, cmd);
 	}
 
-	KERNEL_UNLOCK();
 	NET_UNLOCK();
 	return (error);
 }
@@ -676,7 +670,7 @@ in_ifinit(struct ifnet *ifp, struct in_ifaddr *ia, struct sockaddr_in *sin,
 	 * if this is its first address,
 	 * and to validate the address if necessary.
 	 */
-	if ((error = (*ifp->if_ioctl)(ifp, SIOCSIFADDR, (caddr_t)ia))) {
+	if ((error = if_drvioctl(ifp, SIOCSIFADDR, (caddr_t)ia))) {
 		ia->ia_addr = oldaddr;
 	}
 
@@ -898,12 +892,9 @@ in_addmulti(const struct in_addr *addr, struct ifnet *ifp)
 	satosin(&ifr.ifr_addr)->sin_len = sizeof(struct sockaddr_in);
 	satosin(&ifr.ifr_addr)->sin_family = AF_INET;
 	satosin(&ifr.ifr_addr)->sin_addr = *addr;
-	KERNEL_LOCK();
-	if ((*ifp->if_ioctl)(ifp, SIOCADDMULTI,(caddr_t)&ifr) != 0) {
-		KERNEL_UNLOCK();
+	if (if_drvioctl(ifp, SIOCADDMULTI,(caddr_t)&ifr) != 0) {
 		goto out;
 	}
-	KERNEL_UNLOCK();
 
 	rw_enter_write(&ifp->if_maddrlock);
 	/* check again after unlock and lock */
@@ -974,9 +965,7 @@ in_delmulti(struct in_multi *inm)
 		satosin(&ifr.ifr_addr)->sin_len = sizeof(struct sockaddr_in);
 		satosin(&ifr.ifr_addr)->sin_family = AF_INET;
 		satosin(&ifr.ifr_addr)->sin_addr = inm->inm_addr;
-		KERNEL_LOCK();
-		(*ifp->if_ioctl)(ifp, SIOCDELMULTI, (caddr_t)&ifr);
-		KERNEL_UNLOCK();
+		if_drvioctl(ifp, SIOCDELMULTI, (caddr_t)&ifr);
 
 		if_put(ifp);
 	}

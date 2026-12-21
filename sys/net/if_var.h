@@ -44,6 +44,7 @@
 #include <sys/refcnt.h>
 #include <sys/task.h>
 #include <sys/timeout.h>
+#include <sys/srwlock.h>
 
 #include <net/ifq.h>
 #include <net/route.h>
@@ -158,6 +159,7 @@ struct ifnet {				/* and the entries */
 	TAILQ_HEAD(, ifmaddr) if_maddrlist; /* [m] list of multicast records */
 	TAILQ_HEAD(, ifg_list) if_groups; /* [N] list of groups per if */
 	struct rwlock if_maddrlock;
+	struct srwlock if_drvlock;	/* calls into the driver (if_drvioctl) */
 	struct task_list if_addrhooks;	/* [I] address change callbacks */
 	struct task_list if_linkstatehooks; /* [I] link change callbacks*/
 	struct task_list if_detachhooks; /* [I] detach callbacks */
@@ -341,6 +343,14 @@ int		niq_enqueue(struct niqueue *, struct mbuf *);
 
 extern struct rwlock if_tmplist_lock;
 extern struct ifnet_head ifnetlist;
+/*
+ * ifnet_lock: interface configuration (ifioctl, cloning, attach/detach).
+ * Changing ifnetlist takes it and the net lock; reading takes either.
+ * Order: ifnet_lock, if_cloners_lock, NET_LOCK, rt_xlock, if_maddrlock,
+ * if_drvlock.
+ */
+extern struct srwlock ifnet_lock;
+int	if_drvioctl(struct ifnet *, u_long, caddr_t);
 
 void	if_start(struct ifnet *);
 int	if_enqueue(struct ifnet *, struct mbuf *);

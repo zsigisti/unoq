@@ -138,3 +138,48 @@ hour of mixed load, `fsck` of root and /home.
   word check to `rwsleep`.  sigio was already under `proctree_mtx`.  All
   kqueue filters are MP-safe except the device poll filter in
   `spec_vnops.c`, which goes with the drivers (step 7).
+- **Step 4 fix (uncommitted)**: name-changing VOPs re-check their names
+  under the exclusive mount lock (`name_is` in `vfs_vops.c`); a stale
+  lookup returns `ERELOOKUP` and the syscall dispatcher reruns the
+  syscall (`vn_open` retries by itself).  Found because `ffs_create`
+  never checked for an existing name: two `open(O_CREAT)`s could make a
+  duplicate entry.  New `tests/namerace/nameracetest`: QEMU, FFS and
+  tmpfs, 3 parallel runs, fsck clean.
+- **Step 6, network (in progress, uncommitted)**: `unp_vnlock` for unix
+  socket bind/connect/detach (stands in for OpenBSD's vnode lock);
+  `ifnet_lock` (srwlock) for interface configuration, ifioctl, cloning,
+  attach/detach and `if_unit`; `if_drvlock` per interface around every
+  driver `if_ioctl` (`if_drvioctl`), compat `if_start` and watchdog;
+  `rt_xlock` (recursive srwlock) for the routing `[X]` fields and IP
+  options; `bpf_lock` for bpf's lists; giant uses inside exclusive
+  NET_LOCK dropped (in.c, in6.c, link-state task, igmp).  Order:
+  ifnet_lock, if_cloners_lock, bpf_lock, NET_LOCK, rt_xlock,
+  if_maddrlock, if_drvlock.  Still giant: MROUTING and IPsec paths (not
+  built).  Builds; the QEMU net test (scratchpad guest-net2.txt: ping,
+  UDP/TCP 100 MiB both ways, route add/delete, ifconfig lo create/
+  destroy stress, unix sockets, witness) first panicked at boot on the
+  `rtable_l2set` assert (boot-time `loopattach` held no ifnet_lock);
+  `loopattach` now takes ifnet_lock like `if_clone_create`.  Rerun
+  2026-12-21: ping, UDP, TCP 100 MiB both ways (37/44 MB/s), route
+  add/delete, lo1 create/ping/destroy, v6 address add/ping6/delete,
+  ifconfig/route/netstat + lo create/destroy stress, 4 parallel unix
+  socket streams (3 276 800 bytes each), smpstress: all pass, no witness
+  reports.
+- **Full QEMU rerun 2026-12-21 (uncommitted tree, witness)**: FS stress on
+  FFS, filemaptest, nameracetest (FFS + tmpfs, 3 parallel), pttest,
+  kqtest, sigiotest, ipc (pty/sysv/fifo), pipes, FIFO, ptys, job control,
+  smpstress x2, thrtest, flocktest, fcntltest, glocktest stress: pass;
+  fsck clean, no witness reports.  swaptest 300 on an FFS swap file in a
+  512 MiB guest is marginal (0-9 500 pages actually reach swap, so
+  "pages went to swap" fails some runs; its errno is stale); swaptest 420
+  passes.  schedtest `scale` fails (4 procs reach 1.8-2.5x): the same on
+  93a0814, so QEMU, not this work.  Don't run swaptest on `/swapfile`
+  with -m 512M: root is a tmpfs ramdisk, so filling it runs the guest out
+  of RAM (processes then die with SIGSEGV, not ENOSPC).
+- **Step 7, drivers (just started, uncommitted)**: vioblk has a softc
+  rwlock around its one-request ring.  Next: a per-disk label rwlock in
+  `subr_disk.c` (disk_bounds/open/size vs DIOC*DINFO/readlabel), then
+  sdhc, qcuart, viconsole, dwc3/ecm, qci2c, gpio, rtc, virng, the qcom
+  clock/power drivers; then step 8 (taskq/softclock/syncer/init still
+  take the giant lock, ktrace, kern_event fallbacks, uvm_swap, uvm_map
+  shm/vnode paths) and step 9.

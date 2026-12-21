@@ -1219,7 +1219,7 @@ ip_dooptions(struct mbuf *m, struct ifnet *ifp, int flags)
 	cp = (u_char *)(ip + 1);
 	cnt = (ip->ip_hl << 2) - sizeof (struct ip);
 
-	KERNEL_LOCK();
+	srw_enter(&rt_xlock);	/* route lookups; options are rare */
 	for (; cnt > 0; cnt -= optlen, cp += optlen) {
 		opt = cp[IPOPT_OPTVAL];
 		if (opt == IPOPT_EOL)
@@ -1420,14 +1420,14 @@ ip_dooptions(struct mbuf *m, struct ifnet *ifp, int flags)
 			ipt.ipt_ptr += sizeof(u_int32_t);
 		}
 	}
-	KERNEL_UNLOCK();
+	srw_exit(&rt_xlock);
 	if (forward && ISSET(flags, IP_FORWARDING)) {
 		ip_forward(m, ifp, NULL, flags | IP_REDIRECT);
 		return (1);
 	}
 	return (0);
 bad:
-	KERNEL_UNLOCK();
+	srw_exit(&rt_xlock);
 	icmp_error(m, type, code, 0, 0);
 	ipstat_inc(ips_badoptions);
 	return (1);
