@@ -145,11 +145,11 @@ ecm_attach(void)
 	ifp->if_hardmtu = ETHERMTU;
 	ifq_init_maxlen(&ifp->if_snd, 64);
 
-	KERNEL_LOCK();
+	srw_enter(&ifnet_lock);		/* interface configuration */
 	if_attach(ifp);
 	ether_ifattach(ifp);
 	ifp->if_link_state = LINK_STATE_FULL_DUPLEX;
-	KERNEL_UNLOCK();
+	srw_exit(&ifnet_lock);
 	ecm_txspace = ecm_space;
 	ecm_input = ecm_rx;
 	printf("ecm0: USB Ethernet (CDC-ECM), address %s\n",

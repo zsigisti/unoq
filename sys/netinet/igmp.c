@@ -276,9 +276,8 @@ igmp_input(struct mbuf **mp, int *offp, int proto, int af, struct netstack *ns)
 		return IPPROTO_DONE;
 	}
 
-	KERNEL_LOCK();
+	/* group state: if_maddrlock and igmp_mtx */
 	proto = igmp_input_if(ifp, mp, offp, proto, af, ns);
-	KERNEL_UNLOCK();
 	if_put(ifp);
 	return proto;
 }

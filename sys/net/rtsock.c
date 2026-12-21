@@ -622,9 +622,9 @@ rtm_report(struct rtentry *rt, u_char type, int seq, int tableid)
 	info.rti_info[RTAX_LABEL] = rtlabel_id2sa(rt->rt_labelid, &sa_rl);
 #ifdef BFD
 	if (rt->rt_flags & RTF_BFD) {
-		KERNEL_LOCK();
+		srw_enter(&rt_xlock);
 		info.rti_info[RTAX_BFD] = bfd2sa(rt, &sa_bfd);
-		KERNEL_UNLOCK();
+		srw_exit(&rt_xlock);
 	}
 #endif
 #ifdef MPLS
@@ -1146,16 +1146,16 @@ change:
 
 #ifdef BFD
 		if (ISSET(rtm->rtm_flags, RTF_BFD)) {
-			KERNEL_LOCK();
+			srw_enter(&rt_xlock);
 			error = bfdset(rt);
-			KERNEL_UNLOCK();
+			srw_exit(&rt_xlock);
 			if (error)
 				break;
 		} else if (!ISSET(rtm->rtm_flags, RTF_BFD) &&
 		    ISSET(rtm->rtm_fmask, RTF_BFD)) {
-			KERNEL_LOCK();
+			srw_enter(&rt_xlock);
 			bfdclear(rt);
-			KERNEL_UNLOCK();
+			srw_exit(&rt_xlock);
 		}
 #endif
 
@@ -1882,7 +1882,7 @@ rtm_bfd(struct bfd_config *bfd)
 	bfdm = mtod(m, struct bfd_msghdr *);
 	bfdm->bm_addrs = info.rti_addrs;
 
-	KERNEL_ASSERT_LOCKED();
+	KASSERT(srw_held(&rt_xlock) || rw_status(&netlock) == RW_WRITE);
 	bfd2sa(bfd->bc_rt, &sa_bfd);
 	memcpy(&bfdm->bm_sa, &sa_bfd, sizeof(sa_bfd));
 
@@ -1989,7 +1989,7 @@ sysctl_dumpentry(const struct rtentry *rt, void *v, unsigned int id)
 	info.rti_info[RTAX_LABEL] = rtlabel_id2sa(rt->rt_labelid, &sa_rl);
 #ifdef BFD
 	if (rt->rt_flags & RTF_BFD) {
-		KERNEL_ASSERT_LOCKED();
+		KASSERT(srw_held(&rt_xlock) || rw_status(&netlock) == RW_WRITE);
 		info.rti_info[RTAX_BFD] = bfd2sa(rt, &sa_bfd);
 	}
 #endif

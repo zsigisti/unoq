@@ -149,6 +149,7 @@
 static uint32_t		rt_hashjitter;
 
 struct cpumem	*rtcounters;
+struct srwlock	 rt_xlock = SRWLOCK_INITIALIZER("rtx");
 int		 rttrash;	/* [a] routes not in table but not freed */
 u_long		 rtgeneration;	/* [a] generation number, routes changed */
 
@@ -375,10 +376,10 @@ rt_clone(struct rtentry **rtp, const struct sockaddr *dst,
 	 * It should also be higher to let the ARP layer find
 	 * cloned routes instead of the cloning one.
 	 */
-	KERNEL_LOCK();
+	srw_enter(&rt_xlock);
 	error = rtrequest(RTM_RESOLVE, &info, rt->rt_priority - 1, &rt,
 	    rtableid);
-	KERNEL_UNLOCK();
+	srw_exit(&rt_xlock);
 	if (error) {
 		rtm_miss(RTM_MISS, &info, 0, RTP_NONE, 0, error, rtableid);
 	} else {
@@ -803,9 +804,9 @@ rtdeletemsg(struct rtentry *rt, struct ifnet *ifp, u_int tableid)
 	info.rti_flags = rt->rt_flags;
 	info.rti_info[RTAX_IFP] = sdltosa(ifp->if_sadl);
 	info.rti_info[RTAX_IFA] = rt->rt_ifa->ifa_addr;
-	KERNEL_LOCK();
+	srw_enter(&rt_xlock);
 	error = rtrequest_delete(&info, rt->rt_priority, ifp, &rt, tableid);
-	KERNEL_UNLOCK();
+	srw_exit(&rt_xlock);
 	rtm_miss(RTM_DELETE, &info, info.rti_flags, rt->rt_priority,
 	    rt->rt_ifidx, error, tableid);
 	if (error == 0)
@@ -1144,13 +1145,13 @@ rt_setgate(struct rtentry *rt, const struct sockaddr *gate, u_int rtableid)
 		return (ENOBUFS);
 	memcpy(sa, gate, gate->sa_len);
 
-	KERNEL_LOCK(); /* see [X] in route.h */
+	srw_enter(&rt_xlock); /* see [X] in route.h */
 	osa = rt->rt_gateway;
 	rt->rt_gateway = sa;
 
 	if (ISSET(rt->rt_flags, RTF_GATEWAY))
 		error = rt_setgwroute(rt, gate, rtableid);
-	KERNEL_UNLOCK();
+	srw_exit(&rt_xlock);
 
 	if (osa != NULL)
 		free(osa, M_RTABLE, ROUNDUP(osa->sa_len));
@@ -1336,9 +1337,9 @@ rt_ifa_del(struct ifaddr *ifa, int flags, struct sockaddr *dst,
 		prio = ifp->if_priority + RTP_CONNECTED;
 
 	rtable_clearsource(rdomain, ifa->ifa_addr);
-	KERNEL_LOCK();
+	srw_enter(&rt_xlock);
 	error = rtrequest_delete(&info, prio, ifp, &rt, rdomain);
-	KERNEL_UNLOCK();
+	srw_exit(&rt_xlock);
 	if (error == 0) {
 		rtm_send(rt, RTM_DELETE, 0, rdomain);
 		if (flags & RTF_LOCAL)

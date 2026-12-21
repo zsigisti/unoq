@@ -609,7 +609,7 @@ ether_brport_isset(struct ifnet *ifp)
 {
 	struct arpcom *ac = (struct arpcom *)ifp;
 
-	KERNEL_ASSERT_LOCKED();
+	KASSERT(srw_held(&ifnet_lock) || rw_status(&netlock) == RW_WRITE);
 	if (SMR_PTR_GET_LOCKED(&ac->ac_brport) != NULL)
 		return (EBUSY);
 
@@ -621,7 +621,7 @@ ether_brport_set(struct ifnet *ifp, const struct ether_port *ep)
 {
 	struct arpcom *ac = (struct arpcom *)ifp;
 
-	KERNEL_ASSERT_LOCKED();
+	KASSERT(srw_held(&ifnet_lock) || rw_status(&netlock) == RW_WRITE);
 	KASSERTMSG(SMR_PTR_GET_LOCKED(&ac->ac_brport) == NULL,
 	    "%s setting an already set brport", ifp->if_xname);
 
@@ -633,7 +633,7 @@ ether_brport_clr(struct ifnet *ifp)
 {
 	struct arpcom *ac = (struct arpcom *)ifp;
 
-	KERNEL_ASSERT_LOCKED();
+	KASSERT(srw_held(&ifnet_lock) || rw_status(&netlock) == RW_WRITE);
 	KASSERTMSG(SMR_PTR_GET_LOCKED(&ac->ac_brport) != NULL,
 	    "%s clearing an already clear brport", ifp->if_xname);
 
@@ -652,7 +652,7 @@ const struct ether_port *
 ether_brport_get_locked(struct ifnet *ifp)
 {
 	struct arpcom *ac = (struct arpcom *)ifp;
-	KERNEL_ASSERT_LOCKED();
+	KASSERT(srw_held(&ifnet_lock) || rw_status(&netlock) == RW_WRITE);
 	return (SMR_PTR_GET_LOCKED(&ac->ac_brport));
 }
 
@@ -1458,9 +1458,7 @@ ether_frm_ifp(struct ifnet **ifpp, const struct sockaddr_frame *sfrm)
 	if (sfrm->sfrm_ifindex != 0)
 		ifp = if_get(sfrm->sfrm_ifindex);
 	else if (sfrm->sfrm_ifname[0] != '\0') {
-		KERNEL_LOCK();
 		ifp = if_unit(sfrm->sfrm_ifname);
-		KERNEL_UNLOCK();
 	} else {
 		*ifpp = NULL;
 		return (0);
@@ -1549,7 +1547,7 @@ ether_frm_detach(struct socket *so)
 			sa->sa_family = AF_UNSPEC;
 			memcpy(sa->sa_data, &epg->epg_addr, ETHER_ADDR_LEN);
 
-			(*ifp->if_ioctl)(ifp, SIOCDELMULTI, (caddr_t)&ifr);
+			if_drvioctl(ifp, SIOCDELMULTI, (caddr_t)&ifr);
 		}
 		if_put(ifp);
 
@@ -1928,9 +1926,7 @@ ether_frm_group(struct socket *so, int optname, struct mbuf *m)
 		return (EADDRNOTAVAIL);
 
 	if (fmr->fmr_ifindex == 0) {
-		KERNEL_LOCK();
 		ifp = if_unit(fmr->fmr_ifname);
-		KERNEL_UNLOCK();
 	} else
 		ifp = if_get(fmr->fmr_ifindex);
 	if (ifp == NULL)
@@ -1996,11 +1992,9 @@ ether_frm_group(struct socket *so, int optname, struct mbuf *m)
 	/* XXX soref? */
 	/* this could lead to multiple epgs for the same if/group */
 	sounlock(so);
-	KERNEL_LOCK();
 	NET_LOCK();
-	error = (*ifp->if_ioctl)(ifp, cmd, (caddr_t)&ifr);
+	error = if_drvioctl(ifp, cmd, (caddr_t)&ifr);
 	NET_UNLOCK();
-	KERNEL_UNLOCK();
 	solock(so);
 
 	switch (optname) {

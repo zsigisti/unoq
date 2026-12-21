@@ -583,7 +583,7 @@ hfsc_free(unsigned int idx, void *q)
 	struct hfsc_class *cl;
 	int i, restart;
 
-	KERNEL_ASSERT_LOCKED();
+	NET_ASSERT_LOCKED();
 	KASSERT(idx == 0); /* when hfsc is enabled we only use the first ifq */
 
 	timeout_del(&hif->hif_defer);

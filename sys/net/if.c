@@ -308,6 +308,22 @@ static struct if_idxmap if_idxmap;
  * should be taken. For read-only access only one lock of them required.
  */
 struct ifnet_head ifnetlist = TAILQ_HEAD_INITIALIZER(ifnetlist);
+struct srwlock ifnet_lock = SRWLOCK_INITIALIZER("ifnet");
+
+/*
+ * Every call into a driver's if_ioctl: drivers serialise their own
+ * configuration under if_drvlock (innermost sleeping lock).
+ */
+int
+if_drvioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
+{
+	int error;
+
+	srw_enter(&ifp->if_drvlock);
+	error = (*ifp->if_ioctl)(ifp, cmd, data);
+	srw_exit(&ifp->if_drvlock);
+	return (error);
+}
 
 static inline unsigned int
 if_idxmap_limit(struct ifnet **if_map)
@@ -590,20 +606,24 @@ void
 if_attachhead(struct ifnet *ifp)
 {
 	if_attach_common(ifp);
+	srw_enter(&ifnet_lock);
 	NET_LOCK();
 	TAILQ_INSERT_HEAD(&ifnetlist, ifp, if_list);
 	if_attachsetup(ifp);
 	NET_UNLOCK();
+	srw_exit(&ifnet_lock);
 }
 
 void
 if_attach(struct ifnet *ifp)
 {
 	if_attach_common(ifp);
+	srw_enter(&ifnet_lock);
 	NET_LOCK();
 	TAILQ_INSERT_TAIL(&ifnetlist, ifp, if_list);
 	if_attachsetup(ifp);
 	NET_UNLOCK();
+	srw_exit(&ifnet_lock);
 }
 
 void
@@ -665,6 +685,7 @@ if_attach_common(struct ifnet *ifp)
 	TAILQ_INIT(&ifp->if_maddrlist);
 	TAILQ_INIT(&ifp->if_groups);
 	rw_init(&ifp->if_maddrlock, "maddr");
+	srw_init(&ifp->if_drvlock, "ifdrv");
 
 	if (!ISSET(ifp->if_xflags, IFXF_MPSAFE)) {
 		KASSERTMSG(ifp->if_qstart == NULL,
@@ -729,11 +750,11 @@ if_qstart_compat(struct ifqueue *ifq)
 	 * (ifp->if_snd) back to the interface and calling if_start.
 	 */
 
-	KERNEL_LOCK();
+	srw_enter(&ifp->if_drvlock);	/* a driver without if_qstart */
 	s = splnet();
 	(*ifp->if_start)(ifp);
 	splx(s);
-	KERNEL_UNLOCK();
+	srw_exit(&ifp->if_drvlock);
 }
 
 int
@@ -1148,22 +1169,16 @@ if_netisr(void *unused)
 			ip6intr();
 #endif
 #if NPPP > 0
-		if (n & (1 << NETISR_PPP)) {
-			KERNEL_LOCK();
+		if (n & (1 << NETISR_PPP))
 			pppintr();
-			KERNEL_UNLOCK();
-		}
 #endif
 #if NBRIDGE > 0
 		if (n & (1 << NETISR_BRIDGE))
 			bridgeintr();
 #endif
 #if NPPPOE > 0
-		if (n & (1 << NETISR_PPPOE)) {
-			KERNEL_LOCK();
+		if (n & (1 << NETISR_PPPOE))
 			pppoeintr();
-			KERNEL_UNLOCK();
-		}
 #endif
 		t |= n;
 	}
@@ -1204,9 +1219,11 @@ void
 if_remove(struct ifnet *ifp)
 {
 	/* Remove the interface from the list of all interfaces. */
+	srw_enter(&ifnet_lock);
 	NET_LOCK();
 	TAILQ_REMOVE(&ifnetlist, ifp, if_list);
 	NET_UNLOCK();
+	srw_exit(&ifnet_lock);
 
 	/* Remove the interface from the interface index map. */
 	if_idxmap_remove(ifp);
@@ -1406,6 +1423,7 @@ if_clone_create(const char *name, unsigned int rdomain)
 	if (ifc == NULL)
 		return (EINVAL);
 
+	srw_enter(&ifnet_lock);		/* before if_cloners_lock */
 	rw_enter_write(&if_cloners_lock);
 
 	if ((ifp = if_unit(name)) != NULL) {
@@ -1425,6 +1443,7 @@ if_clone_create(const char *name, unsigned int rdomain)
 	NET_UNLOCK();
 unlock:
 	rw_exit_write(&if_cloners_lock);
+	srw_exit(&ifnet_lock);
 	if_put(ifp);
 
 	return (ret);
@@ -1447,7 +1466,7 @@ if_clone_destroy(const char *name)
 	if (ifc->ifc_destroy == NULL)
 		return (EOPNOTSUPP);
 
-	KERNEL_ASSERT_LOCKED();
+	srw_enter(&ifnet_lock);
 	rw_enter_write(&if_cloners_lock);
 
 	TAILQ_FOREACH(ifp, &ifnetlist, if_list) {
@@ -1456,6 +1475,7 @@ if_clone_destroy(const char *name)
 	}
 	if (ifp == NULL) {
 		rw_exit_write(&if_cloners_lock);
+		srw_exit(&ifnet_lock);
 		return (ENXIO);
 	}
 
@@ -1470,6 +1490,7 @@ if_clone_destroy(const char *name)
 	ret = (*ifc->ifc_destroy)(ifp);
 
 	rw_exit_write(&if_cloners_lock);
+	srw_exit(&ifnet_lock);
 
 	return (ret);
 }
@@ -1803,7 +1824,7 @@ if_downall(void)
 			continue;
 		if_down(ifp);
 		ifrq.ifr_flags = ifp->if_flags;
-		(*ifp->if_ioctl)(ifp, SIOCSIFFLAGS, (caddr_t)&ifrq);
+		if_drvioctl(ifp, SIOCSIFFLAGS, (caddr_t)&ifrq);
 	}
 	NET_UNLOCK();
 }
@@ -1856,14 +1877,10 @@ if_linkstate_task(void *xifidx)
 	struct ifnet *ifp;
 
 	NET_LOCK();
-	KERNEL_LOCK();
-
 	ifp = if_get(ifidx);
 	if (ifp != NULL)
 		if_linkstate(ifp);
 	if_put(ifp);
-
-	KERNEL_UNLOCK();
 	NET_UNLOCK();
 }
 
@@ -1935,12 +1952,12 @@ if_watchdog_task(void *xifidx)
 	if (ifp == NULL)
 		return;
 
-	KERNEL_LOCK();
+	srw_enter(&ifp->if_drvlock);
 	s = splnet();
 	if (ifp->if_watchdog)
 		(*ifp->if_watchdog)(ifp);
 	splx(s);
-	KERNEL_UNLOCK();
+	srw_exit(&ifp->if_drvlock);
 
 	if_put(ifp);
 }
@@ -1953,14 +1970,16 @@ if_unit(const char *name)
 {
 	struct ifnet *ifp;
 
-	KERNEL_ASSERT_LOCKED();
-
+	/* (no caller holds the net lock, which comes after) */
+	srw_enter_shared(&ifnet_lock);
 	TAILQ_FOREACH(ifp, &ifnetlist, if_list) {
 		if (strcmp(ifp->if_xname, name) == 0) {
 			if_ref(ifp);
+			srw_exit(&ifnet_lock);
 			return (ifp);
 		}
 	}
+	srw_exit(&ifnet_lock);
 
 	return (NULL);
 }
@@ -2097,7 +2116,7 @@ if_setrdomain(struct ifnet *ifp, unsigned int rdomain)
 
 	/* Let devices like enc(4) or mpe(4) know about the change */
 	ifr.ifr_rdomainid = rdomain;
-	if ((error = (*ifp->if_ioctl)(ifp, SIOCSIFRDOMAIN,
+	if ((error = if_drvioctl(ifp, SIOCSIFRDOMAIN,
 	    (caddr_t)&ifr)) != ENOTTY)
 		return (error);
 	error = 0;
@@ -2135,25 +2154,21 @@ ifioctl(struct socket *so, u_long cmd, caddr_t data, struct proc *p)
 	case SIOCIFCREATE:
 		if ((error = suser(p)) != 0)
 			return (error);
-		KERNEL_LOCK();
 		error = if_clone_create(ifr->ifr_name, 0);
-		KERNEL_UNLOCK();
 		return (error);
 	case SIOCIFDESTROY:
 		if ((error = suser(p)) != 0)
 			return (error);
-		KERNEL_LOCK();
 		error = if_clone_destroy(ifr->ifr_name);
-		KERNEL_UNLOCK();
 		return (error);
 	case SIOCSIFGATTR:
 		if ((error = suser(p)) != 0)
 			return (error);
-		KERNEL_LOCK();
+		srw_enter(&ifnet_lock);
 		NET_LOCK();
 		error = if_setgroupattribs(data);
 		NET_UNLOCK();
-		KERNEL_UNLOCK();
+		srw_exit(&ifnet_lock);
 		return (error);
 	case SIOCGIFCONF:
 	case SIOCIFGCLONERS:
@@ -2176,11 +2191,11 @@ ifioctl(struct socket *so, u_long cmd, caddr_t data, struct proc *p)
 		return (error);
 	}
 
-	KERNEL_LOCK();
+	srw_enter(&ifnet_lock);
 
 	ifp = if_unit(ifr->ifr_name);
 	if (ifp == NULL) {
-		KERNEL_UNLOCK();
+		srw_exit(&ifnet_lock);
 		return (ENXIO);
 	}
 	oif_flags = ifp->if_flags;
@@ -2309,7 +2324,7 @@ ifioctl(struct socket *so, u_long cmd, caddr_t data, struct proc *p)
 forceup:
 		ifp->if_flags = (ifp->if_flags & IFF_CANTCHANGE) |
 			(ifr->ifr_flags & ~IFF_CANTCHANGE);
-		error = (*ifp->if_ioctl)(ifp, SIOCSIFFLAGS, data);
+		error = if_drvioctl(ifp, SIOCSIFFLAGS, data);
 		if (error != 0) {
 			ifp->if_flags = oif_flags;
 			if (cmd == SIOCSIFXFLAGS)
@@ -2337,7 +2352,7 @@ forceup:
 		if ((error = suser(p)) != 0)
 			break;
 		NET_LOCK();
-		error = (*ifp->if_ioctl)(ifp, cmd, data);
+		error = if_drvioctl(ifp, cmd, data);
 		NET_UNLOCK();
 		if (error == 0)
 			rtm_ifchg(ifp);
@@ -2396,7 +2411,7 @@ forceup:
 		NET_LOCK();
 		error = if_addgroup(ifp, ifgr->ifgr_group);
 		if (error == 0) {
-			error = (*ifp->if_ioctl)(ifp, cmd, data);
+			error = if_drvioctl(ifp, cmd, data);
 			if (error == ENOTTY)
 				error = 0;
 		}
@@ -2407,7 +2422,7 @@ forceup:
 		if ((error = suser(p)))
 			break;
 		NET_LOCK();
-		error = (*ifp->if_ioctl)(ifp, cmd, data);
+		error = if_drvioctl(ifp, cmd, data);
 		if (error == ENOTTY)
 			error = 0;
 		if (error == 0)
@@ -2430,7 +2445,7 @@ forceup:
 		case IFT_CARP:
 		case IFT_XETHER:
 		case IFT_ISO88025:
-			error = (*ifp->if_ioctl)(ifp, cmd, data);
+			error = if_drvioctl(ifp, cmd, data);
 			if (error == ENOTTY)
 				error = 0;
 			if (error == 0)
@@ -2471,7 +2486,7 @@ forceup:
 			break;
 
 		/* don't take NET_LOCK because i2c reads take a long time */
-		error = ((*ifp->if_ioctl)(ifp, cmd, data));
+		error = (if_drvioctl(ifp, cmd, data));
 		break;
 
 	case SIOCSIFMEDIA:
@@ -2480,7 +2495,7 @@ forceup:
 		/* FALLTHROUGH */
 	case SIOCGIFMEDIA:
 		/* net lock is not needed */
-		error = ((*ifp->if_ioctl)(ifp, cmd, data));
+		error = (if_drvioctl(ifp, cmd, data));
 		break;
 
 	case SIOCSETKALIVE:
@@ -2564,7 +2579,7 @@ forceup:
 		if (error)
 			break;
 		NET_LOCK();
-		error = ((*ifp->if_ioctl)(ifp, cmd, data));
+		error = (if_drvioctl(ifp, cmd, data));
 		NET_UNLOCK();
 		break;
 	}
@@ -2578,7 +2593,7 @@ forceup:
 	if (((oif_flags ^ ifp->if_flags) & IFF_UP) != 0)
 		getmicrotime(&ifp->if_lastchange);
 
-	KERNEL_UNLOCK();
+	srw_exit(&ifnet_lock);
 
 	if_put(ifp);
 
@@ -2609,9 +2624,7 @@ ifioctl_get(u_long cmd, caddr_t data)
 		return (if_getgrouplist(data));
 	}
 
-	KERNEL_LOCK();
 	ifp = if_unit(ifr->ifr_name);
-	KERNEL_UNLOCK();
 
 	if (ifp == NULL)
 		return (ENXIO);
@@ -2643,9 +2656,7 @@ ifioctl_get(u_long cmd, caddr_t data)
 		struct if_data ifdata;
 
 		NET_LOCK_SHARED();
-		KERNEL_LOCK();
 		if_getdata(ifp, &ifdata);
-		KERNEL_UNLOCK();
 		NET_UNLOCK_SHARED();
 
 		error = copyout(&ifdata, ifr->ifr_data, sizeof(ifdata));
@@ -2654,9 +2665,9 @@ ifioctl_get(u_long cmd, caddr_t data)
 
 	case SIOCGIFDESCR: {
 		char ifdescrbuf[IFDESCRSIZE];
-		KERNEL_LOCK();
+		srw_enter_shared(&ifnet_lock);	/* SIOCSIFDESCR writes it */
 		strlcpy(ifdescrbuf, ifp->if_description, IFDESCRSIZE);
-		KERNEL_UNLOCK();
+		srw_exit(&ifnet_lock);
 
 		error = copyoutstr(ifdescrbuf, ifr->ifr_data, IFDESCRSIZE,
 		    &bytesdone);
@@ -3490,7 +3501,7 @@ ifpromisc(struct ifnet *ifp, int pswitch)
 
 	memset(&ifr, 0, sizeof(ifr));
 	ifr.ifr_flags = ifp->if_flags;
-	error = ((*ifp->if_ioctl)(ifp, SIOCSIFFLAGS, (caddr_t)&ifr));
+	error = (if_drvioctl(ifp, SIOCSIFFLAGS, (caddr_t)&ifr));
 	if (error) {
 		ifp->if_flags = oif_flags;
 		ifp->if_pcount = oif_pcount;
@@ -3507,13 +3518,12 @@ ifsetlro(struct ifnet *ifp, int on)
 	int error, s = splnet();
 
 	NET_ASSERT_LOCKED();	/* for ioctl */
-	KERNEL_ASSERT_LOCKED();	/* for if_flags */
 
 	memset(&ifr, 0, sizeof ifr);
 	if (on)
 		SET(ifr.ifr_flags, IFXF_LRO);
 
-	error = ((*ifp->if_ioctl)(ifp, SIOCSIFXFLAGS, (caddr_t)&ifr));
+	error = (if_drvioctl(ifp, SIOCSIFXFLAGS, (caddr_t)&ifr));
 	if (error == 0)
 		goto out;
 	error = 0;
@@ -3605,7 +3615,6 @@ ifnewlladdr(struct ifnet *ifp)
 	short up;
 
 	NET_ASSERT_LOCKED();	/* for ioctl and in6 */
-	KERNEL_ASSERT_LOCKED();	/* for if_flags */
 
 	up = ifp->if_flags & IFF_UP;
 
@@ -3613,12 +3622,12 @@ ifnewlladdr(struct ifnet *ifp)
 		/* go down for a moment... */
 		ifp->if_flags &= ~IFF_UP;
 		ifrq.ifr_flags = ifp->if_flags;
-		(*ifp->if_ioctl)(ifp, SIOCSIFFLAGS, (caddr_t)&ifrq);
+		if_drvioctl(ifp, SIOCSIFFLAGS, (caddr_t)&ifrq);
 	}
 
 	ifp->if_flags |= IFF_UP;
 	ifrq.ifr_flags = ifp->if_flags;
-	(*ifp->if_ioctl)(ifp, SIOCSIFFLAGS, (caddr_t)&ifrq);
+	if_drvioctl(ifp, SIOCSIFFLAGS, (caddr_t)&ifrq);
 
 #ifdef INET6
 	/*
@@ -3638,7 +3647,7 @@ ifnewlladdr(struct ifnet *ifp)
 		/* go back down */
 		ifp->if_flags &= ~IFF_UP;
 		ifrq.ifr_flags = ifp->if_flags;
-		(*ifp->if_ioctl)(ifp, SIOCSIFFLAGS, (caddr_t)&ifrq);
+		if_drvioctl(ifp, SIOCSIFFLAGS, (caddr_t)&ifrq);
 	}
 }
 

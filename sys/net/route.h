@@ -39,7 +39,7 @@
  * Locks used to protect struct members in this file:
  *	I	immutable after creation
  *	N	net lock
- *	X	exclusive net lock, or shared net lock + kernel lock
+ *	X	exclusive net lock, or shared net lock + rt_xlock
  *	R	rtable lock
  *	r	per route entry mutex	rt_mtx
  *	L	arp/nd6/etc lock for updates, net lock for reads
@@ -96,6 +96,7 @@ struct rt_metrics {
 
 #include <sys/mutex.h>
 #include <sys/queue.h>
+#include <sys/srwlock.h>
 #include <net/rtable.h>
 
 struct rttimer;
@@ -452,6 +453,12 @@ void		 rtlabel_unref(u_int16_t);
 #define	RT_RESOLVE	1
 
 extern struct rtstat rtstat;
+/*
+ * rt_xlock serialises the [X] fields' writers that hold the net lock
+ * only shared (OpenBSD uses the kernel lock).  Recursive: rtrequest
+ * reaches nd6_rtrequest, which takes it again.  After NET_LOCK.
+ */
+extern struct srwlock rt_xlock;
 extern u_long rtgeneration;
 extern int rt_tableid_max;
 

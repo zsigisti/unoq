@@ -751,7 +751,7 @@ net_init(void)
 	extern void wgattach(int), pfattach(int), pf_cdev_attach(void);
 	extern void stoeplitz_init(void);
 
-	KERNEL_LOCK();
+	/* boot, one thread: no locks needed */
 	mbinit();
 	soinit();
 	ifinit();
@@ -769,7 +769,6 @@ net_init(void)
 #endif
 	pdevinit_done = 1;
 	domaininit();
-	KERNEL_UNLOCK();
 }
 
 /*

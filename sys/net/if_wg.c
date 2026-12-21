@@ -2688,7 +2688,7 @@ wg_clone_create(struct if_clone *ifc, int unit)
 	struct wg_softc		*sc;
 	struct noise_upcall	 local_upcall;
 
-	KERNEL_ASSERT_LOCKED();
+	KASSERT(srw_held_excl(&ifnet_lock));	/* if_clone_* */
 
 	if (wg_counter == 0) {
 		wg_handshake_taskq = taskq_create("wg_handshake",
@@ -2815,7 +2815,7 @@ wg_clone_destroy(struct ifnet *ifp)
 	struct wg_softc	*sc = ifp->if_softc;
 	struct wg_peer	*peer, *tpeer;
 
-	KERNEL_ASSERT_LOCKED();
+	KASSERT(srw_held_excl(&ifnet_lock));	/* if_clone_* */
 
 	rw_enter_write(&sc->sc_lock);
 	TAILQ_FOREACH_SAFE(peer, &sc->sc_peer_seq, p_seq_entry, tpeer)

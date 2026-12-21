@@ -26,6 +26,9 @@ struct srwlock {
 	const char	*sl_name;
 };
 
+#define SRWLOCK_INITIALIZER(name) \
+	{ .sl_spin = { .owner = -1 }, .sl_name = (name) }
+
 #define SRWL_NSHARED	4	/* srwlocks one thread can hold shared */
 
 void	srw_init(struct srwlock *, const char *);

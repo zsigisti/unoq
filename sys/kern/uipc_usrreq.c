@@ -74,6 +74,14 @@
  */
 
 struct rwlock unp_df_lock = RWLOCK_INITIALIZER("unpdflk");
+/*
+ * unoq has no vnode locks: unp_vnlock stands in for OpenBSD's i_lock
+ * around a socket vnode's v_socket.  bind sets it, detach clears it and
+ * connect holds the lock from finding the listener to the connection,
+ * so the listener can't be detached meanwhile.  Order: unp_vnlock,
+ * then the mount lock (namei) and solock.
+ */
+struct rwlock unp_vnlock = RWLOCK_INITIALIZER("unpvn");
 struct rwlock unp_gc_lock = RWLOCK_INITIALIZER("unpgclk");
 
 struct mutex unp_rights_mtx = MUTEX_INITIALIZER(IPL_SOFTNET);
@@ -364,7 +372,7 @@ uipc_bind(struct socket *so, struct mbuf *nam, struct proc *p)
 	/* unoq: its own namei()/VOP interface, no vnode locks */
 	ndinit(&nd, CREATE, 0, p, AT_FDCWD, soun->sun_path);
 
-	KERNEL_LOCK();
+	rw_enter_write(&unp_vnlock);
 	error = namei(&nd);
 	if (error != 0) {
 		m_freem(nam2);
@@ -400,7 +408,7 @@ uipc_bind(struct socket *so, struct mbuf *nam, struct proc *p)
 	unp->unp_connid.pid = PROC_PID(p);
 	unp->unp_flags |= UNP_FEIDSBIND;
 out:
-	KERNEL_UNLOCK();
+	rw_exit_write(&unp_vnlock);
 	unp->unp_flags &= ~UNP_BINDING;
 
 	return (error);
@@ -775,11 +783,10 @@ unp_detach(struct unpcb *unp)
 	if (vp != NULL) {
 		/* Enforce `i_lock' -> solock() lock order. */
 		sounlock(so);
+		rw_enter_write(&unp_vnlock);
 		vp->v_socket = NULL;
-
-		KERNEL_LOCK();
+		rw_exit_write(&unp_vnlock);
 		vrele(vp);
-		KERNEL_UNLOCK();
 		solock(so);
 	}
 
@@ -860,7 +867,7 @@ unp_connect(struct socket *so, struct mbuf *nam, struct proc *p)
 
 	sounlock(so);
 
-	KERNEL_LOCK();
+	rw_enter_write(&unp_vnlock);
 	error = namei(&nd);
 	if (error != 0)
 		goto unlock;
@@ -939,7 +946,7 @@ unp_connect(struct socket *so, struct mbuf *nam, struct proc *p)
 put:
 	vrele(vp);
 unlock:
-	KERNEL_UNLOCK();
+	rw_exit_write(&unp_vnlock);
 	solock(so);
 	unp->unp_flags &= ~UNP_CONNECTING;
 
@@ -1067,8 +1074,7 @@ unp_externalize(struct mbuf *rights, socklen_t controllen, int flags)
 	/* Make sure the recipient should be able to see the descriptors.. */
 	rp = (struct fdpass *)CMSG_DATA(cm);
 
-	/* fdp->fd_rdir requires KERNEL_LOCK() */
-	KERNEL_LOCK();
+	/* (OpenBSD checks fd_rdir here under the giant lock; no chroot) */
 
 	for (i = 0; i < nfds; i++) {
 		fp = rp->fp;
@@ -1084,8 +1090,6 @@ unp_externalize(struct mbuf *rights, socklen_t controllen, int flags)
 			break;
 		}
 	}
-
-	KERNEL_UNLOCK();
 
 	if (error)
 		goto out;

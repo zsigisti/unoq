@@ -449,11 +449,11 @@ vionet_attach(struct device *self, struct fdt_attach_args *fa)
 	ifp->if_hardmtu = ETHERMTU;
 	ifq_init_maxlen(&ifp->if_snd, QSIZE);
 
-	KERNEL_LOCK();
+	srw_enter(&ifnet_lock);		/* interface configuration */
 	if_attach(ifp);
 	ether_ifattach(ifp);
 	ifp->if_link_state = LINK_STATE_FULL_DUPLEX;
-	KERNEL_UNLOCK();
+	srw_exit(&ifnet_lock);
 
 	irq = fdt_intr_decode(fa->fa_node, 0, &type);
 	/* QEMU drives the line from isr!=0: level, whatever the DT says */

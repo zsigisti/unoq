@@ -504,14 +504,14 @@ arpresolve(struct ifnet *ifp, struct rtentry *rt0, struct mbuf *m,
 	mtx_leave(&arp_mtx);
 
 	if (reject == RTF_REJECT && !ISSET(rt->rt_flags, RTF_REJECT)) {
-		KERNEL_LOCK();
+		srw_enter(&rt_xlock);
 		SET(rt->rt_flags, RTF_REJECT);
-		KERNEL_UNLOCK();
+		srw_exit(&rt_xlock);
 	}
 	if (reject == ~RTF_REJECT && ISSET(rt->rt_flags, RTF_REJECT)) {
-		KERNEL_LOCK();
+		srw_enter(&rt_xlock);
 		CLR(rt->rt_flags, RTF_REJECT);
-		KERNEL_UNLOCK();
+		srw_exit(&rt_xlock);
 	}
 	if (refresh)
 		arprequest(ifp, &satosin(rt->rt_ifa->ifa_addr)->sin_addr.s_addr,

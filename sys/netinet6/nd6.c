@@ -876,9 +876,7 @@ nd6_rtrequest(struct ifnet *ifp, int req, struct rtentry *rt)
 			llsol.s6_addr32[2] = htonl(1);
 			llsol.s6_addr8[12] = 0xff;
 
-			KERNEL_LOCK();
 			in6_addmulti(&llsol, ifp, &error);
-			KERNEL_UNLOCK();
 		}
 		break;
 
@@ -914,11 +912,11 @@ nd6_rtrequest(struct ifnet *ifp, int req, struct rtentry *rt)
 			llsol.s6_addr32[2] = htonl(1);
 			llsol.s6_addr8[12] = 0xff;
 
-			KERNEL_LOCK();
+			rw_enter_read(&ifp->if_maddrlock);
 			in6m = in6_lookupmulti(&llsol, ifp);
+			rw_exit_read(&ifp->if_maddrlock);
 			if (in6m)
 				in6_delmulti(in6m);
-			KERNEL_UNLOCK();
 		}
 		break;
 

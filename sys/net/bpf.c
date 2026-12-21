@@ -39,6 +39,7 @@
  */
 
 #include <sys/param.h>
+#include <sys/srwlock.h>
 #include <sys/systm.h>
 #include <sys/mbuf.h>
 #include <sys/timeout.h>
@@ -171,6 +172,13 @@ int bpf_maxbufsize = BPF_MAXBUFSIZE;	/* [a] */
  */
 TAILQ_HEAD(, bpf_if) bpf_iflist = TAILQ_HEAD_INITIALIZER(bpf_iflist);
 LIST_HEAD(, bpf_d) bpf_d_list = LIST_HEAD_INITIALIZER(bpf_d_list);
+/*
+ * bpf_lock (OpenBSD: the kernel lock) covers bpf_iflist, bpf_d_list,
+ * every bif_dlist and which interface a descriptor is attached to
+ * (bd_bif, also changed under bd_mtx so readers can recheck it there).
+ * Order: ifnet_lock, bpf_lock, NET_LOCK, bd_mtx.
+ */
+struct srwlock bpf_lock = SRWLOCK_INITIALIZER("bpf");
 
 int	bpf_allocbufs(struct bpf_d *);
 void	bpf_ifname(struct bpf_if*, struct ifreq *);
@@ -374,7 +382,7 @@ bpf_attachd(struct bpf_d *d, struct bpf_if *bp)
 
 	d->bd_bif = bp;
 
-	KERNEL_ASSERT_LOCKED();
+	KASSERT(srw_held_excl(&bpf_lock));
 	SMR_SLIST_INSERT_HEAD_LOCKED(&bp->bif_dlist, d, bd_next);
 
 	*bp->bif_driverp = bp;
@@ -396,7 +404,7 @@ bpf_detachd(struct bpf_d *d)
 		return;
 
 	/* Remove ``d'' from the interface's descriptor list. */
-	KERNEL_ASSERT_LOCKED();
+	KASSERT(srw_held_excl(&bpf_lock));
 	SMR_SLIST_REMOVE_LOCKED(&bp->bif_dlist, d, bpf_d, bd_next);
 
 	if (SMR_SLIST_EMPTY_LOCKED(&bp->bif_dlist)) {
@@ -541,7 +549,9 @@ bpfopen(dev_t dev, int flag, int mode, struct proc *p)
 	bd->bd_wtout = INFSLP;	/* wait for the buffer to fill by default */
 
 	refcnt_init(&bd->bd_refcnt);
+	srw_enter(&bpf_lock);
 	LIST_INSERT_HEAD(&bpf_d_list, bd, bd_list);
+	srw_exit(&bpf_lock);
 
 	return (0);
 }
@@ -555,12 +565,14 @@ bpfclose(dev_t dev, int flag, int mode, struct proc *p)
 {
 	struct bpf_d *d;
 
+	srw_enter(&bpf_lock);
 	d = bpfilter_lookup(minor(dev));
 	mtx_enter(&d->bd_mtx);
 	bpf_detachd(d);
 	bpf_wakeup(d);
 	LIST_REMOVE(d, bd_list);
 	mtx_leave(&d->bd_mtx);
+	srw_exit(&bpf_lock);
 	bpf_put(d);
 
 	return (0);
@@ -592,7 +604,6 @@ bpfread(dev_t dev, struct uio *uio, int ioflag)
 	caddr_t hbuf;
 	int error, hlen;
 
-	KERNEL_ASSERT_LOCKED();
 
 	d = bpfilter_lookup(minor(dev));
 	if (d->bd_bif == NULL)
@@ -733,8 +744,8 @@ bpf_wakeup(struct bpf_d *d)
 
 	/*
 	 * As long as pgsigio() needs to be protected
-	 * by the KERNEL_LOCK() we have to delay the wakeup to
-	 * another context to keep the hot path KERNEL_LOCK()-free.
+	 * by the kernel lock (OpenBSD) we have to delay the wakeup to
+	 * another context to keep the hot path free of it.
 	 */
 	if (d->bd_async && d->bd_sig) {
 		bpf_get(d);
@@ -769,8 +780,8 @@ bpf_wait_cb(void *xd)
 	bpf_put(d);
 }
 
-int
-bpfwrite(dev_t dev, struct uio *uio, int ioflag)
+static int
+bpfwrite_l(dev_t dev, struct uio *uio, int ioflag)
 {
 	struct bpf_d *d;
 	struct ifnet *ifp;
@@ -778,7 +789,6 @@ bpfwrite(dev_t dev, struct uio *uio, int ioflag)
 	int error;
 	struct sockaddr_storage dst;
 
-	KERNEL_ASSERT_LOCKED();
 
 	d = bpfilter_lookup(minor(dev));
 	if (d->bd_bif == NULL)
@@ -915,8 +925,8 @@ bpf_get_wtimeout(struct bpf_d *d, struct timeval *tv)
  *  BIOCGHDRCMPLT	Get "header already complete" flag
  *  BIOCSHDRCMPLT	Set "header already complete" flag
  */
-int
-bpfioctl(dev_t dev, u_long cmd, caddr_t addr, int flag, struct proc *p)
+static int
+bpfioctl_l(dev_t dev, u_long cmd, caddr_t addr, int flag, struct proc *p)
 {
 	struct bpf_d *d;
 	int error = 0;
@@ -1244,6 +1254,28 @@ bpfioctl(dev_t dev, u_long cmd, caddr_t addr, int flag, struct proc *p)
 	return (error);
 }
 
+int
+bpfwrite(dev_t dev, struct uio *uio, int ioflag)
+{
+	int error;
+
+	srw_enter_shared(&bpf_lock);	/* keeps bd_bif's interface */
+	error = bpfwrite_l(dev, uio, ioflag);
+	srw_exit(&bpf_lock);
+	return (error);
+}
+
+int
+bpfioctl(dev_t dev, u_long cmd, caddr_t addr, int flag, struct proc *p)
+{
+	int error;
+
+	srw_enter(&bpf_lock);
+	error = bpfioctl_l(dev, cmd, addr, flag, p);
+	srw_exit(&bpf_lock);
+	return (error);
+}
+
 /*
  * Set d's packet filter program to fp.  If this file already has a filter,
  * free it and replace it.  Returns EINVAL for bogus requests.
@@ -1255,7 +1287,7 @@ bpf_setf(struct bpf_d *d, struct bpf_program *fp, u_long cmd)
 	struct bpf_insn *fcode;
 	u_int flen, size;
 
-	KERNEL_ASSERT_LOCKED();
+	KASSERT(srw_held_excl(&bpf_lock));
 
 	if (fp->bf_insns == 0) {
 		if (fp->bf_len != 0)
@@ -1374,7 +1406,6 @@ bpfkqfilter(dev_t dev, struct knote *kn)
 	struct bpf_d *d;
 	struct klist *klist;
 
-	KERNEL_ASSERT_LOCKED();
 
 	d = bpfilter_lookup(minor(dev));
 	if (d == NULL)
@@ -1870,7 +1901,9 @@ bpfsattach(caddr_t *bpfp, const char *name, u_int dlt, u_int hdrlen)
 	bp->bif_ifp = NULL;
 	bp->bif_dlt = dlt;
 
+	srw_enter(&bpf_lock);
 	TAILQ_INSERT_TAIL(&bpf_iflist, bp, bif_next);
+	srw_exit(&bpf_lock);
 
 	*bp->bif_driverp = NULL;
 
@@ -1909,13 +1942,13 @@ bpfdetach(struct ifnet *ifp)
 {
 	struct bpf_if *bp, *nbp;
 
-	KERNEL_ASSERT_LOCKED();
-
+	srw_enter(&bpf_lock);
 	TAILQ_FOREACH_SAFE(bp, &bpf_iflist, bif_next, nbp) {
 		if (bp->bif_ifp == ifp)
 			bpfsdetach(bp);
 	}
 	ifp->if_bpf = NULL;
+	srw_exit(&bpf_lock);
 }
 
 void
@@ -1925,7 +1958,7 @@ bpfsdetach(void *p)
 	struct bpf_d *bd;
 	int maj;
 
-	KERNEL_ASSERT_LOCKED();
+	srw_enter(&bpf_lock);		/* (nests in bpfdetach) */
 
 	/*
 	 * unoq: no vdevgone() to revoke the open descriptors; detach them
@@ -1943,6 +1976,7 @@ bpfsdetach(void *p)
 	}
 
 	TAILQ_REMOVE(&bpf_iflist, bp, bif_next);
+	srw_exit(&bpf_lock);
 
 	free(bp, M_DEVBUF, sizeof(*bp));
 }
@@ -1976,12 +2010,12 @@ bpfilter_lookup(int unit)
 {
 	struct bpf_d *bd;
 
-	KERNEL_ASSERT_LOCKED();
-
+	srw_enter_shared(&bpf_lock);
 	LIST_FOREACH(bd, &bpf_d_list, bd_list)
 		if (bd->bd_unit == unit)
-			return (bd);
-	return (NULL);
+			break;
+	srw_exit(&bpf_lock);
+	return (bd);
 }
 
 /*

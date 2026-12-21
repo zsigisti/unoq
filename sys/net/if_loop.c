@@ -143,8 +143,11 @@ struct if_clone loop_cloner =
 void
 loopattach(int n)
 {
+	/* as if_clone_create(): rtable_l2set() wants ifnet_lock */
+	srw_enter(&ifnet_lock);
 	if (loop_clone_create(&loop_cloner, 0))
 		panic("unable to create lo0");
+	srw_exit(&ifnet_lock);
 
 	if_clone_attach(&loop_cloner);
 }

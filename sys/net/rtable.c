@@ -32,6 +32,8 @@
 #include <net/rtable.h>
 #include <net/route.h>
 #include <net/art.h>
+#include <sys/srwlock.h>
+extern struct srwlock ifnet_lock;
 
 /*
  * Maximum number of alternate routing tables
@@ -353,7 +355,7 @@ rtable_l2set(unsigned int rtableid, unsigned int rdomain, unsigned int loifidx)
 {
 	struct rtable *rt;
 
-	KERNEL_ASSERT_LOCKED();
+	KASSERT(srw_held_excl(&ifnet_lock));	/* interface configuration */
 
 	if (!rtable_exists(rdomain))
 		panic("rdomain %d does not exist", rdomain);
@@ -677,7 +679,7 @@ rtable_delete(unsigned int rtableid, const struct sockaddr *dst,
 		art_put(an);
 		/*
 		 * XXX an and the rt ref could still be alive on other cpus.
-		 * this currently works because of the NET_LOCK/KERNEL_LOCK
+		 * this currently works because of the NET_LOCK/rt_xlock
 		 * but should be fixed if we want to do route lookups outside
 		 * these locks. - dlg@
 		 */
