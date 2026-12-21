@@ -871,6 +871,8 @@ fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
  * TLB per table that changed: per page this was two table walks and a
  * broadcast TLB invalidate (0.8 us a page, 79 ms for 384 MiB).
  */
+int fork_skip_clean = 1;	/* debug knob: 0 copies clean file pages too */
+
 static void
 fork_private(pmap_t opm, pmap_t npm, struct vm_map_entry *e)
 {
@@ -897,6 +899,16 @@ fork_private(pmap_t opm, pmap_t npm, struct vm_map_entry *e)
 				/* the child shares the swap slot */
 				uvm_swap_ref(SWP_SLOT(v));
 			} else if ((v & ATTR_DESCR_MASK) == L3_PAGE) {
+				/*
+				 * An unmodified page of the file (text, read-only
+				 * data): the child faults it back from the file if
+				 * it ever touches it, which after fork + exec or
+				 * fork + exit it doesn't.  As Linux leaves file
+				 * mappings out of fork.
+				 */
+				if (fork_skip_clean && e->e_vp &&
+				    (v & ATTR_SW_FCLEAN))
+					continue;
 				uvm_page_ref(v & ATTR_ADDR_MASK);
 				if (writable && (v & ATTR_AP_MASK) != ATTR_AP_URO) {
 					v = (v & ~ATTR_AP_MASK) | ATTR_AP_URO |
