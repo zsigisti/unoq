@@ -703,15 +703,21 @@ ffs_fsync(struct vnode *vp)
 int
 ffs_reap_unlinked(struct ffsmount *ump)
 {
+	struct mutex *m = &ump->um_mount->mnt_vmtx;
 	struct inode *ip;
 	int n = 0;
 
+	/* exclusive mount lock held; the list also changes under mnt_vmtx */
+again:
+	mtx_enter(m);
 	TAILQ_FOREACH(ip, &ump->um_inodes, i_list) {
 		struct vnode *vp = ip->i_vnode;
 		mode_t mode = DIP(ip)->di_mode;
 
 		if (DIP(ip)->di_nlink > 0 || mode == 0)
 			continue;
+		vp->v_holdcnt++;
+		mtx_leave(m);
 		if (vp->v_type == VREG || vp->v_type == VDIR ||
 		    vp->v_type == VLNK)
 			ffs_truncate(ip, 0);
@@ -721,7 +727,10 @@ ffs_reap_unlinked(struct ffsmount *ump)
 		ffs_iupdate(ip);
 		ffs_ifree(ump, ip->i_number, mode);
 		n++;
+		vinact_done(vp);	/* the hold */
+		goto again;		/* di_mode 0: not picked again */
 	}
+	mtx_leave(m);
 	return n;
 }
 
@@ -740,13 +749,14 @@ ffs_icache_max(void)
 	return MAX(physmem / 128, 256);
 }
 
-/* can ip be freed without losing anything?  (nothing sleeps here) */
+/* can ip be freed without losing anything?  (under mnt_vmtx) */
 static int
 ffs_idle(struct inode *ip)
 {
 	struct vnode *vp = ip->i_vnode;
 
-	return vp->v_usecount == 0 && !(ip->i_flag & IN_MODIFIED) &&
+	return vp->v_usecount == 0 && vp->v_holdcnt == 0 &&
+	    !(ip->i_flag & IN_MODIFIED) &&
 	    vp->v_fifoinfo == NULL && vp->v_socket == NULL &&
 	    vp->v_mountedhere == NULL && LIST_EMPTY(&vp->v_advlocks) &&
 	    klist_empty(&vp->v_klist);
@@ -755,13 +765,14 @@ ffs_idle(struct inode *ip)
 /*
  * Drop unused clean inodes from the front of the list while the mount
  * has too many.  Their contents are in the buffer cache or on disk, so
- * ffs_iget reads them back; nothing in here sleeps, so no other thread
- * can take a reference meanwhile.  Looks at a bounded number of
- * entries per call (referenced ones are skipped).
+ * ffs_iget reads them back.  Under mnt_vmtx, where ffs_iget takes its
+ * references: nobody can take one meanwhile.  Looks at a bounded number
+ * of entries per call (referenced and pinned ones are skipped).
  */
 static void
 ffs_icache_trim(struct ffsmount *ump)
 {
+	MUTEX_ASSERT_LOCKED(&ump->um_mount->mnt_vmtx);
 	struct inode *ip, *nip;
 	u_int max = ffs_icache_max(), look = 64;
 
@@ -778,23 +789,52 @@ ffs_icache_trim(struct ffsmount *ump)
 	}
 }
 
-/* Last reference: free unlinked inodes, keep others cached. */
+/* removed and not in use any more: its blocks and inode go */
+#define FFS_DOOMED(ip)	(DIP(ip)->di_nlink <= 0 && !(ip)->i_ump->um_ronly && \
+			 DIP(ip)->di_mode != 0)
+
+/*
+ * Last reference (vrele): free unlinked inodes, keep others cached.
+ * Called pinned (v_holdcnt) and without the mount lock; takes it
+ * exclusively only to write the inode or free it.  A lookup can take
+ * the vnode again meanwhile, and its last vrele calls this again (with
+ * its own pin): only the last pin holder of an unreferenced inode frees
+ * it.
+ */
 static void
 ffs_inactive(struct vnode *vp)
 {
 	struct inode *ip = VTOI(vp);
+	struct ffsmount *ump = ip->i_ump;
+	struct mount *mp = ump->um_mount;
+	struct proc *p = curproc;
+	int locked = 0;
 
-	if (DIP(ip)->di_nlink <= 0 && !ip->i_ump->um_ronly &&
-	    DIP(ip)->di_mode != 0) {
+again:
+	if (!locked && (FFS_DOOMED(ip) || (ip->i_flag & IN_MODIFIED))) {
+		srw_enter(&mp->mnt_lock);
+		p->p_fsdepth++;
+		locked = 1;
+	}
+	if (locked && FFS_DOOMED(ip)) {
 		mode_t mode = DIP(ip)->di_mode;
+
+		mtx_enter(&mp->mnt_vmtx);
+		if (vp->v_usecount != 0 || vp->v_holdcnt != 1) {
+			/* in use again, or another inactive will see to it */
+			vp->v_holdcnt--;
+			mtx_leave(&mp->mnt_vmtx);
+			goto out;
+		}
 		/*
 		 * Off the in-core list before anything that can sleep, so
 		 * ffs_iget never hands out a reference to an inode that is
 		 * being freed.
 		 */
-		TAILQ_REMOVE(&ip->i_ump->um_inodes, ip, i_list);
-		ip->i_ump->um_ninodes--;
+		TAILQ_REMOVE(&ump->um_inodes, ip, i_list);
+		ump->um_ninodes--;
 		LIST_REMOVE(ip, i_hash);
+		mtx_leave(&mp->mnt_vmtx);
 		if (vp->v_type == VDIR)
 			nc_purge(ip->i_ump, ip->i_number);
 		if (vp->v_type == VREG || vp->v_type == VDIR ||
@@ -804,19 +844,31 @@ ffs_inactive(struct vnode *vp)
 		DIP(ip)->di_size = 0;
 		ip->i_flag |= IN_MODIFIED;
 		ffs_iupdate(ip);
-		ffs_ifree(ip->i_ump, ip->i_number, mode);
+		ffs_ifree(ump, ip->i_number, mode);
 		free(vp, M_DEVBUF, sizeof(*vp));
 		free(ip, M_DEVBUF, sizeof(*ip));
-		return;
+		goto out;
 	}
-	ffs_iupdate(ip);	/* may sleep: someone may have taken it again */
+	if (locked)
+		ffs_iupdate(ip);	/* may sleep: someone may take it again */
+	mtx_enter(&mp->mnt_vmtx);
+	if (vp->v_usecount == 0 && vp->v_holdcnt == 1 && FFS_DOOMED(ip)) {
+		/* removed while we were at it, and we are the last pin */
+		mtx_leave(&mp->mnt_vmtx);
+		goto again;
+	}
+	vp->v_holdcnt--;
 	if (vp->v_usecount == 0) {
-		struct ffsmount *ump = ip->i_ump;
-
 		/* most recently unused at the back; trim from the front */
 		TAILQ_REMOVE(&ump->um_inodes, ip, i_list);
 		TAILQ_INSERT_TAIL(&ump->um_inodes, ip, i_list);
 		ffs_icache_trim(ump);
+	}
+	mtx_leave(&mp->mnt_vmtx);
+out:
+	if (locked) {
+		p->p_fsdepth--;
+		srw_exit(&mp->mnt_lock);
 	}
 }
 

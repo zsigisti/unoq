@@ -287,6 +287,7 @@ qcuart_open(dev_t dev, int flags, struct proc *p)
 	if (sc == NULL)
 		return ENXIO;
 	tp = &sc->sc_tty;
+	srw_enter(&tp->t_lock);		/* first-open setup vs a second opener */
 	if (!(tp->t_state & TS_ISOPEN)) {
 		/* raw by default: these talk to other chips, not people */
 		tp->t_iflag = 0;
@@ -295,8 +296,10 @@ qcuart_open(dev_t dev, int flags, struct proc *p)
 		tp->t_cflag = CS8 | CREAD | CLOCAL;
 		tp->t_cc[VMIN] = 1;
 		tp->t_cc[VTIME] = 0;
-		if ((err = qcuart_param(tp, &tp->t_termios)) != 0)
+		if ((err = qcuart_param(tp, &tp->t_termios)) != 0) {
+			srw_exit(&tp->t_lock);
 			return err;
+		}
 		ttyflush(tp, FREAD | FWRITE);
 		/* receive engine on */
 		wr(sc, GENI_S_IRQ_EN, rd(sc, GENI_S_IRQ_EN) |
@@ -305,7 +308,9 @@ qcuart_open(dev_t dev, int flags, struct proc *p)
 		    GENI_M_IRQ_SEC_IRQ);
 		wr(sc, GENI_S_CMD0, GENI_S_CMD0_OPCODE_UART_START_RX);
 	}
-	return ttyopen(tp, p, flags);
+	err = ttyopen(tp, p, flags);
+	srw_exit(&tp->t_lock);
+	return err;
 }
 
 static int

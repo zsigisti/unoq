@@ -1,5 +1,6 @@
 #ifndef _SYS_TTY_H_
 #define _SYS_TTY_H_
+#include <sys/srwlock.h>
 #include <sys/param.h>
 #include <sys/termios.h>
 #include <sys/ttycom.h>
@@ -19,7 +20,14 @@ struct ttyq {
 	unsigned	head, tail;	/* head: next read, tail: next write */
 };
 
+/*
+ * t_lock (a sleeping lock one thread may take again) covers a tty's
+ * queues except t_rawq (t_rawlock: interrupts fill it), its termios,
+ * state and line, and is held across a read's or write's copy to user
+ * memory.  t_pgrp/t_session are under proctree_mtx.
+ */
 struct tty {
+	struct srwlock	 t_lock;
 	struct termios	 t_termios;
 	dev_t		 t_dev;		/* for ps(1) and KERN_PROC_TTY */
 	struct winsize	 t_winsize;

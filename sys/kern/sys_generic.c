@@ -115,6 +115,7 @@ dofileio(struct proc *p, int fd, struct iovec *iov, int iovcnt, off_t *offp,
 	uio.uio_segflg = UIO_USERSPACE;
 	uio.uio_rw = rw;
 	uio.uio_procp = p;
+	int offlk = 0;
 	if (offp) {
 		if (fp->f_type != DTYPE_VNODE ||
 		    ((struct vnode *)fp->f_data)->v_type == VFIFO) {
@@ -122,6 +123,9 @@ dofileio(struct proc *p, int fd, struct iovec *iov, int iovcnt, off_t *offp,
 			return ESPIPE;
 		}
 		uio.uio_offset = *offp;
+	} else if (foffset_locks(fp)) {
+		uio.uio_offset = foffset_lock(fp);
+		offlk = 1;
 	} else
 		uio.uio_offset = fp->f_offset;
 
@@ -136,7 +140,9 @@ dofileio(struct proc *p, int fd, struct iovec *iov, int iovcnt, off_t *offp,
 	if (err && uio.uio_resid != total &&
 	    (err == ERESTART || err == EINTR || err == EWOULDBLOCK))
 		err = 0;	/* partial transfer */
-	if (!offp && fp->f_type == DTYPE_VNODE)
+	if (offlk)
+		foffset_unlock(fp, uio.uio_offset);
+	else if (!offp && fp->f_type == DTYPE_VNODE)
 		fp->f_offset = uio.uio_offset;
 	retval[0] = total - uio.uio_resid;
 	if (ktriov != NULL) {

@@ -22,14 +22,14 @@ Order: outer to inner. A lock may be taken while holding only locks above it.
 | # | Lock | Kind | Protects |
 |---|---|---|---|
 | 1 | `proctree_lock` | rwlock | allprocess, zombprocess, allthreads, parent/child links, pgrp/session lists, pid/tid allocation, nprocs |
-| 2 | `vp->v_lock` | rwlock (exclusive for now) | inode/tmpfs node contents, directory entries, v_writecount/v_textcount, advlocks, v_socket/v_fifoinfo. Directories: parent before child; rename takes the per-mount `mnt_renamelock` first |
+| 2 | `vfs_mountlock`, then `mp->mnt_lock` | srwlock (sleeping, recursive per thread in both modes) | mount list and `v_mountedhere`; one file system's inodes, directories and allocation maps: shared for lookup/read/readdir/getattr, exclusive for changes (built in step 4 instead of per-vnode locks, see Progress) |
 | 3 | `fdp->fd_lock` | rwlock | descriptor table slots, cwd/root of a filedesc |
 | 4 | `vm->vm_lock` | rwlock | map entries (write), faults (read) |
 | 5 | socket: `NET_LOCK` for every domain (`solock`) | rwlock with its own interlock | whole network stack + sockets (subsystem lock, a later step can split it) |
-| 6 | per-object: pipe `pipe_lock`, tty `t_lock`, pty, sysv sem/shm/msg, futex buckets, kqueue `kq_mtx`, ktrace, sysctl | rwlock or mutex | their own state |
+| 6 | per-object: pipe `pp->lock`, `fifo_lock`, tty/pty `t_lock` (srwlock), `sem_lock`, `msg_lock`, `shm_mtx`, `ftlock`, `thrsleep_lock`, `vn_klock`, kqueue `kq_mtx`, ktrace, sysctl | rwlock, srwlock or mutex | their own state; copyin/copyout under them fault into `vm_lock` after |
 | 7 | `pr->ps_mtx` | mutex | ps_flags, ps_siglist, ps_threads, single-threading, ps_klist |
 | 8 | `bcache_mtx` | mutex | buffer hash, free lists, b_flags; B_BUSY owners sleep on the buf |
-| 9 | `ump->um_mtx` (FFS), `vnode_mtx` | mutex | cg/superblock allocation, inode hash; vnode free list, v_usecount changes to/from 0 |
+| 9 | `mp->mnt_vmtx`, `vp->v_mtx`, `nc_mtx` | mutex | a mount's vnode cache (FFS inode hash/list, tmpfs `tn_vnode`), v_usecount 0<->1, v_holdcnt; v_writecount/v_textcount; the name cache |
 | 10 | `vm->vm_ptlock` | spinlock | PTE updates within one vmspace |
 | 11 | driver mutexes, `sched_lock`, allocators | spin | as today |
 
@@ -99,3 +99,42 @@ hour of mixed load, `fsck` of root and /home.
   open/dup2/close on one table, forking meanwhile), flocktest 23/23,
   fcntltest 21/21, kqtest, sigiotest, pttest, ipc, smpstress, filemaptest:
   pass, no witness reports.
+- **Step 4, VFS**: no per-vnode locks: one `mnt_lock` per mount, a
+  sleeping srwlock (recursive per thread in both modes, writer-preferring),
+  taken by the VOP wrappers in `vfs_vops.c` (`VOP(vp, op)`): shared for
+  lookup/read/readdir/getattr/readlink/open/close/bmap, exclusive for
+  anything that changes the tree or a file.  Device, FIFO and socket
+  vnodes take none for I/O.  Writes copy user data into a kernel bounce
+  buffer before taking the lock (256 KiB chunks: a bigger write is not
+  atomic against a concurrent reader), so no user fault happens under an
+  exclusive mount lock.  A file read from a page fault (vm_lock held)
+  uses `srw_enter_shared_nowq`, which waits only for an active writer,
+  not for queued ones, so a fault cannot deadlock behind a writer that
+  wants vm_lock.  `v_usecount` atomic; the last `vrele` holds the vnode
+  (`v_holdcnt`, under `mnt_vmtx`) across `vop_inactive`; a thread holding
+  a mount lock hands its last vrele to the `vrele` kthread.
+  `vfs_mountlock` for the mount list, mount/unmount and crossing mount
+  points; `bcache_mtx` for the buffer cache (flags atomic, `BUF_SET`);
+  `nc_mtx` for the name cache; `f_offset` serialised per open file
+  (`foffset_lock`) for read/write/lseek/getdents; `v_writecount`/
+  `v_textcount` under `v_mtx` (ETXTBSY).  Swap files on a file system
+  without `bmap` (tmpfs) are refused with ENODEV: their I/O would take
+  the mount lock under `vm_lock`.
+  QEMU, witness, FFS on a fresh `newfs`: 4 writers doing dd/cat/mv/ln/rm
+  with 8 parallel `find`s, 4 parallel cp/cmp/exec of ksh, `rm -rf`,
+  filemaptest, swaptest on an FFS swap file, fork storm, umount, fsck
+  clean; tmpfs: the same plus flocktest, fcntltest, smpstress, pttest,
+  kqtest.  No witness reports.
+- **Step 5, IPC and ttys**: pipes under a per-pipe rwlock (also their
+  klist's lock); FIFOs under one `fifo_lock`; vnode klists under
+  `vn_klock` (the read filter gets the file size outside it).  Every tty
+  has `t_lock`, a srwlock; `srw_sleep` lets go of it while asleep.  A pty
+  pair runs both sides under the slave's `t_lock`; the pty table is
+  under `pty_tablelock`, and PTMGET reserves its pair until the master is
+  open.  SysV: `sem_lock` and `msg_lock` (rwsleep) around each call,
+  `shm_mtx` for segments (shmat now builds page tables with
+  `pmap_prepare` and enters PTEs under `pm_lock`).  futex and
+  `__thrsleep` queues under `ftlock`/`thrsleep_lock`, held from the user
+  word check to `rwsleep`.  sigio was already under `proctree_mtx`.  All
+  kqueue filters are MP-safe except the device poll filter in
+  `spec_vnops.c`, which goes with the drivers (step 7).

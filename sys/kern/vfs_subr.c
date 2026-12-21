@@ -6,10 +6,28 @@
 #include <sys/uio.h>
 #include <sys/stat.h>
 #include <sys/unistd.h>
+#include <sys/rwlock.h>
+#include <sys/event.h>
 #include <machine/cpu.h>
 
 struct vnode	*rootvnode;
+struct rwlock	 vn_klock = RWLOCK_INITIALIZER("vnklist");
 struct mntlist	 mountlist = TAILQ_HEAD_INITIALIZER(mountlist);
+struct srwlock	 vfs_mountlock = { .sl_spin = { .owner = -1 },
+		    .sl_name = "mountlist" };
+
+void
+mount_init(struct mount *mp)
+{
+	srw_init(&mp->mnt_lock, "mntlk");
+	mtx_init(&mp->mnt_vmtx, IPL_HIGH);
+}
+
+static struct mutex *
+vmtx(struct vnode *vp)
+{
+	return vp->v_mount ? &vp->v_mount->mnt_vmtx : &vp->v_mtx;
+}
 
 struct vnode *
 vnalloc(enum vtype type, const struct vops *ops, void *data, struct mount *mp)
@@ -21,6 +39,8 @@ vnalloc(enum vtype type, const struct vops *ops, void *data, struct mount *mp)
 	vp->v_data = data;
 	vp->v_mount = mp;
 	vp->v_usecount = 1;
+	mtx_init(&vp->v_mtx, IPL_HIGH);
+	klist_init_rwlock(&vp->v_klist, type == VFIFO ? &fifo_lock : &vn_klock);
 	LIST_INIT(&vp->v_advlocks);
 	return vp;
 }
@@ -28,19 +48,175 @@ vnalloc(enum vtype type, const struct vops *ops, void *data, struct mount *mp)
 void
 vref(struct vnode *vp)
 {
-	vp->v_usecount++;
+	__atomic_add_fetch(&vp->v_usecount, 1, __ATOMIC_RELAXED);
 }
 
+/*
+ * The last reference goes under mnt_vmtx, where a file system's cache
+ * lookup takes a first reference again, and pins the vnode (v_holdcnt)
+ * for the file system's inactive.  Inactive runs unlocked: it takes the
+ * mount lock itself when it has something to write or free, rechecks
+ * v_usecount (a lookup may have taken the vnode again), and ends with
+ * vinact_done unless it freed the vnode.  A thread that holds a mount
+ * lock hands its last references to the vrele thread instead: inactive
+ * may need that lock exclusively.
+ */
 void
 vrele(struct vnode *vp)
 {
+	struct mutex *m;
+	u_int c;
+
 	if (vp == NULL)
 		return;
-	KASSERT(vp->v_usecount > 0);
-	if (--vp->v_usecount > 0)
+	c = __atomic_load_n(&vp->v_usecount, __ATOMIC_RELAXED);
+	while (c > 1)
+		if (__atomic_compare_exchange_n(&vp->v_usecount, &c, c - 1, 0,
+		    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+			return;
+	if (vfs_fslocked()) {
+		vrele_deferred(vp);
 		return;
+	}
+	m = vmtx(vp);
+	mtx_enter(m);
+	c = __atomic_sub_fetch(&vp->v_usecount, 1, __ATOMIC_ACQ_REL);
+	KASSERT(c != (u_int)-1);
+	if (c > 0) {
+		mtx_leave(m);
+		return;
+	}
+	vp->v_holdcnt++;
+	mtx_leave(m);
 	if (vp->v_op->vop_inactive)
 		vp->v_op->vop_inactive(vp);	/* fs frees or caches it */
+	else
+		vinact_done(vp);
+}
+
+void
+vinact_done(struct vnode *vp)
+{
+	struct mutex *m = vmtx(vp);
+
+	mtx_enter(m);
+	KASSERT(vp->v_holdcnt > 0);
+	vp->v_holdcnt--;
+	mtx_leave(m);
+}
+
+/*
+ * vrele for callers that hold locks a file system lock must not be
+ * taken under (an address-space lock: a write(2) holds its file
+ * system's lock and faults): a last reference is handed to a thread.
+ */
+static struct vnode **vrele_q;
+static int vrele_qn, vrele_qmax;
+static struct mutex vrele_mtx = MUTEX_INITIALIZER_FLAGS(IPL_HIGH, "vreleq", 0);
+
+static void
+vrele_thread(void *arg)
+{
+	for (;;) {
+		struct vnode *vp = NULL;
+
+		mtx_enter(&vrele_mtx);
+		while (vrele_qn == 0)
+			msleep(&vrele_q, &vrele_mtx, 0, "vreleq", 0);
+		vp = vrele_q[--vrele_qn];
+		mtx_leave(&vrele_mtx);
+		vrele(vp);
+	}
+}
+
+void
+vrele_deferred(struct vnode *vp)
+{
+	u_int c = __atomic_load_n(&vp->v_usecount, __ATOMIC_RELAXED);
+
+	/* not the last reference: drop it here */
+	while (c > 1)
+		if (__atomic_compare_exchange_n(&vp->v_usecount, &c, c - 1, 0,
+		    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+			return;
+	mtx_enter(&vrele_mtx);
+	while (vrele_qn == vrele_qmax) {
+		/* grow: allocate unlocked (the allocation may sleep) */
+		int nmax = vrele_qmax ? vrele_qmax * 2 : 64;
+		struct vnode **nq;
+
+		mtx_leave(&vrele_mtx);
+		nq = malloc(nmax * sizeof(*nq), M_DEVBUF, M_WAITOK);
+		mtx_enter(&vrele_mtx);
+		if (nmax > vrele_qmax) {
+			struct vnode **oq = vrele_q;
+			if (vrele_qn)
+				memcpy(nq, oq, vrele_qn * sizeof(*nq));
+			vrele_q = nq;
+			vrele_qmax = nmax;
+			nq = oq;
+		}
+		mtx_leave(&vrele_mtx);
+		free(nq, M_DEVBUF, 0);
+		mtx_enter(&vrele_mtx);
+	}
+	vrele_q[vrele_qn++] = vp;
+	wakeup(&vrele_q);
+	mtx_leave(&vrele_mtx);
+}
+
+void
+vrele_init(void)
+{
+	kthread_create(vrele_thread, NULL, "vrele");
+}
+
+/* open for writing: not while it runs somewhere (ETXTBSY) */
+int
+vn_write_get(struct vnode *vp)
+{
+	int err = 0;
+
+	mtx_enter(&vp->v_mtx);
+	if (vp->v_textcount > 0)
+		err = ETXTBSY;
+	else
+		vp->v_writecount++;
+	mtx_leave(&vp->v_mtx);
+	return err;
+}
+
+void
+vn_write_put(struct vnode *vp)
+{
+	mtx_enter(&vp->v_mtx);
+	KASSERT(vp->v_writecount > 0);
+	vp->v_writecount--;
+	mtx_leave(&vp->v_mtx);
+}
+
+/* run (map as text): not while it is open for writing (ETXTBSY) */
+int
+vn_text_get(struct vnode *vp)
+{
+	int err = 0;
+
+	mtx_enter(&vp->v_mtx);
+	if (vp->v_writecount > 0)
+		err = ETXTBSY;
+	else
+		vp->v_textcount++;
+	mtx_leave(&vp->v_mtx);
+	return err;
+}
+
+void
+vn_text_put(struct vnode *vp)
+{
+	mtx_enter(&vp->v_mtx);
+	KASSERT(vp->v_textcount > 0);
+	vp->v_textcount--;
+	mtx_leave(&vp->v_mtx);
 }
 
 mode_t
@@ -154,17 +330,23 @@ vn_rdwr(int rw, struct vnode *vp, void *base, size_t len, off_t off,
 int
 vfs_mount(struct vnode *covered, struct mount *mp)
 {
+	srw_enter(&vfs_mountlock);
 	if (covered) {
-		if (covered->v_mountedhere)
+		if (covered->v_mountedhere) {
+			srw_exit(&vfs_mountlock);
 			return EBUSY;
-		if (covered->v_type != VDIR)
+		}
+		if (covered->v_type != VDIR) {
+			srw_exit(&vfs_mountlock);
 			return ENOTDIR;
+		}
 		vref(covered);
 		covered->v_mountedhere = mp;
 	}
 	mp->mnt_vnodecovered = covered;
 	mp->mnt_root->v_flag |= VROOT;
 	TAILQ_INSERT_TAIL(&mountlist, mp, mnt_list);
+	srw_exit(&vfs_mountlock);
 	return 0;
 }
 

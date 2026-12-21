@@ -357,8 +357,8 @@ ffs_realloccg(struct inode *ip, daddr_t lbn, daddr_t bprev, int osize,
 	nbp = getblk(ump->um_dev, fsbtodb(fs, nb), nsize);
 	memcpy(nbp->b_data, obp->b_data, osize);
 	memset((char *)nbp->b_data + osize, 0, nsize - osize);
-	nbp->b_flags |= B_DONE;
-	obp->b_flags |= B_INVAL;
+	BUF_SET(nbp, B_DONE);
+	BUF_SET(obp, B_INVAL);
 	brelse(obp);
 	bdwrite(nbp);
 	ffs_blkfree(ump, bprev, osize);
@@ -470,7 +470,7 @@ ffs_ialloc(struct inode *pip, mode_t mode, ino_t *inop)
 				if (dp[j].di_gen == 0)
 					dp[j].di_gen = 1;
 			}
-			ibp->b_flags |= B_DONE;
+			BUF_SET(ibp, B_DONE);
 			bwrite(ibp);
 			cgp->cg_initediblk += INOPB(fs);
 		}

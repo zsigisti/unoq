@@ -348,16 +348,20 @@ viconsole_open(dev_t dev, int flags, struct proc *p)
 {
 	struct viconsole_softc *sc = viconsole_sc(dev);
 	struct tty *tp;
+	int err;
 
 	if (sc == NULL)
 		return ENXIO;
 	tp = &sc->sc_tty;
+	srw_enter(&tp->t_lock);		/* first-open setup vs a second opener */
 	if (!(tp->t_state & TS_ISOPEN)) {
 		/* sane terminal defaults come from tty_setup() */
 		tp->t_cflag |= CLOCAL;
 		ttyflush(tp, FREAD | FWRITE);
 	}
-	return ttyopen(tp, p, flags);
+	err = ttyopen(tp, p, flags);
+	srw_exit(&tp->t_lock);
+	return err;
 }
 
 static int

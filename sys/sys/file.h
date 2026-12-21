@@ -38,7 +38,8 @@ struct file {
 	int			 f_type;
 	u_int			 f_flag;	/* FREAD|FWRITE|O_* */
 	u_int			 f_iflags;	/* FIF_* */
-	off_t			 f_offset;
+	int			 f_offbusy;	/* f_mtx: foffset_lock held */
+	off_t			 f_offset;	/* see foffset_lock */
 	void			*f_data;	/* vnode, pipe or socket */
 	const struct fileops	*f_ops;
 	struct ucred		*f_cred;	/* opener's, held */
@@ -46,6 +47,15 @@ struct file {
 	uint64_t		 f_rbytes, f_wbytes;
 	struct sigio_ref	 f_sigio;	/* SIGIO target (fcntl F_SETOWN) */
 };
+/*
+ * foffset_lock: a read, write, getdents or lseek of a regular file or
+ * directory owns the shared offset for its whole length, so threads
+ * sharing a descriptor don't read the same bytes or lose a seek.
+ */
+off_t	foffset_lock(struct file *);
+void	foffset_unlock(struct file *, off_t);
+int	foffset_locks(struct file *);	/* does this file use it? */
+
 #define FIF_HASLOCK	0x01
 #define FIF_LARVAL	0x02	/* in the table but not yet visible */
 #define FIF_INSERTED	0x80

@@ -1,4 +1,12 @@
-/* Pipes: a 16 KiB ring per direction-less pipe object, two file ends. */
+/*
+ * Pipes: a 16 KiB ring per direction-less pipe object, two file ends.
+ *
+ * Each pipe has one sleeping lock, pp->lock, held across the whole read
+ * or write (including the copy from or to user memory, which may fault:
+ * pipe lock -> address-space lock) and released while waiting for data
+ * or room.  It also locks the klist (klist_init_rwlock), so filters run
+ * under it, and the reader/writer counts and async flags.
+ */
 #include <sys/systm.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
@@ -14,6 +22,7 @@
 #include <sys/fcntl.h>
 #include <sys/sigio.h>
 #include <sys/event.h>
+#include <sys/rwlock.h>
 #include <machine/cpu.h>
 
 #define PIPE_SIZE	16384
@@ -24,6 +33,7 @@
 #define PIPE_ASYNC_W	0x02
 
 struct pipe {
+	struct rwlock	 lock;
 	char		*buf;
 	size_t		 head, len;	/* read position, bytes queued */
 	int		 readers, writers;
@@ -52,10 +62,12 @@ pipe_setasync(struct file *fp, int on)
 	u_int bit = (fp->f_flag & FWRITE) && !(fp->f_flag & FREAD) ?
 	    PIPE_ASYNC_W : PIPE_ASYNC_R;
 
+	rw_enter_write(&pp->lock);
 	if (on)
 		pp->async |= bit;
 	else
 		pp->async &= ~bit;
+	rw_exit_write(&pp->lock);
 }
 
 static void
@@ -65,37 +77,42 @@ pipe_notify(struct pipe *pp, u_int async, struct sigio_ref *sir)
 		pgsigio(sir, SIGIO, 0);
 }
 
-static ino_t pipe_ino = 1;
+static ino_t pipe_ino = 1;		/* atomic */
 
 static int
 pipe_read(struct file *fp, struct uio *uio, int flags)
 {
 	struct pipe *pp = fp->f_data;
-	int err, got = 0;
+	int err = 0, got = 0;
 
+	rw_enter_write(&pp->lock);
 	while (pp->len == 0) {
 		if (pp->writers == 0)
-			return 0;
-		if (fp->f_flag & FNONBLOCK)
-			return EAGAIN;
-		if ((err = tsleep(pp, PCATCH, "piperd", 0)) != 0)
-			return err;
+			goto out;
+		if (fp->f_flag & FNONBLOCK) {
+			err = EAGAIN;
+			goto out;
+		}
+		if ((err = rwsleep(pp, &pp->lock, PCATCH, "piperd", 0)) != 0)
+			goto out;
 	}
 	while (uio->uio_resid > 0 && pp->len > 0) {
 		size_t n = MIN(pp->len, PIPE_SIZE - pp->head);
 		n = MIN(n, uio->uio_resid);
 		if ((err = uiomove(pp->buf + pp->head, n, uio)) != 0)
-			return err;
+			break;
 		pp->head = (pp->head + n) % PIPE_SIZE;
 		pp->len -= n;
 		got = 1;
 	}
 	if (got) {
 		wakeup(pp);
-		knote(&pp->klist, 0);
+		knote_locked(&pp->klist, 0);
 		pipe_notify(pp, PIPE_ASYNC_W, &pp->wsigio);	/* space freed */
 	}
-	return 0;
+out:
+	rw_exit_write(&pp->lock);
+	return err;
 }
 
 static int
@@ -103,36 +120,47 @@ pipe_write(struct file *fp, struct uio *uio, int flags)
 {
 	struct pipe *pp = fp->f_data;
 	size_t orig = uio->uio_resid;
-	int err;
+	int err = 0, sigpipe = 0;
 
+	rw_enter_write(&pp->lock);
 	while (uio->uio_resid > 0) {
 		if (pp->readers == 0) {
-			ptsignal(curproc, SIGPIPE, STHREAD);
-			return EPIPE;
+			sigpipe = 1;
+			err = EPIPE;
+			break;
 		}
 		size_t space = PIPE_SIZE - pp->len;
 		/* PIPE_BUF atomicity: small writes wait for room */
 		if (space == 0 || (uio->uio_resid <= PIPE_BUF &&
 		    space < uio->uio_resid)) {
-			if (fp->f_flag & FNONBLOCK)
-				return uio->uio_resid == orig ? EAGAIN : 0;
+			if (fp->f_flag & FNONBLOCK) {
+				err = uio->uio_resid == orig ? EAGAIN : 0;
+				break;
+			}
 			wakeup(pp);
-			if ((err = tsleep(pp, PCATCH, "pipewr", 0)) != 0)
-				return uio->uio_resid == orig ? err : 0;
+			if ((err = rwsleep(pp, &pp->lock, PCATCH, "pipewr",
+			    0)) != 0) {
+				if (uio->uio_resid != orig)
+					err = 0;
+				break;
+			}
 			continue;
 		}
 		size_t tail = (pp->head + pp->len) % PIPE_SIZE;
 		size_t n = MIN(space, PIPE_SIZE - tail);
 		n = MIN(n, uio->uio_resid);
 		if ((err = uiomove(pp->buf + tail, n, uio)) != 0)
-			return err;
+			break;
 		pp->len += n;
 		wakeup(pp);
-		knote(&pp->klist, 0);
+		knote_locked(&pp->klist, 0);
 	}
 	if (uio->uio_resid != orig)
 		pipe_notify(pp, PIPE_ASYNC_R, &pp->rsigio);	/* data arrived */
-	return 0;
+	rw_exit_write(&pp->lock);
+	if (sigpipe)
+		ptsignal(curproc, SIGPIPE, STHREAD);
+	return err;
 }
 
 static int
@@ -142,7 +170,7 @@ pipe_ioctl(struct file *fp, u_long cmd, void *data, struct proc *p)
 
 	switch (cmd) {
 	case FIONREAD:
-		*(int *)data = (int)pp->len;
+		*(int *)data = (int)__atomic_load_n(&pp->len, __ATOMIC_RELAXED);
 		return 0;
 	case FIONBIO:
 		return 0;
@@ -164,6 +192,7 @@ pipe_poll(struct file *fp, int events, struct proc *p)
 	struct pipe *pp = fp->f_data;
 	int rev = 0;
 
+	rw_enter_write(&pp->lock);
 	if ((events & (POLLIN | POLLRDNORM)) && (pp->len > 0 ||
 	    pp->writers == 0))
 		rev |= events & (POLLIN | POLLRDNORM);
@@ -174,6 +203,7 @@ pipe_poll(struct file *fp, int events, struct proc *p)
 		rev |= events & (POLLOUT | POLLWRNORM);
 	if (pp->readers == 0 && (fp->f_flag & FWRITE))
 		rev |= POLLERR;
+	rw_exit_write(&pp->lock);
 	return rev;
 }
 
@@ -197,22 +227,27 @@ static int
 pipe_close(struct file *fp, struct proc *p)
 {
 	struct pipe *pp = fp->f_data;
+	int last;
 
-	if (fp->f_flag & FREAD) {
+	rw_enter_write(&pp->lock);
+	if (fp->f_flag & FREAD)
 		pp->readers--;
-		sigio_free(&pp->rsigio);	/* no read end left to own it */
-	}
-	if (fp->f_flag & FWRITE) {
+	if (fp->f_flag & FWRITE)
 		pp->writers--;
-		sigio_free(&pp->wsigio);
-	}
 	wakeup(pp);
-	knote(&pp->klist, 0);		/* the other end sees EOF */
+	knote_locked(&pp->klist, 0);	/* the other end sees EOF */
 	if (fp->f_flag & FREAD && pp->writers > 0)
 		pipe_notify(pp, PIPE_ASYNC_W, &pp->wsigio);	/* POLLERR */
 	if (fp->f_flag & FWRITE && pp->readers > 0)
 		pipe_notify(pp, PIPE_ASYNC_R, &pp->rsigio);	/* EOF/HUP */
-	if (pp->readers == 0 && pp->writers == 0) {
+	last = pp->readers == 0 && pp->writers == 0;
+	rw_exit_write(&pp->lock);
+	/* sigio_free takes the process tree lock: outside the pipe's */
+	if (fp->f_flag & FREAD)
+		sigio_free(&pp->rsigio);	/* no read end left to own it */
+	if (fp->f_flag & FWRITE)
+		sigio_free(&pp->wsigio);
+	if (last) {
 		sigio_free(&pp->rsigio);
 		sigio_free(&pp->wsigio);
 		klist_free(&pp->klist);
@@ -228,7 +263,32 @@ filt_pipedetach(struct knote *kn)
 {
 	struct pipe *pp = kn->kn_fp->f_data;
 
-	klist_remove(&pp->klist, kn);
+	klist_remove(&pp->klist, kn);	/* takes pp->lock */
+}
+
+/* MP-safe filters: f_event runs under pp->lock (the klist's lock) */
+static int
+filt_pipemodify(struct kevent *kev, struct knote *kn)
+{
+	struct pipe *pp = kn->kn_fp->f_data;
+	int active;
+
+	rw_enter_write(&pp->lock);
+	active = knote_modify(kev, kn);
+	rw_exit_write(&pp->lock);
+	return active;
+}
+
+static int
+filt_pipeprocess(struct knote *kn, struct kevent *kev)
+{
+	struct pipe *pp = kn->kn_fp->f_data;
+	int active;
+
+	rw_enter_write(&pp->lock);
+	active = knote_process(kn, kev);
+	rw_exit_write(&pp->lock);
+	return active;
 }
 
 static int
@@ -259,12 +319,14 @@ filt_pipewrite(struct knote *kn, long hint)
 }
 
 static const struct filterops pipe_rfiltops = {
-	.f_flags = FILTEROP_ISFD, .f_detach = filt_pipedetach,
-	.f_event = filt_piperead,
+	.f_flags = FILTEROP_ISFD | FILTEROP_MPSAFE,
+	.f_detach = filt_pipedetach, .f_event = filt_piperead,
+	.f_modify = filt_pipemodify, .f_process = filt_pipeprocess,
 };
 static const struct filterops pipe_wfiltops = {
-	.f_flags = FILTEROP_ISFD, .f_detach = filt_pipedetach,
-	.f_event = filt_pipewrite,
+	.f_flags = FILTEROP_ISFD | FILTEROP_MPSAFE,
+	.f_detach = filt_pipedetach, .f_event = filt_pipewrite,
+	.f_modify = filt_pipemodify, .f_process = filt_pipeprocess,
 };
 
 static int
@@ -308,8 +370,9 @@ sys_pipe2(struct proc *p, uint64_t *args, register_t *retval)
 	pp = malloc(sizeof(*pp), M_DEVBUF, M_WAITOK | M_ZERO);
 	pp->buf = malloc(PIPE_SIZE, M_DEVBUF, M_WAITOK);
 	pp->readers = pp->writers = 1;
-	pp->ino = pipe_ino++;
-	klist_init(&pp->klist, NULL, NULL);	/* giant-locked */
+	pp->ino = __atomic_fetch_add(&pipe_ino, 1, __ATOMIC_RELAXED);
+	rw_init(&pp->lock, "pipe");
+	klist_init_rwlock(&pp->klist, &pp->lock);
 	sigio_init(&pp->rsigio);
 	sigio_init(&pp->wsigio);
 	vfs_timestamp(&pp->ctime);

@@ -114,18 +114,38 @@ node_free(struct tmpnode *tn)
 	free(tn, M_DEVBUF, sizeof(*tn));
 }
 
+/*
+ * The node's vnode, made on first use.  Lookups run in parallel (shared
+ * mount lock): tn_vnode is set and referenced under mnt_vmtx, and the
+ * vnode is allocated outside it (that can sleep).
+ */
 static struct vnode *
 node_vget(struct tmpnode *tn)
 {
-	if (tn->tn_vnode) {
-		vref(tn->tn_vnode);
-		return tn->tn_vnode;
+	struct mutex *m = &tn->tn_mount->mnt_vmtx;
+	struct vnode *vp, *nvp;
+
+	mtx_enter(m);
+	if ((vp = tn->tn_vnode) != NULL) {
+		vref(vp);
+		mtx_leave(m);
+		return vp;
 	}
-	tn->tn_vnode = vnalloc(tn->tn_type,
+	mtx_leave(m);
+	nvp = vnalloc(tn->tn_type,
 	    (tn->tn_type == VCHR || tn->tn_type == VBLK) ? &spec_vops :
 	    &tmpfs_vops, tn, tn->tn_mount);
-	tn->tn_vnode->v_rdev = tn->tn_rdev;
-	return tn->tn_vnode;
+	nvp->v_rdev = tn->tn_rdev;
+	mtx_enter(m);
+	if ((vp = tn->tn_vnode) != NULL) {	/* another lookup won */
+		vref(vp);
+		mtx_leave(m);
+		free(nvp, M_DEVBUF, sizeof(*nvp));
+		return vp;
+	}
+	tn->tn_vnode = nvp;
+	mtx_leave(m);
+	return nvp;
 }
 
 #define VTON(vp)	((struct tmpnode *)(vp)->v_data)
@@ -588,13 +608,22 @@ static void
 tmpfs_inactive(struct vnode *vp)
 {
 	struct tmpnode *tn = VTON(vp);
+	struct mutex *m = &vp->v_mount->mnt_vmtx;
 
-	if (tn->tn_nlink == 0) {
+	/*
+	 * A node without links is out of every directory: nothing can find
+	 * it again, so it needs no file system lock to go.
+	 */
+	mtx_enter(m);
+	if (tn->tn_nlink == 0 && vp->v_usecount == 0 && vp->v_holdcnt == 1) {
 		tn->tn_vnode = NULL;
+		mtx_leave(m);
 		node_free(tn);
 		free(vp, M_DEVBUF, sizeof(*vp));
+		return;
 	}
-	/* otherwise keep the vnode cached with the node */
+	vp->v_holdcnt--;	/* otherwise the vnode stays with the node */
+	mtx_leave(m);
 }
 
 static const struct vops tmpfs_vops = {
@@ -643,6 +672,7 @@ tmpfs_mount(const char *from, mode_t rootmode)
 	struct mount *mp = malloc(sizeof(*mp), M_DEVBUF, M_WAITOK | M_ZERO);
 	struct tmpmount *tm = malloc(sizeof(*tm), M_DEVBUF, M_WAITOK | M_ZERO);
 
+	mount_init(mp);
 	tm->tm_nextino = 2;
 	tm->tm_dev = tmpfs_nextdev++;
 	mp->mnt_data = tm;
