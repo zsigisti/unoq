@@ -252,6 +252,41 @@ stays armed into Linux (`bench-init` now loads `qcom-wdt`, which keeps petting i
 static musl crux pinned itself to one core after its single-thread tests (fixed in crux:
 musl's `sysconf(_SC_NPROCESSORS_ONLN)` follows the affinity mask).
 
+## Without the giant lock (branch `nogiant`, 2026-12-21)
+
+Same board and evening, `crux unoq --peer` twice each: master `be1234b` against `nogiant`
+`2f5518e`. The Linux column is the 2026-12-20 run above (not repeated).
+
+| Measurement | master | nogiant | Linux |
+|---|---|---|---|
+| 4 processes: getppid ops/s | 4.98 M | 7.40 M (1.49×) | 4.63-4.67 M |
+| 4 processes: mmap + munmap ops/s | 307-312 k | 1013-1033 k (3.3×) | 337-338 k |
+| 4 processes: fork + wait ops/s | 1140-1179 | 3012-3288 (2.7×) | 9887-9912 |
+| 4 threads: 1 MiB anon fault rounds/s | 1370-1400 | 4036-4172 (3.0×) | 2042-2069 |
+| 4 processes: 1 MiB anon fault rounds/s | 8038-8298 | 8355-8583 | 2708-2720 |
+| syscall (getppid) | 289 ns | 221-222 ns | 333-352 ns |
+| file create + 4K + unlink, p50 | 70-88 us, growing | 38.5-39.3 us, flat | not comparable |
+| wake lateness under 8 hogs, max | 481-504 us | 4.4-4.8 us | not recorded here |
+| fork + wait (crux) | 764-802 us | 764-776 us | 239-244 us |
+| page fault, file, cached | 2.19-2.21 us | 2.36 us (7% slower) | 0.79 us |
+| cached 64 KiB reads | 2385 MB/s | 2140-2154 MB/s (10% slower) | 1890 MB/s |
+| raw seq read | 160-236 MB/s | 158-191 MB/s | 245 MB/s |
+| raw seq read, 64 KiB requests | 155 MB/s | 179-181 MB/s | 130 MB/s |
+| TCP board → host | 37.5-38.1 MiB/s | 37.9 (one run 24.3) | 42.8-43.5 MiB/s |
+
+Raw sequential reads were 248 MB/s on 2026-12-20; master is down too, so it is not this
+branch, but the cause is not known. The 24.3 MiB/s TCP run is one of eight on this branch
+(the rest 37.4-39.0), also unexplained.
+
+The benchmark found three bugs, all fixed on the branch:
+- `wait4` stalled 1 s when several children died together (since nogiant step 2): the
+  reaper missed the wakeup. `tsleep_unless()`; `tests/wait/reaptest`. It showed up as a
+  nice-10 share of 38-58%.
+- create + unlink got slower with every cycle until reboot (master too): discarded buffers
+  stayed in the cache's hash and tree. `tests/fs/churntest`.
+- the FFS fragment search began at block 0 of the group; it now starts at `cg_frotor`
+  (65 → 32 us per cycle in churntest).
+
 ## Beating Linux everywhere: what has to change
 
 Every row where Linux is ahead, the change that closes it, and roughly how big it is.
@@ -264,9 +299,9 @@ Ordered by gap size per unit of work.
 | File faults (remaining 3×) | **Map buffer pages into processes** instead of copying them: buffer data is now page-aligned whole pages, so a read-only file fault can map the buffer's page directly (refcounted, so evicting the buffer doesn't free a mapped page). This is Linux's page cache in miniature | medium |
 | fork + wait 3× (crux) | **Skip clean file pages at fork**: the child faults text and read-only data back in from the cache instead of fork copying every PTE (Linux does this for shared file mappings). Written and merged, but **off** (`fork_skip_clean = 0`): with 2.2 us file faults the child's text faults cost more than the skipped PTEs (board: fork + wait 752 → 912 us, fork + exec 1036 → 1187 us with it on). Turn on after the row above | small, waits on page mapping |
 | Anonymous fault 2.5×, fork 256 MiB 16×, STREAM 1.12× | **Large pages for anonymous memory**: 2 MiB block mappings for big aligned regions (one entry to copy at fork, one fault per 2 MiB, fewer TLB misses), split on partial munmap/mprotect, COW and swap-out. A cheaper first step: anonymous fault-around (zero and map 16 pages per fault) for most of the fault gap | large (first step small) |
-| 4 threads faulting 1.5× (0.41× scaling) | **Faults take the address-space lock shared**: `vm_lock` becomes a reader/writer lock (faults read, map changes write) with a lock per page-table page for PTE updates | medium |
-| fork 8× and mmap 1.1× on 4 CPUs | **fork, mmap and munmap off the giant lock**: they need only the address-space lock and the process table lock | medium |
-| getppid scaling (2.86× vs 3.97×) | **Giant-free system call entry** for calls marked MP-safe | small |
+| ~~4 threads faulting 1.5×~~ **done on `nogiant`** | **Faults take the address-space lock shared**: `vm_lock` becomes a reader/writer lock (faults read, map changes write) with a lock per page-table page for PTE updates | medium |
+| fork 8× (3× on `nogiant`); ~~mmap 1.1×~~ **done** | **fork, mmap and munmap off the giant lock**: they need only the address-space lock and the process table lock | medium |
+| getppid scaling (2.86× vs 3.97×; 3.8× on `nogiant`) | **Giant-free system call entry** for calls marked MP-safe | small |
 | TCP board → host 1.11× | NCM transmit: more datagrams per transfer block, fewer interrupts | small |
 | nice 10 share (17% vs 10%) | The weights already are Linux's table; nice + BORE burst score is clamped at 19, so a nice-10 CPU hog with a burst penalty hits the floor and its distance to nice 0 shrinks. Extend the weights past 19 instead of clamping | small |
 
