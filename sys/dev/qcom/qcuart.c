@@ -189,14 +189,16 @@ qcuart_param(struct tty *tp, struct termios *t)
 
 /* ---- transmit ---- */
 
-/* Start a transmit command with what t_outq holds; giant lock held. */
+/* Start a transmit command with what t_outq holds; t_lock held. */
 static void
 qcuart_txfill(struct qcuart_softc *sc)
 {
 	struct tty *tp = &sc->sc_tty;
 	int n, c;
 
-	if (sc->sc_txbusy || (tp->t_state & TS_STOPPED))
+	KASSERT(srw_held_excl(&tp->t_lock));
+	if (__atomic_load_n(&sc->sc_txbusy, __ATOMIC_ACQUIRE) ||
+	    (tp->t_state & TS_STOPPED))
 		return;
 	n = ttyq_len(&tp->t_outq);
 	if (n == 0)
@@ -215,7 +217,11 @@ qcuart_txfill(struct qcuart_softc *sc)
 static void
 qcuart_txtask(void *arg)
 {
-	qcuart_txfill(arg);
+	struct qcuart_softc *sc = arg;
+
+	srw_enter(&sc->sc_tty.t_lock);
+	qcuart_txfill(sc);
+	srw_exit(&sc->sc_tty.t_lock);
 }
 
 static void
@@ -258,7 +264,7 @@ qcuart_intr(void *arg, struct trapframe *tf)
 	wr(sc, GENI_S_IRQ_CLEAR, s_stat);
 	m_stat &= rd(sc, GENI_M_IRQ_EN);
 	if (m_stat & GENI_M_IRQ_CMD_DONE) {
-		sc->sc_txbusy = 0;
+		__atomic_store_n(&sc->sc_txbusy, 0, __ATOMIC_RELEASE);
 		task_add(systq, &sc->sc_txtask);
 	}
 	if ((m_stat & GENI_M_IRQ_SEC_IRQ) ||
@@ -341,8 +347,7 @@ qcuart_write(dev_t dev, struct uio *uio, int ioflag)
 
 	if (sc == NULL)
 		return ENXIO;
-	err = ttwrite(&sc->sc_tty, uio, ioflag);
-	qcuart_txfill(sc);
+	err = ttwrite(&sc->sc_tty, uio, ioflag);	/* starts tx via t_start */
 	return err;
 }
 

@@ -15,6 +15,7 @@
  */
 #include <sys/systm.h>
 #include <sys/device.h>
+#include <sys/mutex.h>
 #include <machine/cpufunc.h>
 #include <machine/pmap.h>
 #include <dev/ofw/fdt.h>
@@ -92,6 +93,9 @@ wait_done(int r, uint32_t statoff)
 	return ETIMEDOUT;
 }
 
+/* one transfer at a time: command, status poll and data registers */
+static struct mutex spmi_mtx = MUTEX_INITIALIZER(IPL_HIGH);
+
 /* Extended register read, 1..8 bytes, from PMIC slave sid. */
 int
 spmi_read(uint8_t sid, uint16_t addr, void *buf, size_t len)
@@ -106,17 +110,19 @@ spmi_read(uint8_t sid, uint16_t addr, void *buf, size_t len)
 	if ((err = apid_of(sid, addr, &apid)) != 0)
 		return err;
 	base = sp.obsv_ee_stride * sp.ee + sp.obsv_apid_stride * apid;
+	mtx_enter(&spmi_mtx);
 	wr(R_OBSRVR, base + SPMI_COMMAND,
 	    OP_EXT_READL | CMD_ADDR(addr) | CMD_LEN(len - 1));
-	if ((err = wait_done(R_OBSRVR, base + SPMI_STATUS)) != 0)
-		return err;
-	v = rd(R_OBSRVR, base + SPMI_RDATA0);
-	memcpy(b, &v, MIN(len, 4));
-	if (len > 4) {
-		v = rd(R_OBSRVR, base + SPMI_RDATA1);
-		memcpy(b + 4, &v, len - 4);
+	if ((err = wait_done(R_OBSRVR, base + SPMI_STATUS)) == 0) {
+		v = rd(R_OBSRVR, base + SPMI_RDATA0);
+		memcpy(b, &v, MIN(len, 4));
+		if (len > 4) {
+			v = rd(R_OBSRVR, base + SPMI_RDATA1);
+			memcpy(b + 4, &v, len - 4);
+		}
 	}
-	return 0;
+	mtx_leave(&spmi_mtx);
+	return err;
 }
 
 /* Extended register write, 1..8 bytes; only peripherals we own. */
@@ -135,6 +141,7 @@ spmi_write(uint8_t sid, uint16_t addr, const void *buf, size_t len)
 	if (sp.write_ee[apid] != sp.ee)
 		return EPERM;
 	base = sp.chan_stride * apid;
+	mtx_enter(&spmi_mtx);
 	memcpy(&v, b, MIN(len, 4));
 	wr(R_CHNLS, base + SPMI_WDATA0, v);
 	if (len > 4) {
@@ -144,7 +151,9 @@ spmi_write(uint8_t sid, uint16_t addr, const void *buf, size_t len)
 	}
 	wr(R_CHNLS, base + SPMI_COMMAND,
 	    OP_EXT_WRITEL | CMD_ADDR(addr) | CMD_LEN(len - 1));
-	return wait_done(R_CHNLS, base + SPMI_STATUS);
+	err = wait_done(R_CHNLS, base + SPMI_STATUS);
+	mtx_leave(&spmi_mtx);
+	return err;
 }
 
 /* ---------------- PMIC RTC ---------------- */
