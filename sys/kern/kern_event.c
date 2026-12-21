@@ -48,8 +48,6 @@
 #include <sys/socket.h>	/* unoq: socklen_t for syscallargs.h */
 #include <sys/syscallargs.h>
 
-/* unoq: OpenBSD's fd_getfile() returns a reference (FRELE drops it) */
-#define fd_getfile(fdp, fd)	fd_getfile_ref((fdp), (fd))
 #include <sys/time.h>
 #include <sys/timeout.h>
 #include <sys/vnode.h>
@@ -248,9 +246,13 @@ KQRELE(struct kqueue *kq)
 		return;
 
 	fdp = kq->kq_fdp;
-	/* unoq: the giant lock serialises the descriptor table (no fd_lock) */
-	(void)fdp;
-	LIST_REMOVE(kq, kq_next);
+	if (rw_status(&fdp->fd_lock) == RW_WRITE) {
+		LIST_REMOVE(kq, kq_next);	/* fdfree/fdclose hold it */
+	} else {
+		fdplock(fdp);
+		LIST_REMOVE(kq, kq_next);
+		fdpunlock(fdp);
+	}
 
 	KASSERT(TAILQ_EMPTY(&kq->kq_head));
 	KASSERT(kq->kq_nknotes == 0);
@@ -2220,15 +2222,20 @@ knote_remove(struct proc *p, struct kqueue *kq, struct knlist **plist, int idx,
 void
 knote_fdclose(struct proc *p, int fd)
 {
-	struct filedesc *fdp = p->p_p->ps_fd;
+	knote_fdclose_table(p->p_p->ps_fd, p, fd);
+}
+
+/* the same for a table that need not be p's (tty revoke); fdplock held */
+void
+knote_fdclose_table(struct filedesc *fdp, struct proc *p, int fd)
+{
 	struct kqueue *kq;
 
 	/*
 	 * fdplock can be ignored if the file descriptor table is being freed
 	 * because no other thread can access the fdp.
 	 */
-	/* unoq: the giant lock serialises the descriptor table */
-
+	fdpassertlocked(fdp);
 	LIST_FOREACH(kq, &fdp->fd_kqlist, kq_next) {
 		mtx_enter(&kq->kq_lock);
 		if (fd < kq->kq_knlistsize)

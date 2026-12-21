@@ -84,3 +84,18 @@ hour of mixed load, `fsck` of root and /home.
   ipc tests, smpstress, fork storm, job control, ktrace/kdump,
   filemaptest: all pass, no witness reports.  thrtest's `smp` case fails
   2 runs in 15 on master and on this branch alike (QEMU vCPU parallelism).
+- **Step 3, files**: `f_count` atomic; `fd_getfile()` always returns a
+  held file (FRELE).  Per table: `fd_lock` (OpenBSD's fdplock, a sleeping
+  rwlock) for changes, `fd_fplock` (spin) for lookups; the last frele
+  happens outside both (KQRELE checks whether fdplock is already ours).
+  open() reserves a larval slot first.  `fd_refs` holds a table for
+  KERN_FILE/ttyrevoke walks; exit closes as the owner, unlinks the table
+  under `ps_mtx`, then drops it.  `filelist_mtx` for filehead; flock
+  table under `flock_mtx`, POSIX record locks under `advlock_rwl`
+  (rwsleep for F_SETLKW).  `f_flag` changes via `file_setflags` (f_mtx).
+  Still open: `f_offset` updates are not atomic against a concurrent
+  read on the same description (step 4, with the vnode lock).
+  QEMU, witness: smpstress `fds`/`tforkfd` (new: threads racing
+  open/dup2/close on one table, forking meanwhile), flocktest 23/23,
+  fcntltest 21/21, kqtest, sigiotest, pttest, ipc, smpstress, filemaptest:
+  pass, no witness reports.

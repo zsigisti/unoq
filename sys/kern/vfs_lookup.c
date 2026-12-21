@@ -81,12 +81,13 @@ namei(struct nameidata *ndp)
 		struct file *fp = fd_getfile(p->p_fd, ndp->ni_dirfd);
 		if (fp == NULL)
 			return EBADF;
-		if (fp->f_type != DTYPE_VNODE)
+		dp = fp->f_type == DTYPE_VNODE ? fp->f_data : NULL;
+		if (dp == NULL || dp->v_type != VDIR) {
+			FRELE(fp, p);
 			return ENOTDIR;
-		dp = fp->f_data;
-		if (dp->v_type != VDIR)
-			return ENOTDIR;
+		}
 		vref(dp);
+		FRELE(fp, p);
 	}
 	cp = ndp->ni_buf;
 

@@ -49,14 +49,11 @@ sys_break(SYSARGS)
 int
 sys_closefrom(SYSARGS)
 {
-	struct filedesc *fdp = p->p_fd;
 	int fd = (int)args[0];
 
 	if (fd < 0)
 		return EBADF;
-	/* close from the top down: fd_lastfile only ever shrinks */
-	while (fdp->fd_lastfile >= fd)
-		fdclose(p, fdp->fd_lastfile);
+	fdcloseabove(p, fd);
 	return 0;
 }
 
@@ -164,19 +161,21 @@ sys_mquery(SYSARGS)
 	} else {
 		struct file *fp = fd_getfile(p->p_fd, fd);
 		struct vnode *vp;
+		int err = 0;
 
 		if (fp == NULL)
 			return EBADF;
-		if (fp->f_type != DTYPE_VNODE)
-			return ENODEV;
-		vp = fp->f_data;
-		if (vp->v_type != VREG)
-			return ENODEV;
-		if (!(fp->f_flag & FREAD))
-			return EACCES;
-		if ((flags & MAP_SHARED) && (prot & PROT_WRITE) &&
+		vp = fp->f_type == DTYPE_VNODE ? fp->f_data : NULL;
+		if (vp == NULL || vp->v_type != VREG)
+			err = ENODEV;
+		else if (!(fp->f_flag & FREAD))
+			err = EACCES;
+		else if ((flags & MAP_SHARED) && (prot & PROT_WRITE) &&
 		    !(fp->f_flag & FWRITE))
-			return EACCES;
+			err = EACCES;
+		FRELE(fp, p);
+		if (err)
+			return err;
 	}
 	return mquery_space(p->p_vmspace, addr, len,
 	    (flags & MAP_FIXED) != 0);
@@ -261,6 +260,7 @@ sys_fpathconf(SYSARGS)
 
 	if (fp == NULL)
 		return EBADF;
+	FRELE(fp, p);	/* only its existence matters */
 	if ((err = pathconf_value((int)args[1], &val)) != 0)
 		return err;
 	retval[0] = val;

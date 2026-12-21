@@ -103,8 +103,13 @@ process_teardown(struct proc *p)
 	semexit(p);		/* wave1-ipc: SysV SEM_UNDO */
 	ktrcleartrace(pr);	/* drop the trace file */
 	if (pr->ps_fd) {
-		fdfree(pr->ps_fd, p);
+		struct filedesc *fdp = pr->ps_fd;
+
+		fdfree(fdp, p);		/* closes everything, as us */
+		mtx_enter(&pr->ps_mtx);	/* KERN_FILE takes refs under it */
 		pr->ps_fd = p->p_fd = NULL;
+		mtx_leave(&pr->ps_mtx);
+		fdrele(fdp);
 	}
 	if (pr->ps_cwd)
 		vrele(pr->ps_cwd);

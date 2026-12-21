@@ -4,14 +4,16 @@
  * f_data (the vnode, pipe or socket), which two independent opens of
  * the same file share; f_data == NULL falls back to the file itself.
  *
- * The giant lock serialises the table; tsleep drops it while a
- * blocking flock waits, and every release path wakes the waiters.
+ * flock_mtx covers the table; a blocking flock sleeps with it as the
+ * interlock, and every release path wakes the waiters.  Entries are
+ * allocated and freed outside it.
  */
 #include <sys/systm.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
 #include <sys/file.h>
 #include <sys/fcntl.h>
+#include <sys/mutex.h>
 
 struct flockent {
 	struct file		*fp;
@@ -21,6 +23,7 @@ struct flockent {
 };
 
 static LIST_HEAD(, flockent) flockhead = LIST_HEAD_INITIALIZER(flockhead);
+static struct mutex flock_mtx = MUTEX_INITIALIZER_FLAGS(IPL_HIGH, "flock", 0);
 static int flock_waitchan;
 
 static void *
@@ -35,6 +38,7 @@ flock_conflict(void *key, struct file *fp, int type)
 {
 	struct flockent *e;
 
+	MUTEX_ASSERT_LOCKED(&flock_mtx);
 	LIST_FOREACH(e, &flockhead, link)
 		if (e->key == key && e->fp != fp &&
 		    (e->type == LOCK_EX || type == LOCK_EX))
@@ -42,38 +46,51 @@ flock_conflict(void *key, struct file *fp, int type)
 	return 0;
 }
 
-static int
+/* fp's entry out of the table (flock_mtx held); the caller frees it */
+static struct flockent *
 flock_drop(struct file *fp)
 {
 	struct flockent *e;
 
+	MUTEX_ASSERT_LOCKED(&flock_mtx);
 	LIST_FOREACH(e, &flockhead, link)
 		if (e->fp == fp) {
 			LIST_REMOVE(e, link);
-			free(e, M_TEMP, sizeof(*e));
-			return 1;
+			return e;
 		}
-	return 0;
+	return NULL;
+}
+
+static void
+flock_unlock(struct file *fp)
+{
+	struct flockent *e;
+
+	mtx_enter(&flock_mtx);
+	e = flock_drop(fp);
+	mtx_leave(&flock_mtx);
+	if (e != NULL) {
+		free(e, M_TEMP, sizeof(*e));
+		wakeup(&flock_waitchan);
+	}
 }
 
 /* last reference gone (frele): the description's lock dies with it */
 void
 flock_forget(struct file *fp)
 {
-	if (flock_drop(fp))
-		wakeup(&flock_waitchan);
+	flock_unlock(fp);
 }
 
 int
 flock_lock(struct file *fp, int op)
 {
-	struct flockent *e;
+	struct flockent *e, *old;
 	void *key;
 	int type, err = 0;
 
 	if (op & LOCK_UN) {
-		if (flock_drop(fp))
-			wakeup(&flock_waitchan);
+		flock_unlock(fp);
 		return 0;
 	}
 	if (op & LOCK_EX)
@@ -86,21 +103,27 @@ flock_lock(struct file *fp, int op)
 		return EINVAL;
 
 	key = flock_key(fp);
-	for (;;) {
-		if (!flock_conflict(key, fp, type))
-			break;
-		if (op & LOCK_NB)
-			return EWOULDBLOCK;
-		if ((err = tsleep(&flock_waitchan, PWAIT | PCATCH,
-		    "flock", 0)) != 0)
-			return err;
-	}
-
-	flock_drop(fp);
 	e = malloc(sizeof(*e), M_TEMP, M_WAITOK);
 	e->fp = fp;
 	e->key = key;
 	e->type = type;
+	mtx_enter(&flock_mtx);
+	while (flock_conflict(key, fp, type)) {
+		if (op & LOCK_NB)
+			err = EWOULDBLOCK;
+		else
+			err = msleep(&flock_waitchan, &flock_mtx,
+			    PWAIT | PCATCH, "flock", 0);
+		if (err) {
+			mtx_leave(&flock_mtx);
+			free(e, M_TEMP, sizeof(*e));
+			return err;
+		}
+	}
+	old = flock_drop(fp);
 	LIST_INSERT_HEAD(&flockhead, e, link);
+	mtx_leave(&flock_mtx);
+	if (old != NULL)
+		free(old, M_TEMP, sizeof(*old));
 	return 0;
 }

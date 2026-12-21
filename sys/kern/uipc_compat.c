@@ -904,13 +904,17 @@ fill_file(struct kinfo_file *kf, struct file *fp, struct filedesc *fdp,
 	}
 	if (owner != NULL) {
 		kf->p_pid = owner->ps_pid;
+		mtx_enter(&owner->ps_mtx);	/* setuid replaces ps_ucred */
 		kf->p_uid = owner->ps_ucred->cr_uid;
 		kf->p_gid = owner->ps_ucred->cr_gid;
-		kf->p_tid = -1;
 		strlcpy(kf->p_comm, owner->ps_comm, sizeof(kf->p_comm));
+		mtx_leave(&owner->ps_mtx);
+		kf->p_tid = -1;
 	}
-	if (fdp != NULL && fd >= 0)
-		kf->fd_ofileflags = fdp->fd_ofileflags[fd];
+	if (fdp != NULL && fd >= 0) {
+		int fl = fd_getflags(fdp, fd);
+		kf->fd_ofileflags = fl < 0 ? 0 : fl;
+	}
 }
 
 int
@@ -952,43 +956,81 @@ sysctl_file(int *name, u_int namelen, char *where, size_t *sizep,
 	needed += elem_size;						\
 } while (0)
 
+	/*
+	 * Files and processes are collected and held under their locks,
+	 * then filled in and copied out one by one without them (copyout
+	 * sleeps; things come and go meanwhile).
+	 */
 	switch (op) {
-	case KERN_FILE_BYFILE:
+	case KERN_FILE_BYFILE: {
+		int nmax = maxfiles, n = 0;
+		struct file **fps = mallocarray(nmax, sizeof(*fps), M_TEMP,
+		    M_WAITOK);
+
+		mtx_enter(&filelist_mtx);
 		LIST_FOREACH(fp, &filehead, f_list) {
+			if (n == nmax)
+				break;
 			if (fp->f_iflags & FIF_LARVAL)
 				continue;
 			if (arg != 0 && fp->f_type != arg)
 				continue;
-			FILLIT(fp, NULL, -1, NULL);
-			if (error)
-				break;
+			if (fhold_live(fp))
+				fps[n++] = fp;
 		}
+		mtx_leave(&filelist_mtx);
+		for (int i = 0; i < n; i++) {
+			if (!error)
+				FILLIT(fps[i], NULL, -1, NULL);
+			FRELE(fps[i], p);
+		}
+		free(fps, M_TEMP, nmax * sizeof(*fps));
 		break;
+	}
 	case KERN_FILE_BYPID:
-	case KERN_FILE_BYUID:
-		LIST_FOREACH(q, &allprocess, ps_list) {
-			struct filedesc *fdp = q->ps_fd;
+	case KERN_FILE_BYUID: {
+		int nmax = 1024, n = 0;
+		struct process **prs = mallocarray(nmax, sizeof(*prs), M_TEMP,
+		    M_WAITOK);
+		struct filedesc **fdps = mallocarray(nmax, sizeof(*fdps),
+		    M_TEMP, M_WAITOK);
 
-			if (fdp == NULL ||
-			    (q->ps_flags & (PS_SYSTEM | PS_EXITING | PS_ZOMBIE)))
+		PROCTREE_LOCK();
+		LIST_FOREACH(q, &allprocess, ps_list) {
+			if (n == nmax)
+				break;
+			if (q->ps_flags & (PS_SYSTEM | PS_EXITING | PS_ZOMBIE))
 				continue;
 			if (op == KERN_FILE_BYPID && arg >= 0 &&
 			    q->ps_pid != arg)
 				continue;
-			if (op == KERN_FILE_BYUID && arg >= 0 &&
-			    q->ps_ucred->cr_uid != (uid_t)arg)
-				continue;
-			for (int i = 0; i <= fdp->fd_lastfile; i++) {
+			mtx_enter(&q->ps_mtx);
+			if (q->ps_fd != NULL && (op != KERN_FILE_BYUID ||
+			    arg < 0 || q->ps_ucred->cr_uid == (uid_t)arg)) {
+				fdhold(q->ps_fd);
+				fdps[n] = q->ps_fd;
+				process_hold(q);
+				prs[n++] = q;
+			}
+			mtx_leave(&q->ps_mtx);
+		}
+		PROCTREE_UNLOCK();
+		for (int j = 0; j < n; j++) {
+			struct filedesc *fdp = fdps[j];
+
+			for (int i = 0; !error && i <= fdp->fd_lastfile; i++) {
 				if ((fp = fd_getfile(fdp, i)) == NULL)
 					continue;
-				FILLIT(fp, fdp, i, q);
-				if (error)
-					break;
+				FILLIT(fp, fdp, i, prs[j]);
+				FRELE(fp, p);
 			}
-			if (error)
-				break;
+			fdrele(fdp);
+			process_rele(prs[j]);
 		}
+		free(prs, M_TEMP, nmax * sizeof(*prs));
+		free(fdps, M_TEMP, nmax * sizeof(*fdps));
 		break;
+	}
 	default:
 		error = EINVAL;
 	}

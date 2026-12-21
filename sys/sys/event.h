@@ -308,6 +308,8 @@ extern void	kqpoll_exit(void);
 extern void	knote(struct klist *list, long hint);
 extern void	knote_locked(struct klist *list, long hint);
 extern void	knote_fdclose(struct proc *p, int fd);
+struct filedesc;
+extern void	knote_fdclose_table(struct filedesc *, struct proc *, int);
 extern void	knote_processexit(struct process *);
 extern void	knote_processfork(struct process *, pid_t);
 extern void	knote_assign(const struct kevent *, struct knote *);

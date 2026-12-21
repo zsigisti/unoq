@@ -18,6 +18,7 @@ sys_mmap(SYSARGS)
 	int prot = (int)args[2], flags = (int)args[3], fd = (int)args[4];
 	off_t pos = (off_t)args[5];
 	struct vnode *vp = NULL;
+	struct file *fp = NULL;	/* held until the mapping holds vp */
 	off_t filesz = 0;
 	int me = 0, err;
 	vaddr_t pageoff;
@@ -45,22 +46,24 @@ sys_mmap(SYSARGS)
 		if (flags & MAP_SHARED)
 			me |= ME_SHARED;
 	} else {
-		struct file *fp = fd_getfile(p->p_fd, fd);
 		struct vattr va;
-		if (fp == NULL)
+		if ((fp = fd_getfile(p->p_fd, fd)) == NULL)
 			return EBADF;
-		if (fp->f_type != DTYPE_VNODE)
-			return ENODEV;
-		vp = fp->f_data;
-		if (vp->v_type != VREG)
-			return ENODEV;
-		if (!(fp->f_flag & FREAD))
-			return EACCES;
-		if ((flags & MAP_SHARED) && (prot & PROT_WRITE) &&
+		err = 0;
+		vp = fp->f_type == DTYPE_VNODE ? fp->f_data : NULL;
+		if (vp == NULL || vp->v_type != VREG)
+			err = ENODEV;
+		else if (!(fp->f_flag & FREAD))
+			err = EACCES;
+		else if ((flags & MAP_SHARED) && (prot & PROT_WRITE) &&
 		    !(fp->f_flag & FWRITE))
-			return EACCES;
-		if ((err = VOP(vp, getattr)(vp, &va)) != 0)
+			err = EACCES;
+		else
+			err = VOP(vp, getattr)(vp, &va);
+		if (err) {
+			FRELE(fp, p);
 			return err;
+		}
 		filesz = va.va_size > pos ? va.va_size - pos : 0;
 		if ((off_t)len < filesz)
 			filesz = len;
@@ -73,9 +76,12 @@ sys_mmap(SYSARGS)
 		me |= ME_STACK;
 	if ((flags & MAP_FIXED) && (flags & __MAP_NOREPLACE) &&
 	    !uvm_range_free(p->p_vmspace, addr, addr + round_page(len)))
-		return EEXIST;
-	err = uvm_map(p->p_vmspace, &addr, len, prot, me, vp, pos, filesz,
-	    (flags & MAP_FIXED) != 0);
+		err = EEXIST;
+	else
+		err = uvm_map(p->p_vmspace, &addr, len, prot, me, vp, pos,
+		    filesz, (flags & MAP_FIXED) != 0);
+	if (fp != NULL)
+		FRELE(fp, p);
 	if (err)
 		return err;
 	retval[0] = addr + pageoff;

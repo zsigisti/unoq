@@ -9,9 +9,10 @@
  * does that on every real close.  Record locks are a separate
  * namespace from flock(2): the two never conflict.
  *
- * The giant lock serialises the per-vnode lists.  A blocking F_SETLKW
- * drops it in tsleep() on advlock_waitchan; every grant, unlock and
- * revoke wakes all waiters to re-check.  There is deliberately no
+ * advlock_rwl (a sleeping lock: entries are allocated under it) covers
+ * every vnode's list.  A blocking F_SETLKW sleeps on advlock_waitchan
+ * with it as the interlock; every grant, unlock and revoke wakes all
+ * waiters to re-check.  There is deliberately no
  * deadlock detection: two processes can sleep on each other's ranges
  * until a signal interrupts the wait (PCATCH returns EINTR).  Lock
  * ordering across vnodes is not tracked either.
@@ -23,6 +24,7 @@
 #include <sys/vnode.h>
 #include <sys/fcntl.h>
 #include <sys/limits.h>
+#include <sys/rwlock.h>
 #include <machine/cpu.h>
 
 #define OFFMAX	((off_t)0x7fffffffffffffffLL)
@@ -35,6 +37,7 @@ struct posixlock {
 };
 
 static int advlock_waitchan;
+static struct rwlock advlock_rwl = RWLOCK_INITIALIZER("advlock");
 
 static int
 plock_overlap(off_t s1, off_t e1, off_t s2, off_t e2)
@@ -179,8 +182,16 @@ plock_revoke(struct vnode *vp, struct process *owner)
 void
 file_locks_revoke(struct file *fp, struct proc *p)
 {
-	if (fp->f_type == DTYPE_VNODE && p != NULL)
-		plock_revoke((struct vnode *)fp->f_data, p->p_p);
+	struct vnode *vp;
+
+	if (fp->f_type != DTYPE_VNODE || p == NULL)
+		return;
+	vp = fp->f_data;
+	if (LIST_EMPTY(&vp->v_advlocks))	/* the common case, no lock */
+		return;
+	rw_enter_write(&advlock_rwl);
+	plock_revoke(vp, p->p_p);
+	rw_exit_write(&advlock_rwl);
 }
 
 static int
@@ -237,8 +248,10 @@ posixlock_advlock(struct proc *p, struct file *fp, int cmd, struct flock *fl)
 		return err;
 
 	if (fl->l_type == F_UNLCK) {
+		rw_enter_write(&advlock_rwl);
 		plock_subtract(vp, owner, s, e);
 		plock_coalesce(vp);
+		rw_exit_write(&advlock_rwl);
 		wakeup(&advlock_waitchan);
 		return 0;
 	}
@@ -248,17 +261,23 @@ posixlock_advlock(struct proc *p, struct file *fp, int cmd, struct flock *fl)
 	    (fl->l_type == F_RDLCK && !(fp->f_flag & FREAD)))
 		return EBADF;
 
+	rw_enter_write(&advlock_rwl);
 	for (;;) {
 		conflict = plock_find(vp, owner, s, e, fl->l_type);
 		if (conflict == NULL)
 			break;
 		if (cmd == F_SETLK)
-			return EAGAIN;
-		if ((err = tsleep(&advlock_waitchan, PWAIT | PCATCH,
-		    "plock", 0)) != 0)
+			err = EAGAIN;
+		else
+			err = rwsleep(&advlock_waitchan, &advlock_rwl,
+			    PWAIT | PCATCH, "plock", 0);
+		if (err) {
+			rw_exit_write(&advlock_rwl);
 			return err;
+		}
 	}
 	plock_grant(vp, owner, s, e, fl->l_type);
+	rw_exit_write(&advlock_rwl);
 	return 0;
 }
 
@@ -278,6 +297,7 @@ posixlock_getlk(struct proc *p, struct file *fp, struct flock *fl)
 		return err;
 
 	fl->l_type = F_UNLCK;
+	rw_enter_read(&advlock_rwl);
 	LIST_FOREACH(l, &vp->v_advlocks, pl_link) {
 		if (plock_conflicts(l, p->p_p, s, e, qtype)) {
 			fl->l_type = l->pl_type;
@@ -289,5 +309,6 @@ posixlock_getlk(struct proc *p, struct file *fp, struct flock *fl)
 			break;
 		}
 	}
+	rw_exit_read(&advlock_rwl);
 	return 0;
 }

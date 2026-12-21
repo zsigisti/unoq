@@ -420,7 +420,9 @@ linux_fstat(SYSARGS)
 
 	if (fp == NULL)
 		return EBADF;
-	if ((err = fp->f_ops->fo_stat(fp, &sb, p)) != 0)
+	err = fp->f_ops->fo_stat(fp, &sb, p);
+	FRELE(fp, p);
+	if (err)
 		return err;
 	linux_stat_pack(&sb, &ls);
 	return copyout(&ls, (void *)args[1], sizeof(ls));
@@ -439,10 +441,27 @@ struct linux_dirent64 {
 
 #define LINUX_DIRENT64_RECLEN(namlen)	(((19 + (namlen) + 1) + 7) & ~7)
 
+static int getdents64_file(struct proc *, struct file *, uint64_t *,
+    register_t *);
+
 int
 linux_getdents64(SYSARGS)
 {
 	struct file *fp = fd_getfile(p->p_fd, (int)args[0]);
+	int err;
+
+	if (fp == NULL)
+		return EBADF;
+	err = getdents64_file(p, fp, args, retval);
+	FRELE(fp, p);
+	return err;
+}
+
+/* the file is held */
+static int
+getdents64_file(struct proc *p, struct file *fp, uint64_t *args,
+    register_t *retval)
+{
 	struct vnode *vp;
 	size_t len = (size_t)args[2];
 	size_t ksize, outlen = 0, resid;
@@ -451,8 +470,6 @@ linux_getdents64(SYSARGS)
 	struct uio uio;
 	int eof = 0, err;
 
-	if (fp == NULL)
-		return EBADF;
 	if (fp->f_type != DTYPE_VNODE)
 		return ENOTDIR;
 	vp = fp->f_data;

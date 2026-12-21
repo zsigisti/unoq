@@ -98,11 +98,15 @@ dofileio(struct proc *p, int fd, struct iovec *iov, int iovcnt, off_t *offp,
 
 	if (fp == NULL)
 		return EBADF;
-	if (!(fp->f_flag & (rw == UIO_READ ? FREAD : FWRITE)))
+	if (!(fp->f_flag & (rw == UIO_READ ? FREAD : FWRITE))) {
+		FRELE(fp, p);
 		return EBADF;
+	}
 	for (int i = 0; i < iovcnt; i++) {
-		if (iov[i].iov_len > SSIZE_MAX - total)
+		if (iov[i].iov_len > SSIZE_MAX - total) {
+			FRELE(fp, p);
 			return EINVAL;
+		}
 		total += iov[i].iov_len;
 	}
 	uio.uio_iov = iov;
@@ -113,8 +117,10 @@ dofileio(struct proc *p, int fd, struct iovec *iov, int iovcnt, off_t *offp,
 	uio.uio_procp = p;
 	if (offp) {
 		if (fp->f_type != DTYPE_VNODE ||
-		    ((struct vnode *)fp->f_data)->v_type == VFIFO)
+		    ((struct vnode *)fp->f_data)->v_type == VFIFO) {
+			FRELE(fp, p);
 			return ESPIPE;
+		}
 		uio.uio_offset = *offp;
 	} else
 		uio.uio_offset = fp->f_offset;
@@ -125,7 +131,6 @@ dofileio(struct proc *p, int fd, struct iovec *iov, int iovcnt, off_t *offp,
 		ktriov = mallocarray(iovcnt, sizeof(*iov), M_TEMP, M_WAITOK);
 		memcpy(ktriov, iov, iovcnt * sizeof(*iov));
 	}
-	fhold(fp);
 	err = rw == UIO_READ ? fp->f_ops->fo_read(fp, &uio, 0) :
 	    fp->f_ops->fo_write(fp, &uio, 0);
 	if (err && uio.uio_resid != total &&
@@ -229,8 +234,10 @@ sys_ioctl(SYSARGS)
 
 	if (fp == NULL)
 		return EBADF;
-	if (size > IOCPARM_MAX)
+	if (size > IOCPARM_MAX) {
+		FRELE(fp, p);
 		return ENOTTY;
+	}
 	if (size > sizeof(stkbuf))
 		data = malloc(size, M_TEMP, M_WAITOK);
 	memset(data, 0, MIN(size, sizeof(stkbuf)));
@@ -248,16 +255,16 @@ sys_ioctl(SYSARGS)
 
 	switch (cmd) {
 	case FIOCLEX:
-		p->p_fd->fd_ofileflags[(int)args[0]] |= UF_EXCLOSE;
+		err = fd_setflags(p->p_fd, (int)args[0], 0, UF_EXCLOSE);
 		break;
 	case FIONCLEX:
-		p->p_fd->fd_ofileflags[(int)args[0]] &= ~UF_EXCLOSE;
+		err = fd_setflags(p->p_fd, (int)args[0], UF_EXCLOSE, 0);
 		break;
 	case FIONBIO:
 		if (*(int *)data)
-			fp->f_flag |= FNONBLOCK;
+			file_setflags(fp, 0, FNONBLOCK);
 		else
-			fp->f_flag &= ~FNONBLOCK;
+			file_setflags(fp, FNONBLOCK, 0);
 		err = fp->f_ops->fo_ioctl(fp, cmd, data, p);
 		if (err == ENOTTY)
 			err = 0;
@@ -270,20 +277,34 @@ sys_ioctl(SYSARGS)
 out:
 	if (data != stkbuf)
 		free(data, M_TEMP, size);
+	FRELE(fp, p);
 	return err;
 }
+
+static int fcntl_file(struct proc *, struct file *, int, int, long,
+    register_t *);
 
 int
 sys_fcntl(SYSARGS)
 {
-	int fd = (int)args[0], cmd = (int)args[1];
-	long arg = (long)args[2];
-	struct filedesc *fdp = p->p_fd;
-	struct file *fp = fd_getfile(fdp, fd);
-	int nfd, err;
+	int fd = (int)args[0], err;
+	struct file *fp = fd_getfile(p->p_fd, fd);
 
 	if (fp == NULL)
 		return EBADF;
+	err = fcntl_file(p, fp, fd, (int)args[1], (long)args[2], retval);
+	FRELE(fp, p);
+	return err;
+}
+
+/* the file is held */
+static int
+fcntl_file(struct proc *p, struct file *fp, int fd, int cmd, long arg,
+    register_t *retval)
+{
+	struct filedesc *fdp = p->p_fd;
+	int nfd, err;
+
 	switch (cmd) {
 	case F_DUPFD:
 	case F_DUPFD_CLOEXEC:
@@ -294,16 +315,17 @@ sys_fcntl(SYSARGS)
 		if (err == 0)
 			retval[0] = nfd;
 		return err;
-	case F_GETFD:
-		retval[0] = (fdp->fd_ofileflags[fd] & UF_EXCLOSE) ? FD_CLOEXEC :
-		    0;
+	case F_GETFD: {
+		int fl = fd_getflags(fdp, fd);
+		if (fl < 0)
+			return EBADF;
+		retval[0] = (fl & UF_EXCLOSE) ? FD_CLOEXEC : 0;
 		return 0;
+	}
 	case F_SETFD:
 		if (arg & FD_CLOEXEC)
-			fdp->fd_ofileflags[fd] |= UF_EXCLOSE;
-		else
-			fdp->fd_ofileflags[fd] &= ~UF_EXCLOSE;
-		return 0;
+			return fd_setflags(fdp, fd, 0, UF_EXCLOSE);
+		return fd_setflags(fdp, fd, UF_EXCLOSE, 0);
 	case F_GETFL:
 		retval[0] = OFLAGS(fp->f_flag);
 		return 0;
@@ -311,8 +333,8 @@ sys_fcntl(SYSARGS)
 		u_int old = fp->f_flag & FASYNC;
 		u_int new;
 
-		fp->f_flag &= ~(FNONBLOCK | FAPPEND | FASYNC);
-		fp->f_flag |= FFLAGS(arg) & (FNONBLOCK | FAPPEND | FASYNC);
+		file_setflags(fp, FNONBLOCK | FAPPEND | FASYNC,
+		    FFLAGS(arg) & (FNONBLOCK | FAPPEND | FASYNC));
 		new = fp->f_flag & FASYNC;
 		if (new != old)
 			file_setasync(fp, new != 0);
@@ -410,10 +432,7 @@ sys_dup3(SYSARGS)
 int
 sys_getdtablecount(SYSARGS)
 {
-	int n = 0;
-	for (int i = 0; i <= p->p_fd->fd_lastfile; i++)
-		n += p->p_fd->fd_ofiles[i] != NULL;
-	retval[0] = n;
+	retval[0] = fd_count(p->p_fd);
 	return 0;
 }
 
@@ -439,6 +458,7 @@ pollscan(struct proc *p, struct pollfd *pfd, int n)
 		    (short)fp->f_ops->fo_poll(fp,
 		    pfd[i].events | POLLHUP | POLLERR, p) : 0;
 		pfd[i].revents &= pfd[i].events | POLLHUP | POLLERR | POLLNVAL;
+		FRELE(fp, p);
 		if (pfd[i].revents)
 			ready++;
 	}
@@ -609,6 +629,7 @@ doselect(struct proc *p, int nd, fd_set *uin, fd_set *uou, fd_set *uex,
 			}
 			int r = fp->f_ops->fo_poll ?
 			    fp->f_ops->fo_poll(fp, ev, p) : 0;
+			FRELE(fp, p);
 			if ((r & (POLLIN | POLLRDNORM | POLLHUP)) &&
 			    FD_ISSET(fd, &in)) {
 				FD_SET(fd, &rin);

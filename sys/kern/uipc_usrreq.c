@@ -1123,14 +1123,10 @@ unp_externalize(struct mbuf *rights, socklen_t controllen, int flags)
 		 * fdalloc() works properly.. We finalize it all
 		 * in the loop below.
 		 */
-		KASSERT(fdp->fd_ofiles[fds[i]] == NULL);
-		fdp->fd_ofiles[fds[i]] = rp->fp;
-
-		fdp->fd_ofileflags[fds[i]] = (rp->flags & UF_PLEDGED);
-		if (flags & MSG_CMSG_CLOEXEC)
-			fdp->fd_ofileflags[fds[i]] |= UF_EXCLOSE;
-		if (flags & MSG_CMSG_CLOFORK)
-			fdp->fd_ofileflags[fds[i]] |= UF_FORKCLOSE;
+		KASSERT(fd_slot(fdp, fds[i]) == NULL);
+		fd_setslot(fdp, fds[i], rp->fp, (rp->flags & UF_PLEDGED) |
+		    ((flags & MSG_CMSG_CLOEXEC) ? UF_EXCLOSE : 0) |
+		    ((flags & MSG_CMSG_CLOFORK) ? UF_FORKCLOSE : 0));
 
 		rp++;
 	}

@@ -42,6 +42,7 @@ pathfree(char *b)
 	free(b, M_TEMP, MAXPATHLEN);
 }
 
+/* the vnode file at fd, held (FRELE) */
 static int
 getvnode(struct proc *p, int fd, struct file **fpp)
 {
@@ -49,8 +50,10 @@ getvnode(struct proc *p, int fd, struct file **fpp)
 
 	if (fp == NULL)
 		return EBADF;
-	if (fp->f_type != DTYPE_VNODE)
+	if (fp->f_type != DTYPE_VNODE) {
+		FRELE(fp, p);
 		return EINVAL;
+	}
 	*fpp = fp;
 	return 0;
 }
@@ -71,19 +74,31 @@ do_open(struct proc *p, int dirfd, const char *upath, int oflags, mode_t mode,
 		goto out;
 	}
 	fflags = FFLAGS(oflags);
-	if ((err = fdalloc(p, 0, &fd)) != 0)
+	/*
+	 * The slot is reserved first (a larval file nobody else sees), as
+	 * OpenBSD does: no file gets created when the table is full, and the
+	 * open itself sleeps without fdplock.
+	 */
+	fdplock(p->p_fd);
+	err = fd_falloc(p, &fp, &fd);
+	fdpunlock(p->p_fd);
+	if (err)
 		goto out;
-	if ((err = vn_open(p, dirfd, path, fflags, mode, &vp)) != 0)
-		goto out;
-	fp = falloc();
-	fp->f_type = DTYPE_VNODE;
-	fp->f_ops = &vnops;
-	fp->f_data = vp;
-	fp->f_flag = fflags & FMASK;
-	if ((err = fd_install(p, fp, &fd, oflags)) != 0) {
-		frele(fp, p);
+	if ((err = vn_open(p, dirfd, path, fflags, mode, &vp)) != 0) {
+		fdplock(p->p_fd);
+		fdremove(p->p_fd, fd);
+		fdpunlock(p->p_fd);
+		closef(fp, p);
 		goto out;
 	}
+	fp->f_type = DTYPE_VNODE;
+	fp->f_flag = fflags & FMASK;
+	fp->f_data = vp;
+	fp->f_ops = &vnops;
+	fdplock(p->p_fd);
+	fdinsert(p->p_fd, fd, (oflags & O_CLOEXEC) ? UF_EXCLOSE : 0, fp);
+	fdpunlock(p->p_fd);
+	FRELE(fp, p);
 	retval[0] = fd;
 out:
 	pathfree(path);
@@ -167,7 +182,9 @@ sys_fstat(SYSARGS)
 
 	if (fp == NULL)
 		return EBADF;
-	if ((err = fp->f_ops->fo_stat(fp, &sb, p)) != 0)
+	err = fp->f_ops->fo_stat(fp, &sb, p);
+	FRELE(fp, p);
+	if (err)
 		return err;
 	return copyout(&sb, (void *)args[1], sizeof(sb));
 }
@@ -266,7 +283,9 @@ sys_fchdir(SYSARGS)
 
 	if ((err = getvnode(p, (int)args[0], &fp)) != 0)
 		return err;
-	return change_dir(p, fp->f_data, &p->p_p->ps_cwd);
+	err = change_dir(p, fp->f_data, &p->p_p->ps_cwd);
+	FRELE(fp, p);
+	return err;
 }
 
 int
@@ -720,14 +739,18 @@ setattr_fd(struct proc *p, int fd, struct vattr *va, int needowner)
 	if (needowner && p->p_ucred->cr_uid != 0) {
 		struct vattr cur;
 		if ((err = VOP(vp, getattr)(vp, &cur)) != 0)
-			return err;
-		if (cur.va_uid != p->p_ucred->cr_uid)
-			return EPERM;
+			goto out;
+		if (cur.va_uid != p->p_ucred->cr_uid) {
+			err = EPERM;
+			goto out;
+		}
 	}
 	if (!VOP(vp, setattr))
-		return EOPNOTSUPP;
-	if ((err = VOP(vp, setattr)(vp, va)) == 0)
+		err = EOPNOTSUPP;
+	else if ((err = VOP(vp, setattr)(vp, va)) == 0)
 		VN_KNOTE(vp, setattr_hint(va));
+out:
+	FRELE(fp, p);
 	return err;
 }
 
@@ -978,14 +1001,18 @@ sys_ftruncate(SYSARGS)
 	if ((err = getvnode(p, (int)args[0], &fp)) != 0)
 		return err;
 	if (!(fp->f_flag & FWRITE) || (off_t)args[1] < 0)
-		return EINVAL;
-	if (((struct vnode *)fp->f_data)->v_textcount > 0)
-		return ETXTBSY;
-	va_null(&va);
-	va.va_size = (off_t)args[1];
-	if ((err = VOP((struct vnode *)fp->f_data, setattr)(fp->f_data,
-	    &va)) == 0)
-		VN_KNOTE((struct vnode *)fp->f_data, setattr_hint(&va));
+		err = EINVAL;
+	else if (((struct vnode *)fp->f_data)->v_textcount > 0)
+		err = ETXTBSY;
+	else {
+		va_null(&va);
+		va.va_size = (off_t)args[1];
+		if ((err = VOP((struct vnode *)fp->f_data,
+		    setattr)(fp->f_data, &va)) == 0)
+			VN_KNOTE((struct vnode *)fp->f_data,
+			    setattr_hint(&va));
+	}
+	FRELE(fp, p);
 	return err;
 }
 
@@ -997,8 +1024,10 @@ sys_fsync(SYSARGS)
 
 	if ((err = getvnode(p, (int)args[0], &fp)) != 0)
 		return err;
-	return VOP((struct vnode *)fp->f_data, fsync) ?
+	err = VOP((struct vnode *)fp->f_data, fsync) ?
 	    VOP((struct vnode *)fp->f_data, fsync)(fp->f_data) : 0;
+	FRELE(fp, p);
+	return err;
 }
 
 int
@@ -1020,18 +1049,29 @@ sys_umask(SYSARGS)
 	return 0;
 }
 
+static int lseek_file(struct proc *, struct file *, off_t, int, register_t *);
+
 int
 sys_lseek(SYSARGS)
 {
 	struct file *fp = fd_getfile(p->p_fd, (int)args[0]);
-	off_t off = (off_t)args[1];
-	int whence = (int)args[2];
-	struct vattr va;
-	struct vnode *vp;
 	int err;
 
 	if (fp == NULL)
 		return EBADF;
+	err = lseek_file(p, fp, (off_t)args[1], (int)args[2], retval);
+	FRELE(fp, p);
+	return err;
+}
+
+static int
+lseek_file(struct proc *p, struct file *fp, off_t off, int whence,
+    register_t *retval)
+{
+	struct vattr va;
+	struct vnode *vp;
+	int err;
+
 	if (fp->f_type != DTYPE_VNODE)
 		return ESPIPE;
 	vp = fp->f_data;
@@ -1072,16 +1112,19 @@ sys_getdents(SYSARGS)
 		return err;
 	vp = fp->f_data;
 	if (vp->v_type != VDIR)
-		return ENOTDIR;
-	if (len < DIRENT_RECSIZE(1))
-		return EINVAL;
-	uio = (struct uio){ &iov, 1, fp->f_offset, len, UIO_USERSPACE,
-	    UIO_READ, p };
-	if ((err = VOP(vp, readdir)(vp, &uio, &eof)) != 0)
-		return err;
-	fp->f_offset = uio.uio_offset;
-	retval[0] = len - uio.uio_resid;
-	return 0;
+		err = ENOTDIR;
+	else if (len < DIRENT_RECSIZE(1))
+		err = EINVAL;
+	else {
+		uio = (struct uio){ &iov, 1, fp->f_offset, len, UIO_USERSPACE,
+		    UIO_READ, p };
+		if ((err = VOP(vp, readdir)(vp, &uio, &eof)) == 0) {
+			fp->f_offset = uio.uio_offset;
+			retval[0] = len - uio.uio_resid;
+		}
+	}
+	FRELE(fp, p);
+	return err;
 }
 
 /*
@@ -1311,7 +1354,9 @@ sys_fstatfs(SYSARGS)
 
 	if ((err = getvnode(p, (int)args[0], &fp)) != 0)
 		return err;
-	return statfs_vnode(fp->f_data, (void *)args[1]);
+	err = statfs_vnode(fp->f_data, (void *)args[1]);
+	FRELE(fp, p);
+	return err;
 }
 
 int
