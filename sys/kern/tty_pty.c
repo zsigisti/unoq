@@ -269,6 +269,10 @@ ptcopen_l(dev_t dev, int flag, struct proc *p)
 	tp->t_state &= ~(TS_ZOMBIE | TS_STOPPED);
 	ttyq_flush(&tp->t_outq);
 	tp->t_lflag &= ~EXTPROC;
+	/* a reused pair starts at a new pair's size, not the last session's */
+	tp->t_winsize.ws_row = 24;
+	tp->t_winsize.ws_col = 80;
+	tp->t_winsize.ws_xpixel = tp->t_winsize.ws_ypixel = 0;
 	pti->pt_flags = 0;
 	pti->pt_send = 0;
 	pti->pt_ucntl = 0;
