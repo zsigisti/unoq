@@ -524,3 +524,28 @@ ffs_rdwr(struct inode *ip, struct uio *uio, int ioflag)
 		ffs_iupdate(ip);
 	return err;
 }
+
+/* vop_bmap: where byte off of a regular file is on the disk */
+int
+ffs_vbmap(struct vnode *vp, off_t off, dev_t *devp, daddr_t *blknop,
+    size_t *contigp)
+{
+	struct inode *ip = VTOI(vp);
+	struct fs *fs = ip->i_fs;
+	daddr_t lbn, bn;
+	int err;
+
+	if (vp->v_type != VREG || off < 0 ||
+	    (uint64_t)off >= DIP(ip)->di_size)
+		return EINVAL;
+	lbn = lblkno(fs, off);
+	if ((err = ffs_bmap(ip, lbn, &bn)) != 0)
+		return err;
+	if (bn == 0)
+		return ENXIO;
+	long o = blkoff(fs, off);
+	*devp = ip->i_ump->um_dev;
+	*blknop = fsbtodb(fs, bn) + o / DEV_BSIZE;
+	*contigp = (size_t)(blksz(ip, lbn, DIP(ip)->di_size) - o);
+	return 0;
+}
