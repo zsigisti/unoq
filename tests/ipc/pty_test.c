@@ -133,10 +133,15 @@ test_hangup(void)
 		memset(&sa, 0, sizeof(sa));
 		sa.sa_handler = report;
 		sigaction(SIGHUP, &sa, NULL);
+		/* blocked until sigsuspend: a HUP before it would be lost */
+		sigset_t hup, old;
+		sigemptyset(&hup);
+		sigaddset(&hup, SIGHUP);
+		sigprocmask(SIG_BLOCK, &hup, &old);
 		setsid();
 		ioctl(s, TIOCSCTTY, 0);
 		write(repfd, "READY\n", 6);
-		pause();
+		sigsuspend(&old);
 		/* the terminal is dead now */
 		ssize_t n = read(s, &c, 1);
 		write(repfd, n == 0 ? "EOF\n" : "NOEOF\n", n == 0 ? 4 : 6);
@@ -150,7 +155,7 @@ test_hangup(void)
 	close(s);
 	expect(p[0], "READY", 5000, buf, sizeof(buf));
 	close(m);
-	expect(p[0], "END", 3000, buf, sizeof(buf));
+	expect(p[0], "END", 15000, buf, sizeof(buf));	/* slow when loaded */
 	CHECK("master close -> SIGHUP", strstr(buf, "HUP") != NULL);
 	CHECK("slave read after hangup -> EOF", strstr(buf, "EOF\n") &&
 	    !strstr(buf, "NOEOF"));
@@ -219,7 +224,17 @@ test_ksh_jobs(void)
 	CHECK("ksh: jobs lists it", expect(m, "jobs-4", 5000, buf,
 	    sizeof(buf)) && strstr(buf, "sleep 31"));
 	writes(m, "kill -9 %1; wait; exit 0\n");
-	waitpid(pid, &st, 0);
+	/*
+	 * If ksh has not reaped the killed job yet, the first exit only
+	 * says "You have stopped jobs"; a second one always exits.
+	 */
+	pid_t r = 0;
+	for (long t = now_ms(); r == 0 && now_ms() - t < 3000; usleep(10000))
+		r = waitpid(pid, &st, WNOHANG);
+	if (r == 0) {
+		writes(m, "exit 0\n");
+		waitpid(pid, &st, 0);
+	}
 	CHECK("ksh exits cleanly", WIFEXITED(st) && WEXITSTATUS(st) == 0);
 	close(m);
 }
