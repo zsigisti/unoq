@@ -259,10 +259,10 @@ Ordered by gap size per unit of work.
 
 | Gap (Linux ahead) | Change | Size |
 |---|---|---|
-| Cached file reads 10×, file faults 28× | **Buffer cache sized by its byte budget** (it was capped at 2048 buffers = 32 MiB, so a 32 MiB file missed on every block). Done in the tree: reads 178 → 2340 MB/s (Linux 1890), file faults 22.5 → 2.3 us. Needs: buffer data as whole pages, the pagedaemon shrinking the cache, swap I/O past the cache (all written; swaptest 1800 still fails, being fixed) | small, in progress |
-| Wake lateness 17× | **Exact sleep deadlines**: the timer is programmed (absolute compare) for the earlier of the next tick and the earliest sleeper; `nanosleep` wakes at its deadline instead of the next tick. Then the same for `poll`/`select`/`kevent` timeouts. Written on branch `hrtimer` | small |
+| Cached file reads 10×, file faults 28× | **Buffer cache sized by its byte budget** (it was capped at 2048 buffers = 32 MiB, so a 32 MiB file missed on every block). **Done (master, 2026-12-21):** reads 178 → 2335 MB/s (Linux 1890), file faults 22.5 → 2.2 us, with whole-page buffer data, the pagedaemon shrinking the cache and clustered direct swap I/O | done |
+| Wake lateness 17× | **Exact sleep deadlines**: the timer is programmed (absolute compare) for the earlier of the next tick and the earliest sleeper; `nanosleep` wakes at its deadline instead of the next tick. **Done for `nanosleep` (master, 2026-12-21):** 2 ms sleep late by 2.7 us idle, 3.2 us under 8 hogs (p50; was 1002 us, Linux 59 us). Still to do: `poll`/`select`/`kevent` timeouts | small (rest) |
 | File faults (remaining 3×) | **Map buffer pages into processes** instead of copying them: buffer data is now page-aligned whole pages, so a read-only file fault can map the buffer's page directly (refcounted, so evicting the buffer doesn't free a mapped page). This is Linux's page cache in miniature | medium |
-| fork + wait 3× (crux) | **Skip clean file pages at fork**: the child faults text and read-only data back in from the cache instead of fork copying every PTE (Linux does this for shared file mappings). Cheap once file faults are cheap | small |
+| fork + wait 3× (crux) | **Skip clean file pages at fork**: the child faults text and read-only data back in from the cache instead of fork copying every PTE (Linux does this for shared file mappings). Written and merged, but **off** (`fork_skip_clean = 0`): with 2.2 us file faults the child's text faults cost more than the skipped PTEs (board: fork + wait 752 → 912 us, fork + exec 1036 → 1187 us with it on). Turn on after the row above | small, waits on page mapping |
 | Anonymous fault 2.5×, fork 256 MiB 16×, STREAM 1.12× | **Large pages for anonymous memory**: 2 MiB block mappings for big aligned regions (one entry to copy at fork, one fault per 2 MiB, fewer TLB misses), split on partial munmap/mprotect, COW and swap-out. A cheaper first step: anonymous fault-around (zero and map 16 pages per fault) for most of the fault gap | large (first step small) |
 | 4 threads faulting 1.5× (0.41× scaling) | **Faults take the address-space lock shared**: `vm_lock` becomes a reader/writer lock (faults read, map changes write) with a lock per page-table page for PTE updates | medium |
 | fork 8× and mmap 1.1× on 4 CPUs | **fork, mmap and munmap off the giant lock**: they need only the address-space lock and the process table lock | medium |
@@ -275,46 +275,44 @@ raw eMMC (1.2-1.9×), UI frames under load, TCP host → board. The comparison m
 create/write/fsync (Linux ran on a RAM root); a fair one needs a disk file system under
 Linux, which the board has no spare partition for.
 
-## Work in progress (2026-12-21)
+## Landed 2026-12-21 (buffer cache, exact sleeps)
 
-Where each item of the plan above stands. Nothing here is on `master` or promoted yet; the
-board's known-good kernel is still `001a1ad`.
+Branches `bufcache` and `hrtimer` are merged into `master` and promoted to `good.efi` after
+these board checks:
 
-**Branch `bufcache`** (buffer cache + swap):
-- `MAXBUFS` 2048 → 32768, hash 1024 → 16384 buckets (`sys/kern/vfs_bio.c`). On the board
-  (try boot): cached 64 KiB reads 178 → 2338 MB/s, file faults 22.5 → 2.34 us, file write +
-  `fsync` 23 → 31.7 MB/s, 4K `fsync` p50 1273 → 915 us. `smpstress` and `filemaptest` pass.
+- `bufcache` try boot: `swaptest 1800` 13/13 in 7 min 16 s (it failed on this branch before
+  clustered pageout), `smpstress` all PASS, `filemaptest /home 2400` 0 failed, `/home`
+  checksum unchanged across the runs.
+- `crux unoq --peer`: cached 64 KiB reads 2335 MB/s, file faults 2.2 us, 4K `fsync`
+  p50 915-1260 us, p99 3.4-8.8 ms. A run straight after the 4 GB of swap and filemap
+  writes showed p99 228 ms / max 458 ms; the next run was back to 3.7 ms, so that tail is
+  the card collecting garbage, not the kernel. Benchmark right after heavy writes only with
+  that in mind.
+- `hrtimer` on top: wake lateness (2 ms sleep) p50 1002 us → 2.7 us idle and 3.2 us
+  under 8 hogs, UI frames 6507 → 6000 us p50. Everything else unchanged.
+- Fork skipping clean file pages lost on the board (fork + wait 752 → 912 us); an A/B with
+  the knob at 0 put fork back at 766 us with the wake gain intact, so it ships off. QEMU
+  (TCG) didn't show this, because there every path is slow alike.
+
+What these changes are:
+- `MAXBUFS` 2048 → 32768, hash 1024 → 16384 buckets (`sys/kern/vfs_bio.c`).
 - `bflush` walks the free list from the MRU end and stops after `ndirty` dirty buffers
   (`fsync` used to walk every cached buffer).
 - Buffer data are whole buddy blocks (`bdata_order`); `malloc` added a 16-byte header, so a
   16 KiB block took 32 KiB.
 - `buf_shrink()`: the pagedaemon frees idle clean buffers (oldest first, floor 8 MiB) before
-  it scans processes; nothing gave cache memory back before.
+  it scans processes.
 - `vop_bmap` (new optional vnode op, FFS: `ffs_vbmap`) and direct swap I/O: `swapon` maps
   every slot of a swap file to its disk block once; pages go to the disk with a private
-  buffer, no longer through `vn_rdwr` (which read the 16 KiB block into the cache, copied
-  2 KiB in and left a dirty buffer per half page).
-- Clustered pageout: up to 32 victims are queued, copied into a 128 KiB bounce buffer and
-  written as one request per run of disk-contiguous slots.
+  buffer, not through `vn_rdwr`.
+- Clustered pageout: up to 32 victims are copied into a 128 KiB bounce buffer and written as
+  one request per run of disk-contiguous slots. One-page synchronous writes were what made
+  `swaptest 1800` run out of memory with the bigger cache.
 - `uvm_page_alloc_wait` prints free pages, cache size, swap slots and pageouts when it gives
-  up (the SIGSEGV path), so the next failure explains itself.
-- **Open:** on the board `swaptest 1800` failed with the bigger cache (it passes on
-  `001a1ad`). With direct single-page I/O it got further (470 105 pageouts) and then gave up
-  with free memory under the reserve and the cache already at its floor; one-page synchronous
-  writes are the suspect, which is what clustering fixes. With clustering, QEMU (256 MiB RAM,
-  `swaptest 300`): 13/13 in 11.3 s, canary file unchanged, `fsck` clean. `swaptest 1800` on
-  the board is the gate before promoting.
-
-**Branch `hrtimer`**:
-- Exact sleep deadlines (`tsleep_until`, `sched_hrexpire`, absolute `cntv_cval` programming
-  in `agtimer.c`); `nanosleep` uses it. QEMU `schedtest`: 2 ms sleeps under 8 hogs late by
-  63 us median (about 1 ms before). Board not measured yet.
-- fork skips clean file pages (`ATTR_SW_FCLEAN` in a vnode entry; knob
-  `fork_skip_clean`). QEMU: `filemaptest`, `smpstress`, 200 fork+exec, `schedtest` pass.
-
-**To verify on the board, in this order:** `bufcache` (`swaptest 1800`, `crux unoq`,
-`smpstress`, `filemaptest /home 2400`, `/home` checksums), then `hrtimer` rebased on it
-(`crux unoq` wake rows, fork rows), then promote.
+  up (the SIGSEGV path).
+- Exact sleep deadlines: `tsleep_until`, `sched_hrexpire`, absolute `cntv_cval` programming
+  in `agtimer.c`; `nanosleep` uses it.
+- `fork_skip_clean` (`ATTR_SW_FCLEAN` in a vnode entry), default 0.
 
 ## SMP scaling
 
