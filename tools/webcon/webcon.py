@@ -27,6 +27,7 @@ import json
 import os
 import socket
 import struct
+import fcntl
 import termios
 import time
 import tty
@@ -38,6 +39,8 @@ HERE = Path(__file__).resolve().parent
 DEV_GLOB = "/dev/serial/by-id/usb-unoq_*-if00"  # by USB id, never ttyACM order
 SCROLLBACK = 256 * 1024
 GRACE = 5.0  # keep the port this long after the last page closes (reloads)
+LOCKFILE = os.environ.get("UNOQ_CONSOLE_LOCK", "/tmp/unoq-console-%d.lock" % os.getuid())
+COOLOFF = 3.0  # after con.py lets go, wait this long: board.sh runs it several times
 
 IN_OPEN = 0x20
 IN_CLOSE = 0x08 | 0x10
@@ -88,6 +91,12 @@ class Session:
         self.ino_dev: str | None = None
         self.task: asyncio.Task | None = None
         self.last_seen = 0.0
+        # the console lock shared with con.py (see con.py: console_lock)
+        self.lock_fd = os.open(LOCKFILE, os.O_RDWR | os.O_CREAT, 0o600)
+        self.locked = False
+        self.lock_busy_at = 0.0
+        self.lock_ino: int | None = None
+        self.lock_blocked = False
 
     # -- fan-out -------------------------------------------------------
     def status(self) -> dict:
@@ -124,20 +133,71 @@ class Session:
             loop.remove_reader(self.fd)
             os.close(self.fd)
             self.fd = None
+        self._drop_lock()
         if self.ino_fd is not None:
             loop.remove_reader(self.ino_fd)
             os.close(self.ino_fd)
             self.ino_fd = None
 
+    def _take_lock(self) -> bool:
+        """The console lock, only after it has been free for COOLOFF."""
+        if self.locked:
+            return True
+        try:
+            fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.lock_busy_at = time.time()
+            return False
+        if time.time() - self.lock_busy_at < COOLOFF:
+            fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+            return False
+        self.locked = True
+        return True
+
+    def _drop_lock(self) -> None:
+        if self.locked:
+            fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+            self.locked = False
+            self.lock_busy_at = time.time()
+
+    def _watch_lock(self) -> None:
+        """Anyone opening the lock file (con.py) makes us let go at once."""
+        if self.lock_ino is not None:
+            return
+        ifd = libc.inotify_init1(IN_NONBLOCK | os.O_CLOEXEC)
+        if ifd < 0:
+            return
+        if libc.inotify_add_watch(ifd, os.fsencode(LOCKFILE), IN_OPEN) < 0:
+            os.close(ifd)
+            return
+        self.lock_ino = ifd
+        asyncio.get_running_loop().add_reader(ifd, self._lock_opened)
+
+    def _lock_opened(self) -> None:
+        try:
+            os.read(self.lock_ino, 4096)
+        except OSError:
+            return
+        if self.fd is not None:
+            self._close()
+            asyncio.ensure_future(self.set_state(
+                "yielded", "con.py/board.sh wants the console: paused until it is done"))
+
     def _open(self) -> bool:
+        self._watch_lock()
+        self.lock_blocked = not self._take_lock()
+        if self.lock_blocked:
+            return False
         devs = sorted(glob.glob(DEV_GLOB))
         if not devs:
             self.dev = None
+            self._drop_lock()
             return False
         self.dev = devs[0]
         try:
             fd = os.open(self.dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         except OSError:
+            self._drop_lock()
             return False
         tty.setraw(fd)
         termios.tcflush(fd, termios.TCIFLUSH)
@@ -226,6 +286,9 @@ class Session:
                                          if was in ("waiting", "yielded", "released") else None)
                     if was in ("idle",):
                         self.write(b"\r")  # wake the prompt
+                elif self.lock_blocked:
+                    if self.state != "yielded":
+                        await self.set_state("yielded", "con.py/board.sh has the console")
                 elif self.state != "waiting":
                     await self.set_state("waiting", "no UNO Q console on USB: waiting")
             await asyncio.sleep(0.5)

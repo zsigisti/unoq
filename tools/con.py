@@ -6,7 +6,7 @@
   con.py get <remote> <local>     copy a file from the board, verified by hassh64
   con.py wait [timeout]           wait until the console answers
 """
-import base64, glob, gzip, os, re, select, subprocess, sys, termios, time, tty
+import base64, fcntl, glob, gzip, os, re, select, subprocess, sys, termios, time, tty
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -19,7 +19,31 @@ def hassh64(path):
         subprocess.check_call(['cc', '-O2', '-march=native', '-o', exe, src])
     return subprocess.check_output([exe, '-f', path]).split()[0].decode()
 
+# Shared with tools/webcon: whoever holds this lock owns the console.  webcon
+# watches the file and lets go of the port as soon as anyone opens it.
+LOCKFILE = os.environ.get('UNOQ_CONSOLE_LOCK',
+                          '/tmp/unoq-console-%d.lock' % os.getuid())
+_lockfd = None
+
+def console_lock(timeout=15):
+    global _lockfd
+    if _lockfd is not None:
+        return
+    fd = os.open(LOCKFILE, os.O_RDWR | os.O_CREAT, 0o600)
+    end = time.time() + timeout
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _lockfd = fd    # held until this process exits
+            return
+        except BlockingIOError:
+            if time.time() >= end:
+                sys.exit('con: console lock %s still held after %d s' %
+                         (LOCKFILE, timeout))
+            time.sleep(0.1)
+
 def opendev(timeout=0):
+    console_lock()
     end = time.time() + timeout
     while True:
         # by USB id, never by ttyACM order: other ACM devices exist
