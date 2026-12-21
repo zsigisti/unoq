@@ -59,4 +59,5 @@ void		 bufsync(void);
 void		 bstrategy(struct buf *);
 size_t		 buf_stats(char *, size_t);
 int		 buf_drain(void);
+size_t		 buf_shrink(size_t);	/* pagedaemon: free clean buffers */
 #endif

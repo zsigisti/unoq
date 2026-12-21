@@ -305,7 +305,7 @@ sys_nanosleep(SYSARGS)
 			err = 0;
 			break;
 		}
-		err = tsleep_nsec(&p->p_sleepend, PCATCH, "nanoslp", end - now);
+		err = tsleep_until(&p->p_sleepend, PCATCH, "nanoslp", end);
 		if (err == EWOULDBLOCK)
 			continue;
 		if (err)

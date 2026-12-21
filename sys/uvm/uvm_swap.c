@@ -30,6 +30,8 @@
  * (uvm_swap_in) runs from a fault that holds both locks.
  */
 #include <sys/systm.h>
+#include <sys/buf.h>
+#include <machine/bootinfo.h>
 #include <sys/proc.h>
 #include <sys/malloc.h>
 #include <sys/vnode.h>
@@ -73,6 +75,120 @@ static uint8_t		*swap_dead;	/* freed while busy: free at the end */
 static uint32_t		 swap_hint;
 static struct spinlock	 swap_slk;
 static int		 swap_draining;	/* swapoff: no new evictions */
+
+/*
+ * Direct swap I/O.  For a swap file whose fs can map offsets to disk
+ * blocks (vop_bmap), the block of every slot is looked up once at swapon
+ * and pages go to the disk with a private buffer.  Through vn_rdwr each
+ * pageout read the whole fs block into the buffer cache, copied the page
+ * in and left a dirty buffer behind: four times the page in cache memory
+ * at the moment memory was short.  swap_blk is two-level (pages of
+ * SWB_PER entries) so it needs no large contiguous allocation.
+ */
+#define SWB_PER		(PAGE_SIZE / sizeof(uint32_t))
+static uint32_t		**swap_blk;	/* slot -> DEV_BSIZE block, or NULL */
+static size_t		 swap_nblkpg;
+static dev_t		 swap_dev;
+
+/*
+ * Clustered pageout (direct I/O only): the pagedaemon queues up to SWCL
+ * victims, copies them into one bounce buffer and writes every run of
+ * slots that is contiguous on the disk as a single request.  One page per
+ * synchronous write ran at the eMMC's small-write latency (~1 ms a page),
+ * far slower than the processes filling memory.
+ */
+#define SWCL_ORDER	5
+#define SWCL		(1 << SWCL_ORDER)	/* pages per batch */
+#define SWRUN_MAX	((64 * 1024) / PAGE_SIZE)	/* pages per write */
+static char		*swap_bounce;		/* SWCL pages, contiguous */
+static struct victim {
+	struct vmspace	*vm;
+	vaddr_t		 va;
+	paddr_t		 pa;
+	uint64_t	 marker;
+	uint32_t	 slot;
+} swq[SWCL];
+static int		 nswq;
+
+static void
+swap_blk_free(void)
+{
+	if (swap_bounce != NULL) {
+		uvm_pages_free(DMAP_TO_PHYS(swap_bounce), SWCL_ORDER);
+		swap_bounce = NULL;
+	}
+	if (swap_blk == NULL)
+		return;
+	for (size_t i = 0; i < swap_nblkpg; i++)
+		if (swap_blk[i] != NULL)
+			uvm_page_free_pa(DMAP_TO_PHYS(swap_blk[i]));
+	free(swap_blk, M_DEVBUF, swap_nblkpg * sizeof(*swap_blk));
+	swap_blk = NULL;
+	swap_nblkpg = 0;
+}
+
+/* Map every slot of a swap file; 0 and swap_blk NULL means "use vn_rdwr". */
+static void
+swap_blk_build(struct vnode *vp)
+{
+	size_t npg = howmany(swap_nslots, SWB_PER);
+	uint32_t n = 0;
+
+	if (vp->v_type != VREG || vp->v_op->vop_bmap == NULL)
+		return;
+	/* dirty cached blocks of the file must not land on swapped pages later */
+	if (vp->v_op->vop_fsync != NULL)
+		vp->v_op->vop_fsync(vp);
+	swap_blk = malloc(npg * sizeof(*swap_blk), M_DEVBUF, M_WAITOK | M_ZERO);
+	swap_nblkpg = npg;
+	for (size_t i = 0; i < npg; i++) {
+		paddr_t pa = uvm_page_alloc_wait(0);
+		if (pa == 0)
+			goto fail;
+		swap_blk[i] = (uint32_t *)PHYS_TO_DMAP(pa);
+	}
+	for (; n < swap_nslots; n++) {
+		dev_t dev;
+		daddr_t blk;
+		size_t contig;
+		if (vp->v_op->vop_bmap(vp, (off_t)n * PAGE_SIZE, &dev, &blk,
+		    &contig) != 0 || contig < PAGE_SIZE ||
+		    (n > 0 && dev != swap_dev) || blk < 0 || blk > UINT32_MAX)
+			break;
+		swap_dev = dev;
+		swap_blk[n / SWB_PER][n % SWB_PER] = (uint32_t)blk;
+	}
+	if (n < swap_nslots && n >= 16)
+		swap_nslots = n;	/* a hole or tail fragment: swap only up to it */
+	if (n == swap_nslots) {
+		paddr_t bpa = uvm_pages_alloc(SWCL_ORDER, 0);
+		if (bpa != 0)		/* without it: one page per write */
+			swap_bounce = (char *)PHYS_TO_DMAP(bpa);
+		return;
+	}
+fail:
+	printf("swap: %s: can't map its blocks, swapping through the file\n",
+	    swap_path);
+	swap_blk_free();
+}
+
+static int
+slot_io_direct(int rw, uint32_t slot, paddr_t pa)
+{
+	struct buf b;
+
+	memset(&b, 0, sizeof(b));
+	b.b_flags = B_BUSY | B_RAW | (rw == UIO_READ ? B_READ : B_WRITE);
+	b.b_dev = swap_dev;
+	b.b_blkno = swap_blk[slot / SWB_PER][slot % SWB_PER];
+	b.b_bcount = b.b_bufsize = PAGE_SIZE;
+	b.b_data = (void *)PHYS_TO_DMAP(pa);
+	bstrategy(&b);
+	int err = biowait(&b);
+	if (err == 0 && b.b_resid != 0)
+		err = EIO;
+	return err;
+}
 
 size_t	swap_lowat, swap_hiwat;		/* pages; set by uvm_swap_init */
 int	pagedaemon_chan, uvm_freewait;
@@ -175,6 +291,8 @@ slot_io(int rw, uint32_t slot, paddr_t pa)
 	 * transfer size plus a header, and a whole page would need two
 	 * contiguous frames, which fragmented memory under swap lacks.
 	 */
+	if (swap_blk != NULL)
+		return slot_io_direct(rw, slot, pa);
 	for (int h = 0; h < 2; h++) {
 		size_t resid;
 		int err = vn_rdwr(rw, swap_vp,
@@ -240,6 +358,110 @@ uvm_swap_in(struct vmspace *vm, vaddr_t va, struct vm_map_entry *e,
  * the PTE is a swap marker before the lock is dropped, so nothing can
  * write the page meanwhile, and a fault on it waits for the busy slot.
  */
+/* write npg pages from the bounce buffer at slots[0..] (contiguous on disk) */
+static int
+swap_write_run(uint32_t slot0, char *data, int npg)
+{
+	struct buf b;
+
+	memset(&b, 0, sizeof(b));
+	b.b_flags = B_BUSY | B_RAW | B_WRITE;
+	b.b_dev = swap_dev;
+	b.b_blkno = swap_blk[slot0 / SWB_PER][slot0 % SWB_PER];
+	b.b_bcount = b.b_bufsize = (size_t)npg * PAGE_SIZE;
+	b.b_data = data;
+	bstrategy(&b);
+	int err = biowait(&b);
+	if (err == 0 && b.b_resid != 0)
+		err = EIO;
+	return err;
+}
+
+static int
+slots_adjacent(uint32_t a, uint32_t b)
+{
+	return b == a + 1 && swap_blk[b / SWB_PER][b % SWB_PER] ==
+	    swap_blk[a / SWB_PER][a % SWB_PER] + PAGE_SIZE / DEV_BSIZE;
+}
+
+/*
+ * Write the queued victims (all of address space vm, whose lock we hold)
+ * and finish them as evict() does one.  Returns the pages freed.
+ */
+static size_t
+swq_flush(struct vmspace *vm)
+{
+	int n = nswq, err[SWCL];
+	size_t freed = 0;
+
+	if (n == 0)
+		return 0;
+	nswq = 0;
+	for (int i = 0; i < n; i++)
+		memcpy(swap_bounce + (size_t)i * PAGE_SIZE,
+		    (void *)PHYS_TO_DMAP(swq[i].pa), PAGE_SIZE);
+	int depth = vm_lock_release_all(vm);
+	KERNEL_LOCK();
+	for (int i = 0; i < n;) {
+		int j = i + 1;
+		/* 64 KiB a request: vioblk's bounce buffer, and sdhc's chunk */
+		while (j < n && j - i < SWRUN_MAX &&
+		    slots_adjacent(swq[j - 1].slot, swq[j].slot))
+			j++;
+		int e = swap_write_run(swq[i].slot,
+		    swap_bounce + (size_t)i * PAGE_SIZE, j - i);
+		for (int k = i; k < j; k++)
+			err[k] = e;
+		i = j;
+	}
+	KERNEL_UNLOCK();
+	vm_lock_reacquire(vm, depth);
+	for (int i = 0; i < n; i++) {
+		struct victim *v = &swq[i];
+		if (err[i]) {
+			printf("swap: write of slot %u failed (%d)\n", v->slot,
+			    err[i]);
+			uint64_t *p = pmap_pte_raw(vm->vm_pmap, v->va);
+			if (p && *p == v->marker) {
+				*p = 0;
+				pmap_enter(vm->vm_pmap, v->va, v->pa, PROT_READ, 0);
+				vm->vm_rss++;
+			} else
+				uvm_page_unref(v->pa);
+			slot_written(v->slot, 1);
+			continue;
+		}
+		slot_written(v->slot, 0);
+		uvm_page_unref(v->pa);
+		__atomic_add_fetch(&swap_pageouts, 1, __ATOMIC_RELAXED);
+		freed++;
+	}
+	return freed;
+}
+
+/* queue one page for swq_flush; 0 if no slot was free */
+static int
+swq_add(struct vmspace *vm, vaddr_t va, uint64_t *pte)
+{
+	struct victim *v = &swq[nswq];
+	uint32_t slot;
+
+	if (slot_alloc(&slot) != 0)
+		return 0;
+	v->vm = vm;
+	v->va = va;
+	v->pa = *pte & ATTR_ADDR_MASK;
+	v->slot = slot;
+	v->marker = SWP_MARK | ((uint64_t)slot << SWP_SHIFT);
+	*pte = v->marker;
+	dsb_ish();
+	pmap_tlb_flush_va(vm->vm_pmap, va);
+	vm->vm_pmap->pm_resident--;
+	vm->vm_rss--;
+	nswq++;
+	return 1;
+}
+
 static int
 evict(struct vmspace *vm, vaddr_t va, uint64_t *pte)
 {
@@ -326,6 +548,9 @@ scan_vmspace(struct vmspace *vm)
 					pmap_tlb_flush_asid(vm->vm_pmap);
 					cleared = 0;
 				}
+				freed += swq_flush(vm);
+				if (vm->vm_gen != gen)
+					goto out;
 				int d = vm_lock_release_all(vm);
 				yield();
 				vm_lock_reacquire(vm, d);
@@ -367,7 +592,14 @@ scan_vmspace(struct vmspace *vm)
 				cleared = 1;
 				continue;
 			}
-			freed += evict(vm, va, pte);
+			if (swap_bounce != NULL) {
+				if (!swq_add(vm, va, pte))
+					goto out;
+				if (nswq < SWCL)
+					continue;
+				freed += swq_flush(vm);
+			} else
+				freed += evict(vm, va, pte);
 			if (uvm_page_nfree() >= swap_hiwat)
 				goto out;
 			if (vm->vm_gen != gen)	/* map changed while we slept */
@@ -376,6 +608,7 @@ scan_vmspace(struct vmspace *vm)
 	}
 	goto out;
 out:
+	freed += swq_flush(vm);
 	if (cleared) {
 		dsb_ish();
 		pmap_tlb_flush_asid(vm->vm_pmap);
@@ -393,7 +626,19 @@ pagedaemon(void *arg)
 			tsleep(&pagedaemon_chan, 0, "pgdaemon", hz);
 			continue;
 		}
-		size_t freed = 0;
+		/*
+		 * Idle clean buffers first: dropping one costs at most a
+		 * re-read, and the cache only grows while memory is
+		 * plentiful, so nothing else gives its pages back.
+		 */
+		KERNEL_LOCK();
+		size_t nf = uvm_page_nfree();
+		size_t freed = nf < swap_hiwat ? buf_shrink(swap_hiwat - nf) : 0;
+		KERNEL_UNLOCK();
+		if (uvm_page_nfree() >= swap_hiwat) {
+			wakeup(&uvm_freewait);
+			continue;
+		}
 		/*
 		 * Take a reference on every address space first: scanning
 		 * sleeps on swap I/O, and processes come and go meanwhile.
@@ -491,10 +736,12 @@ swap_on(struct proc *p, const char *upath)
 	    M_WAITOK | M_ZERO);
 	swap_used = 0;
 	strlcpy(swap_path, path, sizeof(swap_path));
+	swap_blk_build(vp);
 	free(path, M_TEMP, MAXPATHLEN);
 	swap_vp = vp;		/* keeps our reference */
-	printf("swap: %s, %u MiB\n", swap_path,
-	    (unsigned)(swap_nslots / (1048576 / PAGE_SIZE)));
+	printf("swap: %s, %u MiB%s\n", swap_path,
+	    (unsigned)(swap_nslots / (1048576 / PAGE_SIZE)),
+	    swap_blk != NULL ? ", direct I/O" : "");
 	wakeup(&pagedaemon_chan);
 	return 0;
 }
@@ -603,6 +850,7 @@ sys_swapctl(struct proc *p, uint64_t *args, register_t *retval)
 		swap_draining = 0;
 		vrele(swap_vp);
 		swap_vp = NULL;
+		swap_blk_free();
 		free(swap_map, M_DEVBUF, 0);
 		free(swap_busy, M_DEVBUF, 0);
 		free(swap_dead, M_DEVBUF, 0);

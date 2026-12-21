@@ -75,6 +75,14 @@ struct vops {
 	int (*vop_poll)(struct vnode *, int events, struct proc *);
 	int (*vop_fsync)(struct vnode *);
 	void (*vop_inactive)(struct vnode *);	/* last reference dropped */
+	/*
+	 * Optional: the device and DEV_BSIZE block holding byte off of a
+	 * regular file, and how many bytes from there are contiguous on
+	 * disk.  ENXIO for a hole.  Swap files use it to do page I/O
+	 * straight to the disk, past the buffer cache.
+	 */
+	int (*vop_bmap)(struct vnode *, off_t off, dev_t *devp,
+	    daddr_t *blknop, size_t *contigp);
 };
 
 struct vnode {

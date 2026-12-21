@@ -321,6 +321,9 @@ uvm_page_nfree(void)
  * ~10 s without any: swap full or the disk gone.  A fixed limit made
  * user faults fail (SIGSEGV) whenever swap I/O was merely slow.
  */
+void buf_bcstats(int64_t *, int64_t *, int64_t *);
+void uvm_swap_counts(int *, int *);
+
 paddr_t
 uvm_page_alloc_wait(int flags)
 {
@@ -348,6 +351,18 @@ uvm_page_alloc_wait(int flags)
 			idle = 0;
 		}
 		lastfree = nfree;
+	}
+	{
+		int64_t nb, bpg, dirty;
+		int stotal, sused;
+		buf_bcstats(&nb, &bpg, &dirty);
+		uvm_swap_counts(&stotal, &sused);
+		printf("uvm: no page after 10 s idle: free %zu lowat %zu, "
+		    "bufcache %lld pages (%lld dirty bufs), swap out %llu "
+		    "drops %llu, slots %d/%d\n", (size_t)nfree, swap_lowat,
+		    (long long)bpg, (long long)dirty,
+		    (unsigned long long)swap_pageouts,
+		    (unsigned long long)swap_drops, sused, stotal);
 	}
 	return 0;
 }
