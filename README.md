@@ -14,12 +14,6 @@
 
 ![An Arduino UNO Q running unoq, with a duo app on the LED matrix](docs/img/board.jpg)
 
-> [!IMPORTANT]
-> **AI-generated.** The kernel, the drivers, the build system, the tests, the documentation and
-> this README were written by AI agents (Anthropic's Claude via Claude Code, and Devin), with a
-> human directing them. Every number here was measured on the board or in QEMU, but nothing has
-> been reviewed by an independent human expert. Treat it accordingly.
-
 ```sh
 tools/build-userland.sh        # OpenBSD libs and programs, packed into a ramdisk
 make                           # kernel + EFI loader, ramdisk embedded
@@ -39,6 +33,8 @@ tools/qemu-run.sh 40 input.txt # boot it in QEMU and type input.txt into the she
 
 This is a hobby kernel for one board. It is **not** a general-purpose OS (see
 [When to use something else](#when-to-use-something-else)).
+
+Booting in QEMU, then tmux and top:
 
 ![Booting in QEMU, then tmux and top](docs/img/boot.gif)
 
@@ -118,10 +114,6 @@ has only wins. **Linux still wins elsewhere**: zstd, Lua, larger SQLite jobs, pi
 | Random 4 KiB eMMC read | 178 us | 214 us | **1.2×** |
 | TCP over USB, host to board | 33.6 MiB/s | 29.3 MiB/s | **1.15×** |
 
-Compared with Arduino's Linux on the same board (2026-12-20):
-
-![unoq speed divided by Linux speed, 13 measurements](docs/img/versus-linux.png)
-
 ## When to use something else
 
 - **A server you can log into.** There is no sshd yet; you manage the board over the USB
@@ -182,20 +174,6 @@ The images are made by `tools/media/terminal.py` (QEMU recordings) and `tools/me
 | [netport.md](docs/netport.md) | how OpenBSD's network stack was ported |
 | [giant-lock.md](docs/giant-lock.md), [nogiant.md](docs/nogiant.md) | locking, and taking the giant lock out |
 | [leak-audit.md](docs/leak-audit.md), [review-2026-12-20.md](docs/review-2026-12-20.md) | audits of the kernel |
-
-## Credits and sources
-
-- **AI:** Anthropic's Claude (through Claude Code) and Devin wrote the code, with a human directing.
-- **[OpenBSD](https://github.com/openbsd/src)**, commit `01f949d` (2026-11-15): the userland in `contrib/openbsd`,
-  the network stack, pf, WireGuard and other files in `sys/` that carry OpenBSD's headers.
-- **GNU mtools 4.0.48** in `contrib/`; **Arm Optimized Routines** for the libc string functions.
-- **Schedulers:** EEVDF (Stoica and Abdel-Wahab) and BORE's burst penalty, written from the papers.
-- **Hardware protocols:** JEDEC eMMC 5.1, the Linux kernel's `sdhci-msm` and `anx7625` drivers as references,
-  and the Arduino UNO Q schematic and datasheet.
-
-This public repository is a filtered copy of the development one: proprietary vendor
-firmware, build caches and private addresses were removed from its whole history. Dates are the real ones,
-but commit ids differ, so ids quoted in the documents may not resolve here.
 
 ## License
 
