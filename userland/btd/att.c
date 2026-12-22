@@ -114,22 +114,71 @@ att_free(struct conn *c)
 	c->att = NULL;
 }
 
-/* ---- server: who we are, nothing else yet ---- */
+/* ---- server: who we are, and the terminal ---- */
+
+/*
+ * The terminal is the "Nordic UART Service", which terminal programs for
+ * phones know: the client writes keys to one characteristic and gets output
+ * as notifications from the other.
+ */
+#define NUS(n) "\x9e\xca\xdc\x24\x0e\xe5\xa9\xe0\x93\xf3\xa3\xb5" n \
+	"\x00\x40\x6e"
+#define T_UUID128	0xffff		/* type is the 128-bit uuid */
+#define H_TERM_IN	9
+#define H_TERM_CCC	12
 
 static const struct attr {
 	uint16_t type;
 	const char *val;
 	uint8_t	 len;
 	uint16_t end;			/* services: last handle */
+	const char *uuid;
+	uint8_t	 locked;		/* only for verified devices */
 } db[] = {
-	[1] = { 0x2800, "\x00\x18", 2, 5 },		/* Generic Access */
-	[2] = { 0x2803, "\x02\x03\x00\x00\x2a", 5, 0 },
-	[3] = { 0x2a00, "unoq", 4, 0 },			/* name */
-	[4] = { 0x2803, "\x02\x05\x00\x01\x2a", 5, 0 },
-	[5] = { 0x2a01, "\x80\x00", 2, 0 },		/* a computer */
-	[6] = { 0x2800, "\x01\x18", 2, 6 },		/* Generic Attribute */
+	[1] = { 0x2800, "\x00\x18", 2, 5, NULL, 0 },	/* Generic Access */
+	[2] = { 0x2803, "\x02\x03\x00\x00\x2a", 5, 0, NULL, 0 },
+	[3] = { 0x2a00, "unoq", 4, 0, NULL, 0 },		/* name */
+	[4] = { 0x2803, "\x02\x05\x00\x01\x2a", 5, 0, NULL, 0 },
+	[5] = { 0x2a01, "\x80\x00", 2, 0, NULL, 0 },	/* a computer */
+	[6] = { 0x2800, "\x01\x18", 2, 6, NULL, 0 }, /* Generic Attribute */
+	[7] = { 0x2800, NUS("\x01"), 16, 12, NULL, 0 },
+	[8] = { 0x2803, "\x0c\x09\x00" NUS("\x02"), 19, 0, NULL, 0 },
+	[H_TERM_IN] = { T_UUID128, "", 0, 0, NUS("\x02"), 1 },
+	[10] = { 0x2803, "\x10\x0b\x00" NUS("\x03"), 19, 0, NULL, 0 },
+	[H_TERM_OUT] = { T_UUID128, "", 0, 0, NUS("\x03"), 1 },
+	[H_TERM_CCC] = { 0x2902, "\0\0", 2, 0, NULL, 1 },
 };
 #define NDB	((unsigned)(sizeof(db) / sizeof(db[0])))
+
+static int
+allowed(struct conn *c, unsigned h)
+{
+	return !db[h].locked || (c->encrypted && c->mitm);
+}
+
+/* 0, or an ATT error */
+static uint8_t
+write_attr(struct conn *c, unsigned h, const uint8_t *p, size_t n)
+{
+	if (h == 0 || h >= NDB)
+		return 0x01;
+	if (!allowed(c, h))
+		return 0x05;		/* makes the other side pair */
+	if (h == H_TERM_IN) {
+		term_input(c, p, n);
+		return 0;
+	}
+	if (h == H_TERM_CCC) {
+		if (n != 2)
+			return 0x0d;
+		if (!(p[0] & 1))
+			term_close(c);
+		else if (c->term == NULL && term_open(c) < 0)
+			return 0x11;
+		return 0;
+	}
+	return 0x03;
+}
 
 static void
 att_error(struct conn *c, uint8_t op, unsigned h, uint8_t code)
@@ -168,13 +217,21 @@ serve(struct conn *c, const uint8_t *p, size_t n)
 			return;
 		}
 		r[0] = 0x05;
-		r[1] = 1;
 		len = 2;
-		for (h = lo; h < NDB && h <= hi && len + 4 <= c->mtu; h++) {
+		for (h = lo; h < NDB && h <= hi; h++) {
+			size_t k = db[h].uuid ? 18 : 4;	/* one size only */
+
+			if ((each && k != each) || len + k > c->mtu)
+				break;
+			each = k;
 			put16(r + len, h);
-			put16(r + len + 2, db[h].type);
-			len += 4;
+			if (db[h].uuid)
+				memcpy(r + len + 2, db[h].uuid, 16);
+			else
+				put16(r + len + 2, db[h].type);
+			len += k;
 		}
+		r[1] = each == 18 ? 2 : 1;
 		if (len == 2)
 			att_error(c, op, lo, 0x0a);
 		else
@@ -218,11 +275,18 @@ serve(struct conn *c, const uint8_t *p, size_t n)
 		}
 		r[0] = (uint8_t)(op + 1);
 		len = 2;
-		for (h = lo; h < NDB && h <= hi; h++) {
+		for (h = lo; h < NDB && h <= hi && t && t != T_UUID128; h++) {
 			size_t k = (op == 0x10 ? 4u : 2u) + db[h].len;
 
 			if (db[h].type != t)
 				continue;
+			if (!allowed(c, h)) {
+				if (len == 2) {
+					att_error(c, op, h, 0x05);
+					return;
+				}
+				break;
+			}
 			if ((each && k != each) || len + k > c->mtu)
 				break;
 			each = k;
@@ -246,6 +310,8 @@ serve(struct conn *c, const uint8_t *p, size_t n)
 		lo = op == 0x0c ? get16(p + 3) : 0;
 		if (h == 0 || h >= NDB)
 			att_error(c, op, h, 0x01);
+		else if (!allowed(c, h))
+			att_error(c, op, h, 0x05);
 		else if (lo > db[h].len)
 			att_error(c, op, h, 0x07);
 		else {
@@ -261,7 +327,14 @@ serve(struct conn *c, const uint8_t *p, size_t n)
 		if (n < 3)
 			break;
 		h = get16(p + 1);
-		att_error(c, op, h, h == 0 || h >= NDB ? 0x01 : 0x03);
+		if ((r[0] = write_attr(c, h, p + 3, n - 3)) != 0)
+			att_error(c, op, h, r[0]);
+		else
+			l2cap_send(c, CID_ATT, "\x13", 1);
+		return;
+	case 0x52:				/* the same without an answer */
+		if (n >= 3)
+			write_attr(c, get16(p + 1), p + 3, n - 3);
 		return;
 	default:
 		if (!(op & 0x40))		/* commands get no answer */

@@ -39,7 +39,8 @@ static int nseen;
 
 /* the one long job: a scan, or pairing */
 static struct client *job;
-static enum { J_NONE, J_SCAN, J_FIND, J_CONNECT, J_PAIR } stage;
+static enum { J_NONE, J_SCAN, J_FIND, J_CONNECT, J_PAIR,
+	J_ACCEPT } stage;
 static char job_name[64];
 static bdaddr_t job_addr;
 static int job_type;			/* -1: not known yet */
@@ -67,6 +68,7 @@ drop(struct client *k)
 		    (c = conn_by_addr((uint8_t)job_type, &job_addr)) != NULL)
 			conn_close(c, 0x13);
 		stage = J_NONE;
+		le_accept(0);
 		le_scan(0);
 	}
 }
@@ -155,6 +157,7 @@ job_end(const char *err)
 		le_connect_stop();
 	stage = J_NONE;
 	job = NULL;
+	le_accept(0);
 	le_scan(0);
 	if (k != NULL)
 		say(k, err ? "!%s" : ".", err);
@@ -193,6 +196,9 @@ job_timeout(void *arg)
 		break;
 	case J_FIND:
 		job_end("not found; is it in pairing mode?");
+		break;
+	case J_ACCEPT:
+		job_end("nobody came");
 		break;
 	case J_CONNECT:
 		job_end("it does not answer");
@@ -287,9 +293,16 @@ ctl_paired(struct conn *c, const char *err)
 }
 
 int
-ctl_agent(void)
+ctl_agent(struct conn *c)
 {
-	return stage == J_PAIR && job != NULL;
+	if (stage == J_ACCEPT && !c->central) {	/* the one we wait for */
+		stage = J_PAIR;
+		timer_del(job_timeout, NULL);
+		job_type = c->type;
+		job_addr = c->addr;
+		say(job, "%s wants to pair", addr_str(&c->addr));
+	}
+	return job != NULL && is_job(c);
 }
 
 void
@@ -358,9 +371,10 @@ command(struct client *k, char *line)
 			if (c && hog_battery(c) >= 0)
 				snprintf(bat, sizeof(bat), ", battery %d %%",
 				    hog_battery(c));
-			say(k, "%s %s%s%s%s%s%s", addr_str(&b->addr),
+			say(k, "%s %s%s%s%s%s%s%s", addr_str(&b->addr),
 			    c ? "connected" : b->stale ?
 			    "has forgotten us, pair again" : "away", b->hid ? ", input" : "",
+			    c && c->term ? ", terminal" : "",
 			    b->mitm ? "" : ", unverified", bat,
 			    b->name[0] ? " " : "", b->name);
 		}
@@ -398,6 +412,17 @@ command(struct client *k, char *line)
 		say(k, "looking for %s", arg);
 		timer_set(job_timeout, NULL, 30000);
 		le_scan(1);
+	} else if (!strcmp(line, "accept")) {
+		if (stage != J_NONE) {
+			say(k, "!busy with another scan or pairing");
+			return;
+		}
+		job = k;
+		stage = J_ACCEPT;
+		say(k, "waiting two minutes; connect to \"unoq\" and open its "
+		    "terminal (UART) service");
+		timer_set(job_timeout, NULL, 120000);
+		le_accept(1);
 	} else if (!strcmp(line, "forget")) {
 		if ((b = bond_named(arg)) == NULL) {
 			say(k, "!not paired with that");

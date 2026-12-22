@@ -125,9 +125,9 @@ smp_new(struct conn *c, int init)
 
 /* our side of a pairing request or response */
 static void
-features(uint8_t *f)
+features(struct conn *c, uint8_t *f)
 {
-	int person = ctl_agent();
+	int person = ctl_agent(c);
 
 	f[1] = person ? 4 : 3;		/* keyboard and display, or nothing */
 	f[2] = 0;			/* no out-of-band data */
@@ -144,7 +144,7 @@ smp_pair(struct conn *c)
 		return -1;
 	s = smp_new(c, 1);
 	s->preq[0] = PAIR_REQ;
-	features(s->preq);
+	features(c, s->preq);
 	s->preq[5] = 0;
 	s->preq[6] = KEY_ENC | KEY_ID;
 	s->expect = PAIR_RSP;
@@ -473,14 +473,14 @@ got_request(struct conn *c, const uint8_t *p)
 		fail(c, E_UNSPEC, 1);
 		return;
 	}
-	if (!ctl_agent()) {		/* only while someone is watching */
+	if (!ctl_agent(c)) {		/* only while someone is watching */
 		fail(c, E_NOPAIR, 1);
 		return;
 	}
 	s = smp_new(c, 0);
 	memcpy(s->preq, p, 7);
 	s->pres[0] = PAIR_RSP;
-	features(s->pres);
+	features(c, s->pres);
 	s->pres[5] = p[5] & KEY_ID;
 	s->pres[6] = p[6] & KEY_ENC;
 	if (p[4] < 16) {

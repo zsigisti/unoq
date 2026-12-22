@@ -96,6 +96,7 @@ main(int argc, char **argv)
 			return 1;
 		}
 	signal(SIGPIPE, SIG_IGN);
+	signal(SIGCHLD, SIG_IGN);	/* terminals' logins: no zombies */
 	setvbuf(stderr, NULL, _IOLBF, 0);
 	if (store_load() < 0)
 		return 1;

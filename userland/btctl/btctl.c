@@ -14,6 +14,7 @@ static const char usage[] =
 "  status               our address and the paired devices\n"
 "  scan [seconds]       list devices in range\n"
 "  pair address|name    pair with a device (put it in pairing mode first)\n"
+"  accept               let a phone or computer pair, for a terminal here\n"
 "  forget address|name  remove a pairing\n"
 "  input                print key, button and movement events\n"
 "  events               print connections as they come and go\n";

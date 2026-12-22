@@ -204,6 +204,8 @@ hci_init(void)
 	if ((st = hci_cmd(HCI_OP(3, 0x01), evmask, 8, NULL, NULL)) != 0 ||
 	    (st = hci_cmd(HCI_OP(8, 0x01), lemask, 8, NULL, NULL)) != 0)
 		goto bad;
+	/* stay on the 1 Mbit/s radio mode, whatever the other side asks for */
+	hci_cmd(HCI_OP(8, 0x31), "\0\1\1", 3, NULL, NULL);
 	return 0;
 bad:
 	blog("controller setup failed (%d)", st);

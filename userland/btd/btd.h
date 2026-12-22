@@ -158,6 +158,8 @@ struct conn {
 	struct smp *smp;
 	struct att_client *att;
 	struct hog *hog;
+	struct term *term;
+	unsigned queued;		/* ACL fragments not yet in the chip */
 	int	 dead;
 };
 extern struct conn *conns;
@@ -175,6 +177,7 @@ int	 le_connect(uint8_t, const bdaddr_t *);	/* once, for pairing */
 void	 le_connect_stop(void);
 void	 le_update(void);
 void	 le_bonds_changed(void);
+void	 le_accept(int);		/* let new devices find us */
 
 /* smp.c: pairing */
 void	 smp_input(struct conn *, const uint8_t *, size_t);
@@ -200,6 +203,13 @@ void	 hog_free(struct conn *);
 void	 hog_drop(struct bond *);
 int	 hog_battery(struct conn *);		/* percent, or -1 */
 void	 hog_notify(struct conn *, uint16_t, const uint8_t *, size_t);
+
+/* term.c: a root shell for a paired phone or computer */
+int	 term_open(struct conn *);
+void	 term_close(struct conn *);
+void	 term_input(struct conn *, const uint8_t *, size_t);
+void	 term_room(struct conn *);	/* packets went out */
+#define H_TERM_OUT	11		/* its attribute handle */
 
 /* hid.c: report descriptors, no I/O */
 struct hid_field {
@@ -242,7 +252,7 @@ void	 ctl_advert(uint8_t, const bdaddr_t *, const uint8_t *, size_t, int);
 void	 ctl_connected(struct conn *);
 void	 ctl_closed(struct conn *, int);
 void	 ctl_paired(struct conn *, const char *);	/* NULL: worked */
-int	 ctl_agent(void);		/* is someone there to answer? */
+int	 ctl_agent(struct conn *);	/* is someone there to answer? */
 void	 ctl_ask(struct conn *, int, uint32_t);	/* ASK_* */
 #define ASK_SHOW	0		/* type this number on the device */
 #define ASK_COMPARE	1		/* same number on both? */
