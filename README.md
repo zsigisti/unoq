@@ -84,35 +84,36 @@ Measured on the board unless it says QEMU.
 ## Where unoq beats Linux
 
 Same board, same day, against the Linux that Arduino ships for it (kernel 7.0). This list
-has only wins. **Linux still wins elsewhere**: zstd, Lua, larger SQLite jobs, pipelined Redis,
-`git grep`, and unpacking files onto the eMMC. Every result, both ways, is in
+has only wins. **Linux still wins elsewhere**: Lua, larger SQLite jobs, pipelined Redis, zstd
+on 4 threads, and unpacking files onto the eMMC. Every result, both ways, is in
 **[docs/performance.md](docs/performance.md)**.
 
 | Real programs | unoq | Linux | |
 |---|---|---|---|
-| Redis, pause when a background save starts | 1.1 ms | 11.0 ms | **10×** |
-| Delete a source tree on the eMMC, and sync | 50 ms | 145 ms | **2.9×** |
-| Unpack a 30 MB tar in RAM (each system's own `tar`) | 82 ms | 170 ms | **2.1×** |
-| Shell script that starts 500 programs | 721 ms | 1.11 s | **1.5×** |
-| Redis SET / GET / LPUSH, one request at a time | 39 k/s | 25.6 k/s | **1.5×** |
-| SQLite in RAM, 1000 inserts, a transaction each | 163 ms | 204 ms | **1.26×** |
-| `git status` with nothing cached | 723 ms | 802 ms | **1.11×** |
-| Compile Lua three times, one file at a time | 849 ms | 918 ms | **1.08×** |
-| `git add` + `commit` of Redis, in RAM | 1.62 s | 1.73 s | **1.06×** |
+| Redis, pause when a background save starts | 1.0 ms | 11.0 ms | **11×** |
+| Delete a source tree on the eMMC, and sync | 60 ms | 145 ms | **2.4×** |
+| Unpack a 30 MB tar in RAM (each system's own `tar`) | 76 ms | 170 ms | **2.2×** |
+| Redis SET / GET / LPUSH, one request at a time | 40 k/s | 25.6 k/s | **1.6×** |
+| Shell script that starts 500 programs | 725 ms | 1.11 s | **1.5×** |
+| SQLite in RAM, 1000 inserts, a transaction each | 164 ms | 204 ms | **1.24×** |
+| `git status` with nothing cached | 710 ms | 802 ms | **1.13×** |
+| Compile Lua three times, one file at a time | 832 ms | 918 ms | **1.10×** |
+| `git add` + `commit` of Redis, in RAM | 1.58 s | 1.73 s | **1.10×** |
+| Decompress 30 MB with zstd | 250 ms | 267 ms | **1.07×** |
 
 | Kernel | unoq | Linux | |
 |---|---|---|---|
-| Wake up from a 2 ms sleep, late by | 2.6 us | 60 us | **23×** |
-| Start a program (fork + exec + wait) | 310 us | 1.35 ms | **4.3×** |
-| 4 processes touching new memory | 9288/s | 2720/s | **3.4×** |
-| Fork a process with 256 MiB in use | 0.20 ms | 0.65 ms | **3.2×** |
-| Pipe round trip | 6.9 us | 17.0 us | **2.5×** |
+| Wake up from a 2 ms sleep, late by | 2.5 us | 60 us | **24×** |
+| Start a program (fork + exec + wait) | 318 us | 1.35 ms | **4.2×** |
+| 4 processes touching new memory | 9497/s | 2720/s | **3.5×** |
+| Fork a process with 256 MiB in use | 0.21 ms | 0.65 ms | **3.1×** |
+| Pipe round trip | 6.8 us | 17.0 us | **2.5×** |
 | 60 Hz UI frames missed on a fully loaded machine | 0 of 300 | 69-102 of 300 | |
-| Page fault on a cached file | 0.42 us | 0.80 us | **1.9×** |
-| Raw eMMC read in 64 KiB requests | 246 MB/s | 136 MB/s | **1.8×** |
+| Page fault on a cached file | 0.45 us | 0.80 us | **1.8×** |
+| Raw eMMC read in 64 KiB requests | 251 MB/s | 136 MB/s | **1.8×** |
 | System call | 221 ns | 332 ns | **1.5×** |
-| Random 4 KiB eMMC read | 178 us | 214 us | **1.2×** |
-| TCP over USB, host to board | 33.6 MiB/s | 29.3 MiB/s | **1.15×** |
+| Random 4 KiB eMMC read | 179 us | 214 us | **1.2×** |
+| TCP over USB, host to board | 33.0 MiB/s | 29.3 MiB/s | **1.13×** |
 
 ## When to use something else
 

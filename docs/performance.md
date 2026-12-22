@@ -22,41 +22,48 @@ run on Linux, and by small C programs that isolate one path (examples below).
 
 ## unoq and Linux today: crux (2026-12-22)
 
-Same board, same day. unoq is `7ab259c`, the default build: **one** full run of
+Same board, same day. unoq is `d780c60`, the default build, three full runs of
 `crux unoq --peer`. Linux is Arduino's own kernel (7.0.0-g122c2c22d838), booted once from a
-RAM-only root by `tools/linux-bench.sh`: two runs, shown as a range. Neither system changes
-the CPU clock, and the equal CPU scores confirm it. A difference under 3 % is a tie.
+RAM-only root by `tools/linux-bench.sh`, two runs. The median comes first and the range in
+brackets. The last column compares medians (for Linux, the middle of its two runs); under
+3 % is a tie.
 
 | Measurement | unoq | Linux | Ahead |
 |---|---|---|---|
-| CPU score, 1 / 4 threads | 131 / 428 | 131-132 / 428-430 | tie |
-| STREAM copy | 4.76 GB/s | 4.62-4.86 GB/s | tie |
-| STREAM scale | 4.66 GB/s | 4.39-4.90 GB/s | tie |
-| STREAM add | 3.24 GB/s | 3.60-3.67 GB/s | Linux 1.12× |
-| STREAM triad | 3.10 GB/s | 3.42-3.46 GB/s | Linux 1.11× |
+| CPU score, 1 thread | 131 (130-131) | 131-132 | tie |
+| CPU score, 4 threads | 380 (377-432) | 428-430 | unclear, see below |
+| STREAM copy | 4.82 GB/s (4.74-4.83) | 4.62-4.86 GB/s | tie |
+| STREAM scale | 4.52 GB/s (4.51-4.63) | 4.39-4.90 GB/s | tie |
+| STREAM add | 3.22 GB/s (3.20-3.24) | 3.60-3.67 GB/s | Linux 1.13× |
+| STREAM triad | 3.05 GB/s (2.98-3.05) | 3.42-3.46 GB/s | Linux 1.13× |
 | system call (getppid) | 221 ns | 330-334 ns | **unoq 1.50×** |
-| pipe round trip | 6.9 us | 17.0 us | **unoq 2.5×** |
-| pipe round trip, 8 CPU hogs | 8.0 us | 16.5 us | **unoq 2.1×** |
-| fork + wait | 174 us | 242-244 us | **unoq 1.40×** |
-| fork + wait, 256 MiB touched | 204 us | 646-657 us | **unoq 3.2×** |
-| fork + exec + wait | 310 us | 1345-1351 us | **unoq 4.3×** |
-| page fault, anonymous | 425 ns | 430-431 ns | tie |
-| page fault, cached file | 419 ns | 796-803 ns | **unoq 1.9×** |
-| 2 ms sleep wakes late, idle | 2.6 us | 59.8 us | **unoq 23×** |
-| 2 ms sleep wakes late, 8 hogs | 3.0 us | 58.9 us | **unoq 20×** |
-| UI frame (6 ms of work every 16 ms), 8 hogs | 6.0 ms, 0 of 300 missed | 14.1 ms, 69-102 missed | **unoq 2.4×** |
-| raw eMMC sequential read | 235 MB/s | 233 MB/s | tie |
-| same, 8 CPU hogs | 249 MB/s | 208-213 MB/s | **unoq 1.18×** |
-| raw eMMC, 64 KiB requests | 246 MB/s | 136 MB/s | **unoq 1.8×** |
-| raw eMMC, random 4 KiB | 178 us | 214 us | **unoq 1.20×** |
-| cached file read, 64 KiB | 2244 MB/s | 1869-1874 MB/s | **unoq 1.20×** |
-| TCP over USB, board to host | 37.9 MiB/s | 43.5 MiB/s | Linux 1.15× |
-| TCP over USB, host to board | 33.6 MiB/s | 29.1-29.5 MiB/s | **unoq 1.15×** |
-| 4 processes: getppid | 7.16 M/s | 4.6 M/s | **unoq 1.6×** |
-| 4 processes: 1 MiB of anonymous faults | 9288/s | 2720/s | **unoq 3.4×** |
-| 4 threads: 1 MiB of anonymous faults | 6955/s | 2136-2162/s | **unoq 3.2×** |
-| 4 processes: mmap + munmap | 968 k/s | 337 k/s | **unoq 2.9×** |
-| 4 processes: fork + wait | 15335/s | 9542-9871/s | **unoq 1.6×** |
+| pipe round trip | 6.8 us | 17.0 us | **unoq 2.5×** |
+| pipe round trip, 8 CPU hogs | 9.0 us (7.8-9.2) | 16.5 us | **unoq 1.8×** |
+| fork + wait | 176 us (172-177) | 242-244 us | **unoq 1.38×** |
+| fork + wait, 256 MiB touched | 213 us (204-214) | 646-657 us | **unoq 3.1×** |
+| fork + exec + wait | 318 us (310-318) | 1345-1351 us | **unoq 4.2×** |
+| page fault, anonymous | 424 ns | 430-431 ns | tie |
+| page fault, cached file | 449 ns (448-481) | 796-803 ns | **unoq 1.8×** |
+| 2 ms sleep wakes late, idle | 2.5 us (2.4-2.6) | 59.8 us | **unoq 24×** |
+| 2 ms sleep wakes late, 8 hogs | 3.2 us (2.9-3.3) | 58.9 us | **unoq 18×** |
+| UI frame (6 ms of work every 16 ms), 8 hogs | 6.0 ms, 0 of 300 missed | 14.1 ms, 69-102 missed | **unoq 2.3×** |
+| raw eMMC sequential read | 226 MB/s | 233 MB/s | Linux 1.03× |
+| same, 8 CPU hogs | 211 MB/s (211-213) | 208-213 MB/s | tie |
+| raw eMMC, 64 KiB requests | 251 MB/s | 136 MB/s | **unoq 1.8×** |
+| raw eMMC, random 4 KiB | 179 us | 214 us | **unoq 1.20×** |
+| cached file read, 64 KiB | 2283 MB/s (2245-2287) | 1869-1874 MB/s | **unoq 1.22×** |
+| TCP over USB, board to host | 38.8 MiB/s (37.8-40.3) | 43.5 MiB/s | Linux 1.12× |
+| TCP over USB, host to board | 33.0 MiB/s | 29.1-29.5 MiB/s | **unoq 1.13×** |
+| 4 processes: getppid | 5.83 M/s (5.78-7.13) | 4.6 M/s | **unoq 1.27×** |
+| 4 processes: 1 MiB of anonymous faults | 9497/s (9038-9504) | 2720/s | **unoq 3.5×** |
+| 4 threads: 1 MiB of anonymous faults | 6841/s (6836-6909) | 2136-2162/s | **unoq 3.2×** |
+| 4 processes: mmap + munmap | 773 k/s (768-975) | 337 k/s | **unoq 2.3×** |
+| 4 processes: fork + wait | 12556/s (12398-15463) | 9542-9871/s | **unoq 1.29×** |
+
+Two of the three runs came right after ten minutes of full load, and everything on 4 cores was
+12-20 % slower in them. The third, after a rest, gave the high ends of the ranges (432 for the
+CPU score; earlier runs gave 424-433). Heat is the likely reason, not confirmed: there is no
+temperature sensor driver. A reboot made no difference. The Linux runs did not show it.
 
 Not comparable, so left out: file create, write and `fsync` in crux ran on Linux's RAM root
 but on the eMMC under unoq. The disk table below covers files. The cached file read is on
@@ -68,7 +75,7 @@ The same program versions, compiled by the same clang with the same options, on 
 run by the same script (`tools/realapps/`): zstd, Lua 5.4, tcc, git, SQLite, Redis and dash.
 Each is linked statically with its system's own libc: OpenBSD's on unoq, glibc on Linux. `tar`
 is each system's own program, OpenBSD's against GNU's, so that row does not compare kernels
-alone. unoq is `7ab259c`. The outputs are checked (zstd's
+alone. unoq is `d780c60`. The outputs are checked (zstd's
 round trip, file counts, the cloned commit, SQLite's integrity check), and a run with a wrong
 result is dropped.
 
@@ -80,67 +87,67 @@ overlap with a bigger gap it says "unclear" and who is likely ahead. The raw res
 
 | Program | unoq | Linux | Ahead |
 |---|---|---|---|
-| zstd -3, 30 MB | 1.64 s | 1.25 s | Linux 1.31× |
-| zstd -10, 4 threads | 4.05 s | 3.00 s | Linux 1.35× |
-| zstd decompress | 466 ms | 267 ms | Linux 1.75× |
-| Lua: trees, sort, strings, floats | 3.80 s | 2.96 s | Linux 1.28× |
-| compile SQLite (tcc, one file) | 411 ms | 349 ms | Linux 1.18× |
-| compile Lua 3 times, 1 job | 849 ms | 918 ms | **unoq 1.08×** |
-| compile Lua 3 times, 4 jobs | 415 ms | 385 ms | Linux 1.08× |
-| shell script, 500 programs and 500 `$(...)` | 721 ms | 1.11 s | **unoq 1.54×** |
-| git add + commit, Redis source | 1.62 s | 1.73 s | **unoq 1.06×** |
-| git status | 353 ms | 336 ms | Linux 1.05× |
-| git clone | 2.80 s | 2.77 s | tie |
-| git gc | 2.48 s | 2.45 s | tie |
-| git grep | 78 ms | 63 ms (59 ms-72 ms) | Linux 1.24× |
-| SQLite speedtest1, size 20 | 6.01 s | 5.31 s | Linux 1.13× |
-| SQLite, 1000 inserts, a transaction each | 163 ms | 204 ms | **unoq 1.26×** |
-| untar 30 MB (system tar) | 82 ms (77 ms-87 ms) | 170 ms | **unoq 2.07×** |
-| Redis SET | 38 686/s | 25 592/s | **unoq 1.51×** |
-| Redis GET | 38 629/s | 25 543/s | **unoq 1.51×** |
-| Redis LPUSH | 39 370/s | 25 559/s | **unoq 1.54×** |
-| Redis LRANGE 100 | 6 740/s | 10 855/s | Linux 1.61× |
-| Redis SET, 16 per request | 99 206/s | 169 924/s | Linux 1.71× |
-| Redis GET, 16 per request | 125 510/s | 200 200/s | Linux 1.60× |
-| Redis: pause when a save starts (150 MB+) | 1.1 ms | 11.0 ms (10.8 ms-12.1 ms) | **unoq 10.41×** |
+| zstd -3, 30 MB | 1.22 s | 1.25 s | tie |
+| zstd -10, 4 threads | 3.45 s | 3.00 s | Linux 1.15× |
+| zstd decompress | 250 ms | 267 ms | **unoq 1.07×** |
+| Lua: trees, sort, strings, floats | 3.74 s | 2.96 s | Linux 1.27× |
+| compile SQLite (tcc, one file) | 406 ms | 349 ms | Linux 1.16× |
+| compile Lua 3 times, 1 job | 832 ms | 918 ms | **unoq 1.10×** |
+| compile Lua 3 times, 4 jobs | 398 ms | 385 ms | tie |
+| shell script, 500 programs and 500 `$(...)` | 725 ms | 1.11 s | **unoq 1.53×** |
+| git add + commit, Redis source | 1.58 s | 1.73 s | **unoq 1.10×** |
+| git status | 342 ms | 336 ms | tie |
+| git clone | 2.74 s | 2.77 s | tie |
+| git gc | 2.43 s | 2.45 s | tie |
+| git grep | 70 ms (65 ms-76 ms) | 63 ms (59 ms-72 ms) | unclear, Linux likely |
+| SQLite speedtest1, size 20 | 5.93 s | 5.31 s | Linux 1.12× |
+| SQLite, 1000 inserts, a transaction each | 164 ms | 204 ms | **unoq 1.24×** |
+| untar 30 MB (system tar) | 76 ms | 170 ms | **unoq 2.23×** |
+| Redis SET | 40 157/s | 25 592/s | **unoq 1.57×** |
+| Redis GET | 40 211/s | 25 543/s | **unoq 1.57×** |
+| Redis LPUSH | 41 299/s | 25 559/s | **unoq 1.62×** |
+| Redis LRANGE 100 | 6 747/s | 10 855/s | Linux 1.61× |
+| Redis SET, 16 per request | 101 217/s | 169 924/s | Linux 1.68× |
+| Redis GET, 16 per request | 127 962/s | 200 200/s | Linux 1.56× |
+| Redis: pause when a save starts (150 MB+) | 1.0 ms | 11.0 ms (10.8 ms-12.1 ms) | **unoq 10.75×** |
 
 **On the eMMC (FFS on unoq, ext4 on Linux)**
 
 | Program | unoq | Linux | Ahead |
 |---|---|---|---|
-| compile Lua 3 times, 1 job | 868 ms | 965 ms (938 ms-1.41 s) | **unoq 1.11×** |
-| compile Lua 3 times, 4 jobs | 423 ms | 400 ms | Linux 1.06× |
-| shell script, 500 programs and 500 `$(...)` | 712 ms | 1.18 s (1.11 s-1.24 s) | **unoq 1.66×** |
-| git add + commit, Redis source | 3.50 s (2.48 s-3.90 s) | 2.30 s (2.09 s-3.52 s) | unclear, Linux likely |
-| git status | 366 ms | 351 ms (350 ms-1.04 s) | tie |
-| git clone | 4.82 s (3.43 s-5.23 s) | 3.31 s (2.87 s-5.48 s) | unclear, Linux likely |
-| git gc | 3.24 s | 3.09 s (2.91 s-3.26 s) | tie |
-| git grep | 80 ms | 66 ms (63 ms-73 ms) | Linux 1.22× |
-| SQLite speedtest1, size 20 | 20.36 s | 15.39 s (13.97 s-17.76 s) | Linux 1.32× |
-| SQLite, 1000 inserts, a transaction each | 7.09 s (6.97 s-9.64 s) | 6.72 s (5.36 s-6.97 s) | Linux 1.05× |
-| untar 30 MB (system tar) | 480 ms (435 ms-526 ms) | 269 ms | Linux 1.78× |
-| untar 30 MB + sync | 881 ms (842 ms-2.28 s) | 2.03 s (608 ms-2.15 s) | unclear, unoq likely |
-| remove the tree + sync | 50 ms | 145 ms | **unoq 2.91×** |
-| git status, nothing cached | 723 ms | 802 ms | **unoq 1.11×** |
-| git grep, nothing cached | 435 ms | 223 ms | Linux 1.96× |
-| read 30 MB, not cached | 143 ms | 128 ms | Linux 1.12× |
+| compile Lua 3 times, 1 job | 852 ms | 965 ms (938 ms-1.41 s) | **unoq 1.13×** |
+| compile Lua 3 times, 4 jobs | 406 ms | 400 ms | tie |
+| shell script, 500 programs and 500 `$(...)` | 725 ms | 1.18 s (1.11 s-1.24 s) | **unoq 1.63×** |
+| git add + commit, Redis source | 2.65 s (2.46 s-4.93 s) | 2.30 s (2.09 s-3.52 s) | unclear, Linux likely |
+| git status | 355 ms | 351 ms (350 ms-1.04 s) | tie |
+| git clone | 5.11 s (4.74 s-6.25 s) | 3.31 s (2.87 s-5.48 s) | unclear, Linux likely |
+| git gc | 3.20 s | 3.09 s (2.91 s-3.26 s) | tie |
+| git grep | 72 ms (68 ms-78 ms) | 66 ms (63 ms-73 ms) | tie |
+| SQLite speedtest1, size 20 | 20.35 s | 15.39 s (13.97 s-17.76 s) | Linux 1.32× |
+| SQLite, 1000 inserts, a transaction each | 8.33 s (6.97 s-8.41 s) | 6.72 s (5.36 s-6.97 s) | unclear, Linux likely |
+| untar 30 MB (system tar) | 494 ms | 269 ms | Linux 1.83× |
+| untar 30 MB + sync | 874 ms (808 ms-894 ms) | 2.03 s (608 ms-2.15 s) | unclear, unoq likely |
+| remove the tree + sync | 60 ms (51 ms-70 ms) | 145 ms | **unoq 2.41×** |
+| git status, nothing cached | 710 ms | 802 ms | **unoq 1.13×** |
+| git grep, nothing cached | 432 ms | 223 ms | Linux 1.94× |
+| read 30 MB, not cached | 145 ms | 128 ms | Linux 1.13× |
 
 On the eMMC, the results vary a lot from run to run, on both systems. Linux used ext4 on the
 blocks of a file that unoq lent it, so both were on the same card.
 
 ### Where Linux wins, and why
 
-- **zstd, and part of tcc:** a compiler default. clang's OpenBSD target reads unaligned words
-  one byte at a time, which makes zstd's loops about three times as long. With
-  `-munaligned-access`, on the same kernel, zstd -3 took 1.24-1.25 s (Linux 1.24-1.26) and
-  decompression 248-252 ms (Linux 256-271). The builds in these tables do not have it yet.
+- **zstd, before 2026-12-22:** a compiler default. clang's OpenBSD target reads unaligned words
+  one byte at a time. Building with `-munaligned-access` took zstd -3 from 1.64 to 1.22 s and
+  decompression from 466 to 250 ms, level with or ahead of Linux. With 4 threads at -10 Linux
+  is still ahead; not looked into yet.
 - **Lua:** OpenBSD's hardened `malloc`. With a plain test allocator the same program took
   2.64 s, against 2.94-2.97 s on Linux and 3.8 s with OpenBSD's `malloc`. The hardening is a
   security feature and stays on.
 - **Huge pages are not the reason.** Linux with transparent huge pages off gave the same Lua,
   zstd and SQLite times.
-- **Pipelined Redis, `LRANGE`, SQLite, `git grep`:** probably the
-  same two points, since they do much work per system call. Not measured separately.
+- **Pipelined Redis, `LRANGE`, SQLite, tcc:** not measured separately. They do much work
+  per system call, so `malloc` and the C library probably matter most.
 - **Unpacking files and SQLite on the eMMC, `git grep` with nothing cached:** not looked into yet.
 - **STREAM add and triad, TCP from board to host:** cause not confirmed.
 
@@ -378,6 +385,16 @@ Two bugs, one old and one new:
   one `glocktest` run in QEMU and then none of 6. With random delays in that window it
   crashed in the first run, and the fixed kernel passed 11 of 11 with more delays added.
   forktest does not catch this one, even with the delays; glocktest does.
+
+## A lost-memory bug the benchmark found (2026-12-22)
+
+One `git clone` in 36 failed. `mmap` with `MAP_FIXED | __MAP_NOREPLACE` checked that the range
+was free before it took the address-space lock, and mapped it afterwards. Another thread's
+`mmap` could get the range in between, and its memory was then thrown away. OpenBSD's
+`realloc()` grows blocks that way, so threads lost each other's data: about 8 % of
+`git pack-objects` runs crashed or read a wrong object. The check has been racy since `mmap`
+left the giant lock. Fixed in `d780c60` (122 runs without a failure); `tests/mem/thrmemtest`
+fails on the old kernel within seconds.
 
 ## Landed 2026-12-21 (buffer cache, exact sleeps)
 
