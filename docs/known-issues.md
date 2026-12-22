@@ -47,11 +47,18 @@ first within each section.
   rc (`bluetooth=YES`), log in /var/log/btd; `btctl scan|pair|status|input`.
   Works on the board (2026-12-22): firmware at 3 Mbaud in 1.5 s, LE scan,
   pairing with number comparison, keyboards and mice over GATT, reconnecting.
-  Tested over the radio against BlueZ playing a keyboard (tests/bt/blekbd.py),
-  not yet with a bought one. Limits: pairing with a passkey and the pre-4.2
-  method are only tested on the host; no classic Bluetooth, no serial link, no
-  audio yet; keys are only reported (`btctl input`), nothing types them into
-  a terminal.
+  A terminal for a phone or PC: `btctl accept` on the board, then
+  tools/btterm.py on Linux, or an app that knows the Nordic UART Service. It
+  is root's shell, so only a device whose number was confirmed on both sides
+  gets it, and without `accept` or such a device the board does not advertise.
+  About 30 ms per command, 33 kB/s to a Linux laptop; 10 of 10 reconnects.
+  Tested over the radio against BlueZ only (as keyboard: tests/bt/blekbd.py,
+  and as terminal), not yet with a phone or a bought keyboard. Limits: pairing
+  with a passkey and the pre-4.2 method are only tested on the host; no
+  classic Bluetooth and no audio yet; keys are only reported (`btctl input`).
+- Bluetooth's 2 Mbit/s radio mode does not work on this board: links died
+  within a second or crawled at 0.7 kB/s with nearly every long packet
+  repeated. btd tells the chip to stay at 1 Mbit/s. Cause not found.
 - The Bluetooth firmware comes from the build host's linux-firmware package
   (qca/apbtfw11.tlv, apnv11.bin). Without it btd does not start.
 

@@ -69,6 +69,57 @@ cancel_done(int status, const uint8_t *p, size_t n, void *arg)
 	}
 }
 
+/*
+ * Being found: always while someone waits for a new device ("btctl accept"),
+ * and as long as a phone or computer is paired, so that it can come back.
+ * One such connection at a time.
+ */
+static int accepting, advertising;
+
+static void
+advertise(int on)
+{
+	/* 30 to 50 ms, connectable, public address, all channels */
+	static const uint8_t par[15] = { 48, 0, 80, 0, 0, 0, 0, 0, 0, 0, 0,
+	    0, 0, 7, 0 };
+	/* findable, LE only; then our name; the answer has the terminal */
+	static const uint8_t data[32] = { 9, 2, 1, 6, 5, 9, 'u', 'n', 'o',
+	    'q' };
+	static const uint8_t scan[32] = { 18, 17, 7, 0x9e, 0xca, 0xdc, 0x24,
+	    0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5, 1, 0, 0x40, 0x6e };
+	uint8_t b = (uint8_t)on;
+
+	if (on == advertising)
+		return;
+	if (on) {
+		hci_post(HCI_OP(8, 0x06), par, 15, NULL, NULL);
+		hci_post(HCI_OP(8, 0x08), data, 32, NULL, NULL);
+		hci_post(HCI_OP(8, 0x09), scan, 32, NULL, NULL);
+	}
+	hci_post(HCI_OP(8, 0x0a), &b, 1, NULL, NULL);
+	advertising = on;
+}
+
+static int
+want_adverts(void)
+{
+	int want = accepting;
+
+	for (struct conn *c = conns; c; c = c->next)
+		if (!c->central)
+			return 0;
+	for (struct bond *b = bonds; b; b = b->next)
+		want |= !b->hid && b->mitm;
+	return want;
+}
+
+void
+le_accept(int on)
+{
+	accepting = on;
+	le_update();
+}
+
 /* tell the chip about paired devices' keys, to see through their changing
  * addresses, and which of them to connect to */
 static void
@@ -76,6 +127,8 @@ load_lists(void)
 {
 	uint8_t b[39];
 	int irks = 0;
+
+	advertise(0);			/* it refuses changes meanwhile */
 
 	hci_post(HCI_OP(8, 0x2d), "\0", 1, NULL, NULL);
 	hci_post(HCI_OP(8, 0x29), NULL, 0, NULL, NULL);
@@ -112,8 +165,10 @@ le_update(void)
 	if (init == CANCELLING)
 		return;
 	if (init == CONNECTING) {
-		if (want && init_target == have_target && !init_stale)
+		if (want && init_target == have_target && !init_stale) {
+			advertise(want_adverts());
 			return;
+		}
 		init = CANCELLING;
 		hci_post(HCI_OP(8, 0x0e), NULL, 0, cancel_done, NULL);
 		return;
@@ -148,6 +203,7 @@ le_update(void)
 		init_target = have_target;
 		init_stale = 0;
 	}
+	advertise(want_adverts());
 }
 
 void
@@ -283,7 +339,19 @@ connected(const uint8_t *p, size_t n, int enhanced)
 	conns = c;
 	bdbg("connected to %s, handle %u, as %s", addr_str(&c->addr),
 	    c->handle, c->central ? "central" : "peripheral");
+	if (!c->central)
+		advertising = 0;	/* a connection ends it */
 	att_start(c);
+	if (!c->central) {
+		/* every 15 ms, and lost after 4 s; Linux starts out with
+		 * less than half a second, which one bad moment exceeds.
+		 * Longer packets and the fast radio mode are the central's
+		 * to ask for: when both did, the link often died. */
+		static const uint8_t ask[12] = { 0x12, 1, 8, 0, 12, 0, 12, 0,
+		    0, 0, 0x90, 1 };
+
+		l2cap_send(c, CID_SIG, ask, 12);
+	}
 	ctl_connected(c);
 	if (c->central && c->bond && c->bond->have_ltk && !c->smp)
 		conn_encrypt(c, c->bond->ltk, c->bond->ediv, c->bond->rand);
@@ -309,6 +377,7 @@ disconnected(const uint8_t *p, size_t n)
 			break;
 		}
 	slots_used -= c->inflight;
+	term_close(c);
 	hog_free(c);
 	smp_free(c);
 	att_free(c);
@@ -369,6 +438,7 @@ acl_flush(void)
 		if (c != NULL) {
 			slots_used++;
 			c->inflight++;
+			c->queued--;
 			if (h4_send(H4_ACL, f->b, f->n) < 0)
 				btd_restart("cannot send to the chip");
 		}
@@ -402,6 +472,7 @@ l2cap_send(struct conn *c, uint16_t cid, const void *data, size_t n)
 		put16(f->b, c->handle | (at ? 1u << 12 : 0));
 		put16(f->b + 2, (unsigned)k);
 		memcpy(f->b + 4, pkt + at, k);
+		c->queued++;
 		*fragtail = f;
 		fragtail = &f->next;
 	}
@@ -423,6 +494,9 @@ sent(const uint8_t *p, size_t n)
 		slots_used -= k;
 	}
 	acl_flush();
+	for (struct conn *c = conns; c; c = c->next)
+		if (c->term && c->queued == 0)
+			term_room(c);
 }
 
 /* LE signalling: the peripheral asks for other connection timing */

@@ -25,7 +25,13 @@ static char evlog[4096];
 struct bond *bonds; const char *store_dir;
 
 void btd_restart(const char *w) { printf("restart: %s\n", w); abort(); }
-int ctl_agent(void) { return agent; }
+int ctl_agent(struct conn *c) { (void)c; return agent; }
+static int opened; static char typed[64];
+int term_open(struct conn *c) { opened++; c->term = malloc(1); return 0; }
+void term_close(struct conn *c) { free(c->term); c->term = NULL; }
+void term_input(struct conn *c, const uint8_t *p, size_t n)
+{ (void)c; snprintf(typed, sizeof(typed), "%.*s", (int)n, (const char *)p); }
+void term_room(struct conn *c) { (void)c; }
 void ctl_ask(struct conn *c, int w, uint32_t v)
 { if (nask < 2) { ask_what[nask] = w; ask_v[nask] = v; ask_c[nask++] = c; } }
 void ctl_paired(struct conn *c, const char *e)
@@ -178,6 +184,55 @@ static void pair(const char *what, int sc, int want_ask)
 	closeall();
 	bonds_free();
 	wrong = 0;
+}
+
+static int att_err; static uint8_t att_last[64]; static size_t att_n;
+static void answer(struct conn *c, int err, const uint8_t *p, size_t n, void *a)
+{ (void)c; (void)a; att_err = err; att_n = n < 64 ? n : 64;
+  if (n) memcpy(att_last, p, att_n); }
+#define ATT(c, ...) (att_err = -9, att_req(c, (const uint8_t[]){ __VA_ARGS__ }, \
+	sizeof((const uint8_t[]){ __VA_ARGS__ }), answer, NULL), run(), att_err)
+
+/* the terminal: found by anyone, opened only by a verified device */
+static void test_terminal(void)
+{
+	struct conn *p, *c;
+
+	for (int how = 0; how < 3; how++) {	/* none, unverified, verified */
+		agent = 1; told = tolderr = nask = opened = 0; typed[0] = 0;
+		smp_auth = 9;
+		p = mkconn(2, 0); c = mkconn(1, 1); run();
+		OK(ATT(c, 0x06, 1, 0, 0xff, 0xff, 0, 0x28, 0x9e, 0xca, 0xdc,
+		    0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5, 1, 0,
+		    0x40, 0x6e) == 0 && att_last[1] == 7 && att_last[3] == 12);
+		OK(ATT(c, 0x08, 7, 0, 12, 0, 3, 0x28) == 0 && att_n == 44 &&
+		    att_last[1] == 21);
+		OK(ATT(c, 0x04, 9, 0, 9, 0) == 0 && att_last[1] == 2 &&
+		    att_n == 20);
+		OK(ATT(c, 0x04, 12, 0, 12, 0) == 0 && att_last[1] == 1 &&
+		    att_last[4] == 2 && att_last[5] == 0x29);
+		if (how == 1)
+			p->encrypted = 1;
+		if (how == 2) {
+			smp_pair(c); run();
+			OK(nask == 2);
+			smp_answer(ask_c[0], 1, 0); run();
+			smp_answer(ask_c[1], 1, 0); run();
+			OK(p->mitm);
+		}
+		int want = how == 2 ? 0 : 0x05;
+		OK(ATT(c, 0x12, 9, 0, 'l', 's') == want);
+		OK(!strcmp(typed, how == 2 ? "ls" : ""));
+		OK(ATT(c, 0x0a, 12, 0) == want);
+		OK(ATT(c, 0x08, 1, 0, 0xff, 0xff, 2, 0x29) == want);
+		OK(ATT(c, 0x12, 12, 0, 1, 0) == want);
+		OK(opened == (how == 2) && !p->term == (how != 2));
+		typed[0] = 0;
+		att_cmd(c, (const uint8_t[]){ 0x52, 9, 0, 'x' }, 4); run();
+		OK(!strcmp(typed, how == 2 ? "x" : ""));
+		OK(ATT(c, 0x12, 12, 0, 0, 0) == want && !p->term);
+		closeall(); bonds_free();
+	}
 }
 
 static void test_pairing(void)
@@ -348,6 +403,7 @@ main(void)
 	test_crypto();
 	test_hid();
 	test_pairing();
+	test_terminal();
 	printf("bttest: %d passed, %d failed\n", passed, failed);
 	return failed != 0;
 }

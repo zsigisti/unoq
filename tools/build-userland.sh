@@ -63,7 +63,7 @@ extra_emmcctl() {
 # Bluetooth: the daemon, its control program and the chip's firmware, which
 # is not ours to put into the repository; linux-firmware has it
 extra_btd() {
-	tools/xcc -O2 -Wall -Wextra -o $R/usr/sbin/btd userland/btd/*.c -lcrypto &&
+	tools/xcc -O2 -Wall -Wextra -o $R/usr/sbin/btd userland/btd/*.c -lcrypto -lutil &&
 	tools/xcc -O2 -Wall -Wextra -o $R/usr/bin/btctl userland/btctl/btctl.c || return 1
 	mkdir -p $R/etc/firmware/qca
 	for f in apbtfw11.tlv apnv11.bin; do
