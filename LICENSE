@@ -30,5 +30,5 @@ Scope. The license above covers unoq's own code. These keep their own terms:
   header (code imported from OpenBSD, e.g. the network stack): that header
   applies.
 - sys/dev/qcom/anx7625_ocm_mi2.c: Analogix ANX7625 firmware images taken from
-  a vendor driver package. They are not covered by this license and are not
-  redistributed under it.
+  a vendor driver package. They are not covered by this license and are not in
+  the public repository; the kernel builds and runs without them.
