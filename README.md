@@ -158,9 +158,14 @@ The pictures are made by `tools/media/terminal.py` (from QEMU recordings) and
 
 ## Documentation
 
-Structured pages (architecture, boot, memory, processes, drivers, USB, network, debugging,
-known issues) are in the project's docs site under `docs/unoq/`; `docs/known-issues.md` in
-this repo is kept current. Board-specific traps are in the "board" page there.
+| | |
+|---|---|
+| [performance.md](docs/performance.md) | every measurement, how to repeat it, the comparison with Linux |
+| [known-issues.md](docs/known-issues.md) | what does not work, kept current |
+| [profiles.md](docs/profiles.md) | the base, relay and infer images |
+| [netport.md](docs/netport.md) | how OpenBSD's network stack was ported |
+| [giant-lock.md](docs/giant-lock.md), [nogiant.md](docs/nogiant.md) | locking, and taking the giant lock out |
+| [leak-audit.md](docs/leak-audit.md), [review-2026-12-20.md](docs/review-2026-12-20.md) | audits of the kernel |
 
 ## Credits and sources
 
