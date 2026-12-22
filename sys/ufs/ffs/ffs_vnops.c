@@ -290,8 +290,6 @@ ffs_create(struct vnode *dvp, struct componentname *cn, struct vattr *va,
 	mode_t mode = vttoif(va->va_type) | (va->va_mode & ALLPERMS);
 	int err;
 
-	if (va->va_type == VSOCK)	/* wave1-ipc: FIFOs are fine */
-		return EOPNOTSUPP;
 	if (DIP(dp)->di_nlink <= 0)
 		return ENOENT;
 	if ((err = new_inode(dp, mode, &ip)) != 0)
