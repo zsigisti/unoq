@@ -172,6 +172,10 @@ extra_reaptest() {
 extra_churntest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/churntest tests/fs/churntest.c
 }
+# parent and child stay apart after fork (tests/mem)
+extra_forktest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/forktest tests/mem/forktest.c -lpthread
+}
 # merged disk I/O against sync, delete and truncate (tests/fs)
 extra_storetest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/storetest tests/fs/storetest.c

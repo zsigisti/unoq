@@ -358,6 +358,7 @@ uvm_swap_in(struct vmspace *vm, vaddr_t va, struct vm_map_entry *e,
 		vm_lock_reacquire(vm, depth);
 		return 0;
 	}
+	pmap_unshare(vm->vm_pmap, va, 1);	/* swapoff comes here directly */
 	pte = pmap_pte_raw(vm->vm_pmap, va);
 	if (pte == NULL || *pte != marker)
 		return 0;
@@ -463,6 +464,8 @@ swq_flush(struct vmspace *vm)
 		if (err[i]) {
 			printf("swap: write of slot %u failed (%d)\n", v->slot,
 			    err[i]);
+			/* a fork meanwhile shares the table */
+			pmap_unshare(vm->vm_pmap, v->va, 1);
 			uint64_t *p = pmap_pte_raw(vm->vm_pmap, v->va);
 			if (p && *p == v->marker) {
 				*p = 0;
@@ -527,6 +530,7 @@ evict(struct vmspace *vm, vaddr_t va, uint64_t *pte)
 		printf("swap: write of slot %u failed (%d)\n", slot, err);
 		/* keep the data: put the page back if the PTE still waits */
 		vm_lock_reacquire(vm, depth);
+		pmap_unshare(vm->vm_pmap, va, 1);
 		uint64_t *p = pmap_pte_raw(vm->vm_pmap, va);
 		if (p && *p == marker) {
 			*p = 0;
@@ -605,6 +609,14 @@ scan_vmspace(struct vmspace *vm)
 				va = (va | L2_OFFSET);
 				continue;
 			}
+			if (pmap_is_shared(vm->vm_pmap, va)) {
+				/* no memory for a table of its own: later */
+				if (!pmap_unshare(vm->vm_pmap, va, 0)) {
+					va = (va | L2_OFFSET);
+					continue;
+				}
+				pte = pmap_pte_raw(vm->vm_pmap, va);
+			}
 			if (!(*pte & 1))
 				continue;
 			struct vm_page *pg = PHYS_TO_VM_PAGE(*pte &
@@ -625,7 +637,8 @@ scan_vmspace(struct vmspace *vm)
 					goto out;
 				continue;
 			}
-			if (pg == NULL || pg->refs != 1 || (*pte & ATTR_SW_COW))
+			/* with one reference left, a COW mark means nothing */
+			if (pg == NULL || pg->refs != 1)
 				continue;
 			if (!uvm_swap_enabled() || swap_used >= swap_nslots)
 				continue;	/* anon pages need swap space */

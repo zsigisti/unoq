@@ -46,6 +46,12 @@
 /* software: unchanged since it was read from its file (droppable) */
 #define ATTR_SW_FCLEAN	(_U(1) << 57)
 
+/*
+ * L2 table entry: no writes through this table (APTable[1]), whatever its
+ * L3 entries say.  Set on the page tables fork shares (pmap_share).
+ */
+#define L2_TBL_SHARED	(_U(1) << 62)
+
 /* MAIR_EL1 slots */
 #define MAIR_IDX_DEVICE	0	/* Device-nGnRE */
 #define MAIR_IDX_WB	1	/* Normal, inner/outer write-back */

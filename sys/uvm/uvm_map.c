@@ -422,6 +422,14 @@ release_range(struct vmspace *vm, struct vm_map_entry *ent, vaddr_t s,
 
 		if (next > e || next == 0)
 			next = e;
+		if (pmap_is_shared(pm, va)) {
+			if (next - va == L2_SIZE) {
+				pmap_drop_shared(pm, va);
+				va = next;
+				continue;
+			}
+			pmap_unshare(pm, va, 1);
+		}
 		if ((t = pmap_l3_table(pm, va, 0)) == NULL) {
 			va = next;
 			continue;
@@ -614,6 +622,8 @@ uvm_protect_locked(struct vmspace *vm, vaddr_t s, vaddr_t e, int prot)
 		/* re-enter resident pages with the new protection */
 		for (vaddr_t va = ent->e_start; va < ent->e_end;
 		    va += PAGE_SIZE) {
+			if (va == ent->e_start || (va & L2_OFFSET) == 0)
+				pmap_unshare(vm->vm_pmap, va, 1);
 			uint64_t *pte = pmap_pte(vm->vm_pmap, va);
 			if (pte == NULL || !(*pte & 1))
 				continue;
@@ -745,12 +755,10 @@ uvm_fault_page_alloc(struct vmspace *vm, int flags)
 
 /*
  * Fault-around for file-backed private mappings (program text, data,
- * mmap'd files).  There is no page cache: every page is a private copy
- * read from the vnode, and a program touching its text page by page
- * paid one trap and one 4 KiB read each.  Here one fault reads the run
- * of untouched pages around va, inside one aligned 64 KiB window, the
- * entry and the file, with one read into a contiguous block, and maps
- * them all.  Pages past the file's end are left to the zero-fill path.
+ * mmap'd files).  One fault maps the run of untouched pages around va,
+ * inside one aligned 64 KiB window, the entry and the file: the buffer
+ * cache's pages where the file system gives them out (vop_getpages),
+ * else private copies, read with one read into a contiguous block.  Pages past the file's end are left to the zero-fill path.
  * Returns 0 when va got mapped, -1 to fall back to the single-page path
  * (no contiguous block free, or a lone page).
  */
@@ -794,6 +802,47 @@ fault_around(struct vmspace *vm, struct vm_map_entry *e, vaddr_t va)
 			break;
 	}
 	n = (end - s) / PAGE_SIZE;
+
+	/*
+	 * Pages the file system has cached are mapped as they are, read-only
+	 * and copy-on-write: no copy, and one page for everybody running the
+	 * same program.  Not the file's last, partial page: what follows the
+	 * data in it must read as zeros.
+	 */
+	off_t foff = e->e_off + (off_t)(s - e->e_start);
+	if (e->e_vp->v_op->vop_getpages != NULL && (foff & PAGE_MASK) == 0 &&
+	    va + PAGE_SIZE <= e->e_start + (vaddr_t)e->e_filesz) {
+		paddr_t pas[FA_PAGES];
+		uint64_t skipped;
+		int want = MIN((off_t)n, (e->e_filesz -
+		    (off_t)(s - e->e_start)) / (off_t)PAGE_SIZE), got, done;
+
+		vref(e->e_vp);
+		curproc->p_faultio++;
+		got = vopw_getpages(e->e_vp, foff, want, pas);
+		curproc->p_faultio--;
+		vrele_deferred(e->e_vp);
+		if (got > 0) {
+			pmap_prepare(vm->vm_pmap, s);
+			spin_lock(&vm->vm_pmap->pm_lock);
+			done = pmap_enter_new(vm->vm_pmap, s, pas, got,
+			    e->e_prot, PMAP_FCLEAN | PMAP_COW, &skipped);
+			vm->vm_rss += done;
+			spin_unlock(&vm->vm_pmap->pm_lock);
+			for (int i = 0; i < got; i++)
+				if (skipped & (1ULL << i))
+					uvm_page_unref(pas[i]);
+			__atomic_add_fetch(&fault_around_maps, done,
+			    __ATOMIC_RELAXED);
+			__atomic_add_fetch(&fault_around_runs, 1,
+			    __ATOMIC_RELAXED);
+			if (s + (vaddr_t)got * PAGE_SIZE > va)
+				return 0;
+			/* a hole before va: copy from there on */
+			s += (vaddr_t)got * PAGE_SIZE;
+			n = (end - s) / PAGE_SIZE;
+		}
+	}
 	if (n < 2)
 		return -1;
 	for (order = 0; (1UL << order) < n; order++)
@@ -836,6 +885,58 @@ fault_around(struct vmspace *vm, struct vm_map_entry *e, vaddr_t va)
 	return err ? err : 0;
 }
 
+/*
+ * Fault-ahead for zero-filled memory.  A process that touches it page by
+ * page, in order (the page before va is there), gets several pages for
+ * one fault: as many as va is aligned to, up to 16, so the run grows 1, 1,
+ * 2, 4, 8, 16, 16...  and memory touched here and there costs no more
+ * than it did.  Returns 0 when va got mapped, -1 for the one-page path.
+ */
+static int
+zero_around(struct vmspace *vm, struct vm_map_entry *e, vaddr_t va)
+{
+	pmap_t pm = vm->vm_pmap;
+	uint64_t *pte, skipped;
+	int n = 1, max, order = 0, done;
+	paddr_t blk, pas[FA_PAGES];
+
+	extern size_t swap_lowat;
+
+	if (!fault_around_on || (va & PAGE_SIZE) != 0 || va == e->e_start ||
+	    (e->e_flags & (ME_SHARED | ME_SIGCODE)) ||
+	    (e->e_vp && va - e->e_start < (vaddr_t)e->e_filesz) ||
+	    uvm_page_nfree() < 2 * swap_lowat)
+		return -1;
+	pte = pmap_pte_raw(pm, va - PAGE_SIZE);
+	if (pte == NULL || !(*pte & 1))
+		return -1;
+	max = MIN((e->e_end - va) / PAGE_SIZE, FA_PAGES);
+	while (n * 2 <= max && (va & (2 * (vaddr_t)n * PAGE_SIZE - 1)) == 0) {
+		n *= 2;
+		order++;
+	}
+	/* all in one page table; there may be none yet */
+	if ((pte = pmap_pte_raw(pm, va)) != NULL)
+		for (int i = 0; i < n; i++)
+			if (pte[i] != 0)
+				return -1;
+	if (n < 2 || (blk = uvm_pages_alloc(order, UVM_ZERO)) == 0)
+		return -1;
+	uvm_pages_split(blk, order);
+	for (int i = 0; i < n; i++)
+		pas[i] = blk + (paddr_t)i * PAGE_SIZE;
+	pmap_prepare(pm, va);
+	spin_lock(&pm->pm_lock);
+	/* other threads fault beside us: only what is still empty */
+	done = pmap_enter_new(pm, va, pas, n, e->e_prot, 0, &skipped);
+	vm->vm_rss += done;
+	spin_unlock(&pm->pm_lock);
+	for (int i = 0; skipped != 0; i++, skipped >>= 1)
+		if (skipped & 1)
+			uvm_page_free_pa(pas[i]);
+	return 0;
+}
+
 static int
 fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
 {
@@ -858,6 +959,31 @@ fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
 	    (!write && !exec && !(e->e_prot & (PROT_READ | PROT_EXEC))))
 		return EACCES;
 
+	/*
+	 * Before any look at the PTE: another thread's fault may be giving
+	 * the process its own table right now, and a pointer into the old
+	 * one would lead to entries, and pages, that are no longer ours.
+	 */
+	if (pmap_is_shared(vm->vm_pmap, va)) {
+		/*
+		 * The page table is another process's too, since fork.  It
+		 * will do as it is for reading a page that is there;
+		 * anything else changes it, so get our own.  Only fork
+		 * shares it again: it bumps vm_gen, which every path below
+		 * that lets go of the address-space lock checks.
+		 */
+		if (!write) {
+			int there;
+
+			spin_lock(&vm->vm_pmap->pm_lock);
+			pte = pmap_pte_raw(vm->vm_pmap, va);
+			there = pte && (*pte & 1) && (*pte & ATTR_AF);
+			spin_unlock(&vm->vm_pmap->pm_lock);
+			if (there)
+				return 0;	/* it was unshared just now */
+		}
+		pmap_unshare(vm->vm_pmap, va, 1);
+	}
 	pte = pmap_pte_raw(vm->vm_pmap, va);
 	if (pte && IS_SWP(*pte))
 		return uvm_swap_in(vm, va, e, *pte);
@@ -936,6 +1062,8 @@ fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
 	 */
 	if (e->e_vp && va - e->e_start < (vaddr_t)e->e_filesz &&
 	    fault_around(vm, e, va) == 0)
+		return 0;
+	if (zero_around(vm, e, va) == 0)
 		return 0;
 	u_int gen = vm->vm_gen;
 	if (t0)
@@ -1017,7 +1145,9 @@ fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
  * parent's entries are rewritten in place).  Swapped-out pages share the
  * slot.  A table (512 pages) at a time, with one flush of the parent's
  * TLB per table that changed: per page this was two table walks and a
- * broadcast TLB invalidate (0.8 us a page, 79 ms for 384 MiB).
+ * broadcast TLB invalidate (0.8 us a page, 79 ms for 384 MiB).  Where
+ * 2 MiB hold private memory only, the child does not even get a copy of
+ * the table but the table itself (pmap_share).
  */
 /*
  * Off by default: on the board a fork + exit child faults its text back in
@@ -1027,10 +1157,30 @@ fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
  */
 int fork_skip_clean = 0;
 
-static void
+/* Is everything mapped in the 2 MiB from base private memory?  (Around e,
+ * which is; entries are sorted.) */
+static int
+all_private(struct vm_map_entry *e, vaddr_t base)
+{
+	struct vm_map_entry *o;
+	const int special = ME_SHARED | ME_SIGCODE;
+
+	for (o = e; o != NULL && o->e_end > base;
+	    o = TAILQ_PREV(o, entrylist, e_list))
+		if (o->e_flags & special)
+			return 0;
+	for (o = e; o != NULL && o->e_start < base + L2_SIZE;
+	    o = TAILQ_NEXT(o, e_list))
+		if (o->e_flags & special)
+			return 0;
+	return 1;
+}
+
+/* Returns 1 if the parent's TLB still has to be flushed. */
+static int
 fork_private(pmap_t opm, pmap_t npm, struct vm_map_entry *e)
 {
-	int writable = (e->e_prot & PROT_WRITE) != 0;
+	int flush = 0;
 
 	for (vaddr_t va = e->e_start; va < e->e_end;) {
 		vaddr_t next = (va | L2_OFFSET) + 1;
@@ -1039,6 +1189,12 @@ fork_private(pmap_t opm, pmap_t npm, struct vm_map_entry *e)
 
 		if (next > e->e_end || next == 0)
 			next = e->e_end;
+		if (all_private(e, va & ~(vaddr_t)L2_OFFSET)) {
+			flush |= pmap_share(opm, npm, va);
+			va = next;
+			continue;
+		}
+		pmap_unshare(opm, va, 1);
 		if ((ot = pmap_l3_table(opm, va, 0)) == NULL) {
 			va = next;
 			continue;
@@ -1064,17 +1220,22 @@ fork_private(pmap_t opm, pmap_t npm, struct vm_map_entry *e)
 				    (v & ATTR_SW_FCLEAN))
 					continue;
 				uvm_page_ref(v & ATTR_ADDR_MASK);
-				if (writable && (v & ATTR_AP_MASK) != ATTR_AP_URO) {
+				if ((v & ATTR_AP_MASK) != ATTR_AP_URO) {
 					v = (v & ~ATTR_AP_MASK) | ATTR_AP_URO |
 					    ATTR_SW_COW;
 					ot[i] = v;
 					changed = 1;
-				} else if (writable && !(v & ATTR_SW_COW)) {
-					/* already read-only: only the mark */
+				} else if (!(v & ATTR_SW_COW)) {
+					/*
+					 * Already read-only: only the mark.
+					 * Read-only mappings too: mprotect
+					 * may make one writable, and then
+					 * parent and child would write to
+					 * the same page.
+					 */
 					v |= ATTR_SW_COW;
 					ot[i] = v;
 				}
-				npm->pm_resident++;
 			} else
 				continue;
 			if (nt == NULL)
@@ -1085,6 +1246,7 @@ fork_private(pmap_t opm, pmap_t npm, struct vm_map_entry *e)
 		if (changed)
 			pmap_tlb_flush_asid(opm);
 	}
+	return flush;
 }
 
 struct vmspace *
@@ -1092,6 +1254,7 @@ uvmspace_fork(struct vmspace *old)
 {
 	struct vmspace *vm = uvmspace_alloc();
 	struct vm_map_entry *e, *n;
+	int flush = 0;
 
 	/*
 	 * The swap-out path drops this address-space lock around its disk
@@ -1132,8 +1295,13 @@ uvmspace_fork(struct vmspace *old)
 			}
 			continue;
 		}
-		fork_private(old->vm_pmap, vm->vm_pmap, e);
+		flush |= fork_private(old->vm_pmap, vm->vm_pmap, e);
 	}
+	/* the parent's other threads may write through their TLBs till here */
+	if (flush)
+		pmap_tlb_flush_asid(old->vm_pmap);
+	old->vm_gen++;		/* its page tables may be shared now */
+	vm->vm_pmap->pm_resident = old->vm_pmap->pm_resident;
 	vm->vm_hint = NULL;
 	shmfork(old, vm);	/* wave1-ipc; shm_mtx */
 	vm_unlock(old);
@@ -1148,6 +1316,7 @@ uvmspace_free(struct vmspace *vm)
 	if (__atomic_sub_fetch(&vm->vm_refs, 1, __ATOMIC_ACQ_REL) > 0)
 		return;
 	shmexit(vm);		/* wave1-ipc; shm_mtx */
+	pmap_drop_all_shared(vm->vm_pmap);
 	while ((e = TAILQ_FIRST(&vm->vm_entries)) != NULL) {
 		release_range(vm, e, e->e_start, e->e_end);
 		if (e->e_flags & ME_SIGCODE)

@@ -62,6 +62,7 @@ void	ffs_cg_flush(struct ffsmount *);
 int	ffs_iget(struct ffsmount *, ino_t, struct vnode **);
 int	ffs_iupdate(struct inode *);
 int	ffs_bmap(struct inode *, daddr_t lbn, daddr_t *bnp);
+int	ffs_getpages(struct vnode *, off_t, int, paddr_t *);
 int	ffs_vbmap(struct vnode *, off_t, dev_t *, daddr_t *, size_t *);
 int	ffs_balloc(struct inode *, off_t off, int size, int clear);
 int	ffs_truncate(struct inode *, off_t length);

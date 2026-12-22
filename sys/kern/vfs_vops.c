@@ -3,7 +3,7 @@
  * macro), and takes the vnode's mount lock around the file system's
  * own function.  See the locking comment in sys/vnode.h.
  *
- *  shared:     lookup readlink read getattr readdir open close bmap
+ *  shared:     lookup readlink read getattr readdir open close bmap getpages
  *  exclusive:  create remove rmdir link rename symlink write setattr
  *              fsync, and the mount's sync
  *  none:       device and FIFO I/O on special files (read write ioctl
@@ -417,6 +417,16 @@ vopw_bmap(struct vnode *vp, off_t off, dev_t *devp, daddr_t *blknop,
 
 	fs_unlock(mp);
 	return err;
+}
+
+int
+vopw_getpages(struct vnode *vp, off_t off, int n, paddr_t *pa)
+{
+	struct mount *mp = fs_lock(vp, LK_SH);
+	int got = vp->v_op->vop_getpages(vp, off, n, pa);
+
+	fs_unlock(mp);
+	return got;
 }
 
 int

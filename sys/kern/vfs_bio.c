@@ -176,15 +176,48 @@ bdata_order(size_t size)
 	return o;
 }
 
-static void
+/*
+ * The page at byte off of a busy buffer, with a reference: page faults
+ * map it into processes (vop_getpages), read-only and copy-on-write.
+ * From the first time on the data is single pages, each counted.  The
+ * buffer may go before the mappings and the other way round; memory with
+ * mappings left is never filled with another block (getnewbuf).
+ */
+paddr_t
+buf_page(struct buf *bp, size_t off)
+{
+	paddr_t pa = DMAP_TO_PHYS(bp->b_data);
+
+	if (!bp->b_mapped) {
+		uvm_pages_split(pa, bdata_order(bp->b_bufsize));
+		bp->b_mapped = 1;
+	}
+	uvm_page_ref(pa + off);
+	return pa + off;
+}
+
+/* Returns the pages that went back to the allocator. */
+static size_t
 bdata_free(struct buf *bp)
 {
-	if (bp->b_bufsize == 0)
-		return;
-	uvm_pages_free(DMAP_TO_PHYS(bp->b_data), bdata_order(bp->b_bufsize));
+	size_t n = bp->b_bufsize / PAGE_SIZE, freed = 0;
+	paddr_t pa;
+
+	if (n == 0)
+		return 0;
+	pa = DMAP_TO_PHYS(bp->b_data);
+	if (bp->b_mapped) {
+		for (size_t i = 0; i < n; i++)
+			freed += uvm_page_unref(pa + i * PAGE_SIZE) == 0;
+		bp->b_mapped = 0;
+	} else {
+		uvm_pages_free(pa, bdata_order(bp->b_bufsize));
+		freed = n;
+	}
 	CNT_ADD(bufbytes, -bp->b_bufsize);
 	bp->b_data = NULL;
 	bp->b_bufsize = 0;
+	return freed;
 }
 
 static void
@@ -232,8 +265,7 @@ buf_shrink(size_t npages)
 			continue;
 		TAILQ_REMOVE(&freelist, bp, b_lru);
 		bremhash(bp);
-		freed += bp->b_bufsize / PAGE_SIZE;
-		bdata_free(bp);		/* frees pages: no sleep */
+		freed += bdata_free(bp);	/* no sleep */
 		CNT_ADD(nbufs, -1);
 		free(bp, M_DEVBUF, sizeof(*bp));
 	}
@@ -293,6 +325,8 @@ getnewbuf(size_t size)
 		bp->b_flags = B_BUSY | B_INVAL;
 		bp->b_error = 0;
 		mtx_leave(&bcache_mtx);
+		if (bp->b_mapped)	/* a process may still see the old data */
+			bdata_free(bp);
 		bsetsize(bp, size);
 		return bp;
 	}
@@ -339,6 +373,8 @@ getblk(dev_t dev, daddr_t blkno, size_t size)
 					continue;
 				}
 				BUF_CLR(bp, B_DONE);
+				if (bp->b_mapped)	/* read again: elsewhere */
+					bdata_free(bp);
 				bsetsize(bp, size);
 			}
 			return bp;

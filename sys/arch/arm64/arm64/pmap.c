@@ -12,6 +12,7 @@
 #include <machine/cpu.h>
 #include <sys/lock.h>
 #include <uvm/uvm_page.h>
+#include <uvm/uvm_swap.h>
 
 struct pmap	kernel_pmap;
 static paddr_t	ptpool_next, ptpool_end;
@@ -282,7 +283,8 @@ pmap_l3_table(pmap_t pm, vaddr_t va, int create)
  * pm_lock (where pte_walk must not allocate: that may sleep).  The page
  * for a missing level is allocated with no lock held and installed
  * under pm_lock unless another fault installed one first.  Tables are
- * only freed by pmap_destroy, so they stay once present.
+ * only freed by pmap_destroy, so they stay once present.  A table shared
+ * with another process since fork becomes our own.
  */
 void
 pmap_prepare(pmap_t pm, vaddr_t va)
@@ -298,8 +300,10 @@ pmap_prepare(pmap_t pm, vaddr_t va)
 		else {
 			uint64_t *l2 = pa2va(l1[i1] & ATTR_ADDR_MASK);
 			if ((__atomic_load_n(&l2[i2], __ATOMIC_ACQUIRE) &
-			    ATTR_DESCR_MASK) == L2_TABLE)
+			    ATTR_DESCR_MASK) == L2_TABLE) {
+				pmap_unshare(pm, va, 1);
 				return;
+			}
 			slot = &l2[i2];
 		}
 		paddr_t npa = pmap_steal_page();	/* may sleep */
@@ -317,6 +321,284 @@ pmap_prepare(pmap_t pm, vaddr_t va)
 	}
 }
 
+/*
+ * Page tables shared by fork.
+ *
+ * fork gives the child the parent's L3 tables (2 MiB of address space
+ * each) instead of copying their entries: both L2 entries point to the
+ * same table and carry L2_TBL_SHARED, which makes everything below it
+ * read-only.  The table's vm_page counts its users.  Its pages and swap
+ * slots are referenced once, by the table.
+ *
+ * While its L2 entry has the mark, nobody may change the table through
+ * that pmap.  The first fault that has to (any write, a page not there
+ * yet) calls pmap_unshare(): with other users left the pmap gets a copy,
+ * every page then belongs to both tables and is marked copy-on-write in
+ * both; the last user simply takes the table over.  So fork + exec and
+ * fork + exit copy only the tables that are written meanwhile, and a
+ * parent whose child is gone copies nothing.
+ *
+ * pt_lock covers a table's user count and its entries while shared.
+ * Order: pm_lock -> pt_lock -> swap_slk.
+ */
+#define NPTLOCK	64
+static struct spinlock	pt_locks[NPTLOCK];
+
+static inline struct spinlock *
+pt_lock(paddr_t table)
+{
+	return &pt_locks[(table >> PAGE_SHIFT) % NPTLOCK];
+}
+
+static uint64_t *
+l2_slot(pmap_t pm, vaddr_t va)
+{
+	uint64_t e1 = __atomic_load_n(&pm->pm_l1[(va >> L1_SHIFT) &
+	    Ln_ADDR_MASK], __ATOMIC_ACQUIRE);
+
+	if ((e1 & ATTR_DESCR_MASK) != L1_TABLE)
+		return NULL;
+	return (uint64_t *)pa2va(e1 & ATTR_ADDR_MASK) +
+	    ((va >> L2_SHIFT) & Ln_ADDR_MASK);
+}
+
+int
+pmap_is_shared(pmap_t pm, vaddr_t va)
+{
+	uint64_t *slot = l2_slot(pm, va);
+
+	return slot != NULL && (__atomic_load_n(slot, __ATOMIC_ACQUIRE) &
+	    L2_TBL_SHARED) != 0;
+}
+
+/*
+ * fork: npm uses opm's table for the 2 MiB around va too.  Both address
+ * spaces are exclusively ours.  Returns 1 if opm lost write access: the
+ * caller flushes its TLB before the child may run.
+ */
+int
+pmap_share(pmap_t opm, pmap_t npm, vaddr_t va)
+{
+	uint64_t *os = l2_slot(opm, va), *l1 = npm->pm_l1, *ns;
+	unsigned i1 = (va >> L1_SHIFT) & Ln_ADDR_MASK;
+	int changed = 0;
+
+	if (os == NULL || (*os & ATTR_DESCR_MASK) != L2_TABLE)
+		return 0;
+	if (l1[i1] == 0) {
+		l1[i1] = pmap_steal_page() | L1_TABLE;
+		dsb_ish();
+	}
+	ns = l2_slot(npm, va);
+	if (*ns != 0)
+		return 0;	/* another entry in the same 2 MiB did it */
+	uvm_page_ref(*os & ATTR_ADDR_MASK);
+	if (!(*os & L2_TBL_SHARED)) {
+		__atomic_store_n(os, *os | L2_TBL_SHARED, __ATOMIC_RELEASE);
+		changed = 1;
+	}
+	*ns = *os;
+	dsb_ish();
+	return changed;
+}
+
+/* Every page of table t gets a second user, table n (being filled). */
+static void
+table_copy(uint64_t *t, uint64_t *n)
+{
+	for (int i = 0; i < Ln_ENTRIES; i++) {
+		uint64_t v = t[i];
+
+		if (v == 0) {
+			n[i] = 0;
+			continue;
+		}
+		if (IS_SWP(v))
+			uvm_swap_ref(SWP_SLOT(v));
+		else {
+			uvm_page_ref(v & ATTR_ADDR_MASK);
+			/* read-only pages too: mprotect may come later */
+			if (!(v & ATTR_SW_COW)) {
+				v = (v & ~ATTR_AP_MASK) | ATTR_AP_URO |
+				    ATTR_SW_COW;
+				t[i] = v;
+			}
+		}
+		n[i] = v;
+	}
+}
+
+/*
+ * Make the table around va pm's own, if it is shared.  The address space
+ * is locked, shared or exclusive.  Without `wait' it does not sleep for
+ * memory: returns 0 if there was none and the table is still shared.
+ */
+int
+pmap_unshare(pmap_t pm, vaddr_t va, int wait)
+{
+	uint64_t *slot = l2_slot(pm, va), e;
+	paddr_t npa = 0, t;
+	struct spinlock *pl;
+
+	while (slot != NULL && (__atomic_load_n(slot, __ATOMIC_ACQUIRE) &
+	    L2_TBL_SHARED)) {
+		spin_lock(&pm->pm_lock);
+		e = *slot;
+		if (!(e & L2_TBL_SHARED)) {
+			spin_unlock(&pm->pm_lock);
+			break;		/* another thread did it */
+		}
+		t = e & ATTR_ADDR_MASK;
+		pl = pt_lock(t);
+		spin_lock(pl);
+		if (PHYS_TO_VM_PAGE(t)->refs > 1 && npa == 0) {
+			spin_unlock(pl);
+			spin_unlock(&pm->pm_lock);
+			npa = wait ? uvm_page_alloc_pa(0) :
+			    uvm_pages_alloc(0, 0);
+			if (npa == 0)
+				return 0;
+			continue;
+		}
+		if (PHYS_TO_VM_PAGE(t)->refs > 1) {
+			table_copy(pa2va(t), pa2va(npa));
+			/* break before make; a thread that faults on the
+			 * gap waits for pm_lock and tries again */
+			__atomic_store_n(slot, 0, __ATOMIC_RELEASE);
+			pmap_tlb_flush_asid(pm);
+			__atomic_store_n(slot, npa | L2_TABLE,
+			    __ATOMIC_RELEASE);
+			dsb_ish();
+			uvm_page_unref(t);
+			npa = 0;
+		} else {
+			__atomic_store_n(slot, e & ~L2_TBL_SHARED,
+			    __ATOMIC_RELEASE);
+			pmap_tlb_flush_asid(pm);
+		}
+		spin_unlock(pl);
+		spin_unlock(&pm->pm_lock);
+	}
+	if (npa != 0)
+		uvm_page_free_pa(npa);
+	return 1;
+}
+
+/* One user of a shared table less (no L2 entry or TLB leads there from
+ * it any more); the last one frees the pages, the slots and the table. */
+static void
+table_drop(paddr_t t)
+{
+	struct spinlock *pl = pt_lock(t);
+	uint64_t *l3 = pa2va(t);
+
+	spin_lock(pl);
+	if (PHYS_TO_VM_PAGE(t)->refs > 1) {
+		uvm_page_unref(t);
+		spin_unlock(pl);
+		return;
+	}
+	spin_unlock(pl);
+	for (int i = 0; i < Ln_ENTRIES; i++) {
+		if (l3[i] == 0)
+			continue;
+		if (IS_SWP(l3[i]))
+			uvm_swap_free(SWP_SLOT(l3[i]));
+		else
+			uvm_page_unref(l3[i] & ATTR_ADDR_MASK);
+	}
+	uvm_page_free_pa(t);
+}
+
+/* munmap of the whole 2 MiB around va, whose table is shared. */
+void
+pmap_drop_shared(pmap_t pm, vaddr_t va)
+{
+	uint64_t *slot = l2_slot(pm, va), e = *slot;
+	uint64_t *l3 = pa2va(e & ATTR_ADDR_MASK);
+
+	for (int i = 0; i < Ln_ENTRIES; i++)
+		if (l3[i] & 1)
+			pm->pm_resident--;
+	__atomic_store_n(slot, 0, __ATOMIC_RELEASE);
+	pmap_tlb_flush_asid(pm);
+	table_drop(e & ATTR_ADDR_MASK);
+}
+
+/* The address space goes away: all of them, with one TLB flush. */
+void
+pmap_drop_all_shared(pmap_t pm)
+{
+	int found = 0;
+
+	for (int pass = 0; pass < 2; pass++) {
+		for (int i1 = 0; i1 < Ln_ENTRIES; i1++) {
+			uint64_t e1 = pm->pm_l1[i1];
+			if ((e1 & ATTR_DESCR_MASK) != L1_TABLE)
+				continue;
+			uint64_t *l2 = pa2va(e1 & ATTR_ADDR_MASK);
+			for (int i2 = 0; i2 < Ln_ENTRIES; i2++) {
+				if (!(l2[i2] & L2_TBL_SHARED))
+					continue;
+				if (pass == 0) {
+					/* invalid, but remembers the table */
+					l2[i2] &= ~ATTR_DESCR_MASK;
+					found = 1;
+				} else {
+					table_drop(l2[i2] & ATTR_ADDR_MASK);
+					l2[i2] = 0;
+				}
+			}
+		}
+		if (!found)
+			return;
+		if (pass == 0)
+			pmap_tlb_flush_asid(pm);
+	}
+}
+
+/*
+ * Map the n frames pa[] at va.. (inside one L3 table, prepared)
+ * where nothing is mapped yet, for a fault that brings in several pages.
+ * pm_lock is held.  An empty entry is never in the TLB, so this takes
+ * one barrier instead of one per page.  Pages whose entry was in use are
+ * left alone and reported in *skipped (bit i).  Returns the number mapped.
+ */
+int
+pmap_enter_new(pmap_t pm, vaddr_t va, const paddr_t *pa, int n, int prot, int flags,
+    uint64_t *skipped)
+{
+	uint64_t *pte = pte_walk(pm->pm_l1, va, 0);
+	uint64_t a = pte_attr(prot, PMAP_CACHE_WB, 1);
+	int done = 0;
+
+	KASSERT(!pmap_is_shared(pm, va));
+	if (flags & (PMAP_COW | PMAP_FCLEAN))
+		a = (a & ~ATTR_AP_MASK) | ATTR_AP_URO |
+		    (flags & PMAP_COW ? ATTR_SW_COW : 0) |
+		    (flags & PMAP_FCLEAN ? ATTR_SW_FCLEAN : 0);
+	if (prot & PROT_EXEC) {
+		/* I/D coherence before anyone can run it */
+		for (int i = 0; i < n; i++)
+			dcache_wb_poc(PHYS_TO_DMAP(pa[i]), PAGE_SIZE);
+		__asm volatile("ic ialluis; dsb ish; isb" ::: "memory");
+	}
+	dsb_ish();
+	*skipped = 0;
+	for (int i = 0; i < n; i++) {
+		if (pte[i] != 0) {
+			*skipped |= 1ULL << i;
+			continue;
+		}
+		pte[i] = pa[i] | a;
+		done++;
+	}
+	pm->pm_resident += done;
+	dsb_ish();
+	__asm volatile("isb");
+	return done;
+}
+
 /* Store a swap marker for va (fork hands the child a share of a slot). */
 void
 pmap_set_swap(pmap_t pm, vaddr_t va, uint64_t marker)
@@ -331,6 +613,7 @@ pmap_enter(pmap_t pm, vaddr_t va, paddr_t pa, int prot, int flags)
 	uint64_t *pte = pte_walk(pm->pm_l1, va, 1);
 	uint64_t old = *pte, e = pa | pte_attr(prot, PMAP_CACHE_WB, 1);
 
+	KASSERT(!pmap_is_shared(pm, va));	/* pmap_prepare/unshare first */
 	if (flags & PMAP_COW)
 		e = (e & ~ATTR_AP_MASK) | ATTR_AP_URO | ATTR_SW_COW;
 	if (flags & PMAP_FCLEAN)
@@ -370,6 +653,7 @@ pmap_remove(pmap_t pm, vaddr_t sva, vaddr_t eva)
 			continue;
 		}
 		if (*pte & 1) {
+			KASSERT(!pmap_is_shared(pm, va));
 			*pte = 0;
 			pm->pm_resident--;
 			dsb_ish();
@@ -381,12 +665,17 @@ pmap_remove(pmap_t pm, vaddr_t sva, vaddr_t eva)
 int
 pmap_extract(pmap_t pm, vaddr_t va, paddr_t *pa)
 {
-	uint64_t *pte = pmap_pte(pm, va);
+	uint64_t *pte;
+	int there;
 
-	if (pte == NULL || !(*pte & 1))
-		return 0;
-	*pa = (*pte & ATTR_ADDR_MASK) | (va & PAGE_MASK);
-	return 1;
+	/* the table may be changing hands (pmap_unshare) */
+	spin_lock(&pm->pm_lock);
+	pte = pmap_pte(pm, va);
+	there = pte != NULL && (*pte & 1);
+	if (there)
+		*pa = (*pte & ATTR_ADDR_MASK) | (va & PAGE_MASK);
+	spin_unlock(&pm->pm_lock);
+	return there;
 }
 
 void
