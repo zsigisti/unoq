@@ -78,7 +78,7 @@ Measured on the board unless it says QEMU.
 | USB NCM to Windows 11 | n/a | yes (VM with the board passed through; works, slow) |
 | `gpio(4)` and `GPIOPINBATCH` | n/a | yes (drives duo's SWD flasher) |
 | WireGuard + pf relay profile | yes, 6/6 checks | not run |
-| Bluetooth (WCN3988) | n/a | powers up, answers HCI Reset; no HCI stack |
+| Bluetooth LE (WCN3988): scan, pairing, keyboards and mice | n/a | yes, tested against a Linux host; no classic Bluetooth or audio yet |
 | SuperSpeed USB | n/a | no: the ANX7625 crossbar never loads its firmware |
 
 ## Where unoq beats Linux
