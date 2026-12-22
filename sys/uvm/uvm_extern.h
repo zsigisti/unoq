@@ -70,7 +70,7 @@ struct vmspace {
 	struct vmlock	 vm_lock;
 	int		 vm_refs;	/* atomic */
 	pmap_t		 vm_pmap;
-	TAILQ_HEAD(, vm_map_entry) vm_entries;
+	TAILQ_HEAD(entrylist, vm_map_entry) vm_entries;
 	vaddr_t		 vm_daddr;	/* data segment start (brk) */
 	vaddr_t		 vm_dend;	/* current break */
 	vaddr_t		 vm_taddr;

@@ -31,6 +31,13 @@ typedef struct pmap *pmap_t;
 void	pmap_bootstrap(struct bootinfo *);
 uint64_t *pmap_l3_table(pmap_t, vaddr_t, int);
 void	pmap_prepare(pmap_t, vaddr_t);
+int	pmap_is_shared(pmap_t, vaddr_t);
+int	pmap_share(pmap_t, pmap_t, vaddr_t);
+int	pmap_unshare(pmap_t, vaddr_t, int wait);
+void	pmap_drop_shared(pmap_t, vaddr_t);
+void	pmap_drop_all_shared(pmap_t);
+int	pmap_enter_new(pmap_t, vaddr_t, const paddr_t *, int n, int prot, int flags,
+	    uint64_t *skipped);
 paddr_t	pmap_steal_page(void);		/* before the page allocator */
 vaddr_t	pmap_mapdev(paddr_t, size_t);
 vaddr_t	pmap_mapdev_attr(paddr_t, size_t, int);

@@ -621,6 +621,40 @@ ffs_rdwr(struct inode *ip, struct uio *uio, int ioflag)
 	return err;
 }
 
+/* vop_getpages: page faults map the buffer cache's own pages */
+int
+ffs_getpages(struct vnode *vp, off_t off, int n, paddr_t *pa)
+{
+	struct inode *ip = VTOI(vp);
+	struct fs *fs = ip->i_fs;
+	uint64_t size = DIP(ip)->di_size;
+	int max = MAXRUN >> fs->fs_bshift, got = 0;
+
+	if (vp->v_type != VREG || fs->fs_bsize < PAGE_SIZE || off < 0)
+		return 0;
+	while (got < n && (uint64_t)off + PAGE_SIZE <= size) {
+		daddr_t lbn = lblkno(fs, off), bn, last = lblkno(fs, size);
+		long o = blkoff(fs, off), bs = blksz(ip, lbn, size);
+		int adj = max, err = 0;
+		struct buf *bp;
+
+		if (ffs_bmap_run(ip, lbn, &bn, &adj) != 0 || bn == 0)
+			break;
+		bp = getblk(ip->i_ump->um_dev, fsbtodb(fs, bn), bs);
+		if (!(bp->b_flags & B_DONE))
+			err = bread_more(bp, lbn < last ? ffs_readahead(ip, lbn,
+			    (int)MIN((daddr_t)adj, last - lbn) - 1,
+			    o + (size_t)(n - got) * PAGE_SIZE) : 0);
+		for (; err == 0 && got < n && o + (long)PAGE_SIZE <= bs;
+		    o += PAGE_SIZE, off += PAGE_SIZE)
+			pa[got++] = buf_page(bp, o);
+		brelse(bp);
+		if (err || o < bs)
+			break;		/* o < bs: got == n, or a part page */
+	}
+	return got;
+}
+
 /* vop_bmap: where byte off of a regular file is on the disk */
 int
 ffs_vbmap(struct vnode *vp, off_t off, dev_t *devp, daddr_t *blknop,

@@ -195,6 +195,11 @@ tr_page(struct vmspace *vm, vaddr_t va, int write)
 		if (pte == NULL || !(*pte & 1))
 			return NULL;
 	}
+	if (write) {
+		/* after the fault, which may have let a fork in */
+		pmap_unshare(vm->vm_pmap, pva, 1);
+		pte = pmap_pte(vm->vm_pmap, pva);
+	}
 	pa = *pte & ATTR_ADDR_MASK;
 	if (write) {
 		struct vm_page *pg = PHYS_TO_VM_PAGE(pa);

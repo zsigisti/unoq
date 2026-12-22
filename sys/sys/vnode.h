@@ -102,6 +102,13 @@ struct vops {
 	 */
 	int (*vop_bmap)(struct vnode *, off_t off, dev_t *devp,
 	    daddr_t *blknop, size_t *contigp);
+	/*
+	 * Optional: the cached pages holding the file from off (page
+	 * aligned) on, at most n, each with a reference for the caller.
+	 * Read-only for it, and later writes to the file may show in them.
+	 * Ends at a hole or the last whole page.  Returns how many.
+	 */
+	int (*vop_getpages)(struct vnode *, off_t off, int n, paddr_t *);
 };
 
 /*
@@ -253,6 +260,7 @@ int	vopw_ioctl(struct vnode *, u_long, void *, int, struct proc *);
 int	vopw_poll(struct vnode *, int, struct proc *);
 int	vopw_fsync(struct vnode *);
 int	vopw_bmap(struct vnode *, off_t, dev_t *, daddr_t *, size_t *);
+int	vopw_getpages(struct vnode *, off_t, int, paddr_t *);
 int	vfs_sync_mount(struct mount *);		/* mnt_sync, locked */
 int	vfs_statfs_mount(struct mount *, void *);	/* mnt_statfs, locked */
 #endif

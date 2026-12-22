@@ -29,6 +29,7 @@ struct buf {
 	daddr_t		 b_rawblkno;	/* absolute sector, set by the disk layer */
 	RB_ENTRY(buf)	 b_rbnode;	/* hashed buffers, by (dev, blkno) */
 	int		 b_inrb;
+	int		 b_mapped;	/* data pages may be in page tables */
 	RB_ENTRY(buf)	 b_dnode;	/* B_DELWRI buffers, same order */
 };
 
@@ -70,6 +71,7 @@ int		 bflush(dev_t);		/* dirty buffers of dev to stable storage */
 void		 binval(dev_t);		/* forget all buffers of dev */
 void		 bdiscard(dev_t, daddr_t, size_t); /* freed extent */
 void		 bufsync(void);
+paddr_t		 buf_page(struct buf *, size_t off); /* + a reference */
 void		 bstrategy(struct buf *);
 void		 bstrategy_run(struct buf **, int);
 size_t		 buf_stats(char *, size_t);

@@ -320,6 +320,45 @@ Bugs found on the way (`tests/fs/storetest` covers the first three):
 - `fsync` returned while the syncer was still writing some of the blocks, and never
   reported a write error.
 
+## fork and memory (branch `nogiant`, 2026-12-22)
+
+Before is `4255e6e`. Same board, `crux unoq`; one full run after. Linux is the 2026-12-20 run.
+
+| Measurement | before | after | Linux |
+|---|---|---|---|
+| fork + wait (crux) | 767 us | 174 us | 239-244 us |
+| fork + wait, 256 MiB touched | 10.9 ms | 0.20 ms | 0.67 ms |
+| fork + exec + wait | 1061 us | 310 us | 1990-1995 us |
+| page fault, anonymous | 1053-1077 ns | 425 ns | 434-435 ns |
+| page fault, file, cached | 2293 ns | 419 ns | 790 ns |
+| 4 processes: fork + wait ops/s | 3012-3304 | 15335 | 9887-9912 |
+| 4 processes: 1 MiB anon fault rounds/s | 8397 | 9288 | 2708-2720 |
+| 4 threads: 1 MiB anon fault rounds/s | 4033 | 6955 | 2042-2069 |
+
+What changed:
+- **fork shares page tables** (`pmap_share`, `pmap_unshare`). Parent and child point to the
+  same L3 table, 2 MiB of address space each, read-only through the L2 entry. The first fault
+  that has to change a table gives the process its own copy, or the table itself when the
+  other side is gone. A 2 MiB block with shared memory or the signal page in it (the stack's
+  block) is still copied page by page.
+- **Several zeroed pages per fault** (`zero_around`): up to 16 when a process touches memory
+  in order. Memory touched here and there still gets one page per fault.
+- **File faults map the buffer cache's pages** (`vop_getpages`) read-only and copy-on-write
+  instead of copying them. A buffer whose pages are mapped gets new memory before it holds
+  another block. The last, partial page of a file is still copied.
+
+The cost moves to the first write after a fork: one table copy per 2 MiB, then
+the usual copy per page.
+
+Two bugs, one old and one new:
+- Old: a page that was read-only at fork and made writable later with `mprotect` was shared
+  between parent and child for writing. `tests/mem/forktest` fails on `4255e6e` for it.
+- New, fixed before the commit: a fault looked up its PTE before the table was unshared.
+  When the child exited in between, the pointer led into another process's table. It crashed
+  one `glocktest` run in QEMU and then none of 6. With random delays in that window it
+  crashed in the first run, and the fixed kernel passed 11 of 11 with more delays added.
+  forktest does not catch this one, even with the delays; glocktest does.
+
 ## Beating Linux everywhere: what has to change
 
 Every row where Linux is ahead, the change that closes it, and roughly how big it is.
@@ -329,11 +368,11 @@ Ordered by gap size per unit of work.
 |---|---|---|
 | Cached file reads 10×, file faults 28× | **Buffer cache sized by its byte budget** (it was capped at 2048 buffers = 32 MiB, so a 32 MiB file missed on every block). **Done (master, 2026-12-21):** reads 178 → 2335 MB/s (Linux 1890), file faults 22.5 → 2.2 us, with whole-page buffer data, the pagedaemon shrinking the cache and clustered direct swap I/O | done |
 | Wake lateness 17× | **Exact sleep deadlines**: the timer is programmed (absolute compare) for the earlier of the next tick and the earliest sleeper; `nanosleep` wakes at its deadline instead of the next tick. **Done for `nanosleep` (master, 2026-12-21):** 2 ms sleep late by 2.7 us idle, 3.2 us under 8 hogs (p50; was 1002 us, Linux 59 us). Still to do: `poll`/`select`/`kevent` timeouts | small (rest) |
-| File faults (remaining 3×) | **Map buffer pages into processes** instead of copying them: buffer data is now page-aligned whole pages, so a read-only file fault can map the buffer's page directly (refcounted, so evicting the buffer doesn't free a mapped page). This is Linux's page cache in miniature | medium |
-| fork + wait 3× (crux) | **Skip clean file pages at fork**: the child faults text and read-only data back in from the cache instead of fork copying every PTE (Linux does this for shared file mappings). Written and merged, but **off** (`fork_skip_clean = 0`): with 2.2 us file faults the child's text faults cost more than the skipped PTEs (board: fork + wait 752 → 912 us, fork + exec 1036 → 1187 us with it on). Turn on after the row above | small, waits on page mapping |
-| Anonymous fault 2.5×, fork 256 MiB 16×, STREAM 1.12× | **Large pages for anonymous memory**: 2 MiB block mappings for big aligned regions (one entry to copy at fork, one fault per 2 MiB, fewer TLB misses), split on partial munmap/mprotect, COW and swap-out. A cheaper first step: anonymous fault-around (zero and map 16 pages per fault) for most of the fault gap | large (first step small) |
+| ~~File faults (remaining 3×)~~ **done on `nogiant`** | **Map buffer pages into processes** instead of copying them: buffer data is now page-aligned whole pages, so a read-only file fault can map the buffer's page directly (refcounted, so evicting the buffer doesn't free a mapped page). This is Linux's page cache in miniature | medium |
+| ~~fork + wait 3× (crux)~~ **done on `nogiant`** by sharing page tables instead | **Skip clean file pages at fork**: the child faults text and read-only data back in from the cache instead of fork copying every PTE (Linux does this for shared file mappings). Written and merged, but **off** (`fork_skip_clean = 0`): with 2.2 us file faults the child's text faults cost more than the skipped PTEs (board: fork + wait 752 → 912 us, fork + exec 1036 → 1187 us with it on). Turn on after the row above | small, waits on page mapping |
+| ~~Anonymous fault 2.5×, fork 256 MiB 16×~~ **done on `nogiant`** without large pages; STREAM 1.12× | **Large pages for anonymous memory**: 2 MiB block mappings for big aligned regions (one entry to copy at fork, one fault per 2 MiB, fewer TLB misses), split on partial munmap/mprotect, COW and swap-out. A cheaper first step: anonymous fault-around (zero and map 16 pages per fault) for most of the fault gap | large (first step small) |
 | ~~4 threads faulting 1.5×~~ **done on `nogiant`** | **Faults take the address-space lock shared**: `vm_lock` becomes a reader/writer lock (faults read, map changes write) with a lock per page-table page for PTE updates | medium |
-| fork 8× (3× on `nogiant`); ~~mmap 1.1×~~ **done** | **fork, mmap and munmap off the giant lock**: they need only the address-space lock and the process table lock | medium |
+| ~~fork 8×; mmap 1.1×~~ **done on `nogiant`** | **fork, mmap and munmap off the giant lock**: they need only the address-space lock and the process table lock | medium |
 | getppid scaling (2.86× vs 3.97×; 3.8× on `nogiant`) | **Giant-free system call entry** for calls marked MP-safe | small |
 | TCP board → host 1.11× | NCM transmit: more datagrams per transfer block, fewer interrupts | small |
 | nice 10 share (17% vs 10%) | The weights already are Linux's table; nice + BORE burst score is clamped at 19, so a nice-10 CPU hog with a burst penalty hits the floor and its distance to nice 0 shrinks. Extend the weights past 19 instead of clamping | small |
