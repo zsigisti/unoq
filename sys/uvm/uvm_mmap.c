@@ -74,12 +74,20 @@ sys_mmap(SYSARGS)
 	}
 	if (flags & MAP_STACK)
 		me |= ME_STACK;
+	/*
+	 * One hold of the lock for "is it free" and the mapping: MAP_FIXED
+	 * takes away what is there, and another thread's mmap in between
+	 * put its memory there.  realloc() extends blocks this way, so
+	 * threaded programs lost each other's data.
+	 */
+	vm_lock(p->p_vmspace);
 	if ((flags & MAP_FIXED) && (flags & __MAP_NOREPLACE) &&
 	    !uvm_range_free(p->p_vmspace, addr, addr + round_page(len)))
 		err = EEXIST;
 	else
 		err = uvm_map(p->p_vmspace, &addr, len, prot, me, vp, pos,
 		    filesz, (flags & MAP_FIXED) != 0);
+	vm_unlock(p->p_vmspace);
 	if (fp != NULL)
 		FRELE(fp, p);
 	if (err)

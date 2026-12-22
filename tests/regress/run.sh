@@ -1,11 +1,11 @@
 #!/bin/sh
-# Regression in QEMU: mem.txt, fs.txt and ipc.txt, a VM each, at the same time.
-#   usage: tests/regress/run.sh [seconds] [mem|fs|ipc ...]   (after build-userland.sh + make)
-cd "$(dirname "$0")/../.."; T=${1:-240}; [ $# -gt 0 ] && shift; P=${*:-mem fs ipc}; W=obj/regress; rc=0
-# disk images on a real disk: /tmp may be RAM, and three VMs plus their disks
+# Regression in QEMU: the *.txt here, a VM each, at the same time.
+#   usage: tests/regress/run.sh [seconds] [mem|swap|fs|ipc ...]   (after build-userland.sh + make)
+cd "$(dirname "$0")/../.."; T=${1:-240}; [ $# -gt 0 ] && shift; P=${*:-mem swap fs ipc}; W=obj/regress; rc=0
+# disk images on a real disk: /tmp may be RAM, and several VMs plus their disks
 # in RAM have run a 16 GB host out of memory
 free=$(awk '/MemAvailable/ {print int($2 / 1024)}' /proc/meminfo)
-[ "$free" -gt 3500 ] || { echo "regress: only $free MiB of memory free, not starting" >&2; exit 2; }
+[ "$free" -gt 4500 ] || { echo "regress: only $free MiB of memory free, not starting" >&2; exit 2; }
 mkdir -p $W; rm -f $W/*.img $W/*.log $W/*.sum
 for p in $P; do
 	truncate -s 3G $W/$p.img

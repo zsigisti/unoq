@@ -711,6 +711,10 @@ asid_alloc(pmap_t pm)
 	struct cpu_info *ci;
 	pmap_t opm;
 
+again:
+	/* past the ones still in use since the last generation */
+	while (asid_next < MAXASID && reserved[asid_next])
+		asid_next++;
 	if (asid_next >= MAXASID) {
 		asid_gen++;
 		asid_next = 1;
@@ -726,9 +730,8 @@ asid_alloc(pmap_t pm)
 		    ::: "memory");
 		if (pm->pm_asid_gen == asid_gen)
 			return;		/* live elsewhere: kept its ASID */
+		goto again;
 	}
-	while (reserved[asid_next] && asid_next < MAXASID - 1)
-		asid_next++;
 	pm->pm_asid = asid_next++;
 	pm->pm_asid_gen = asid_gen;
 }
