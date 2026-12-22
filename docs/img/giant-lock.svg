@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 530" width="1100" height="530" role="img" aria-label="Taking the giant lock out of the kernel" font-family="'JetBrains Mono','DejaVu Sans Mono',Menlo,Consolas,monospace">
+<rect width="1100" height="530" rx="12" fill="#0b0e14"/>
+<text x="32.0" y="46.0" font-size="20" fill="#dee5f0" text-anchor="start" font-weight="700">Taking the giant lock out of the kernel</text>
+<text x="32.0" y="72.0" font-size="13" fill="#8c99ad" text-anchor="start" font-weight="400">Work done per second by 4 cores, higher is better. Board, 2026-12-21; Linux 2026-12-20.</text>
+<rect x="690" y="94" width="12" height="12" rx="3" fill="#5b6778"/>
+<text x="710.0" y="105.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">giant lock</text>
+<rect x="825" y="94" width="12" height="12" rx="3" fill="#338ced"/>
+<text x="845.0" y="105.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">without it</text>
+<rect x="960" y="94" width="12" height="12" rx="3" fill="#e76624"/>
+<text x="980.0" y="105.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">Linux</text>
+<text x="32.0" y="156.0" font-size="14" fill="#dee5f0" text-anchor="start" font-weight="700">getppid, 4 processes</text>
+<text x="32.0" y="176.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">M ops/s</text>
+<path fill="#5b6778" d="M360.0 128H759.8Q763.8 128 763.8 132V144Q763.8 148 759.8 148H360.0Z"/>
+<text x="773.8" y="143.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">4.98</text>
+<path fill="#338ced" d="M360.0 152H956.0Q960.0 152 960.0 156V168Q960.0 172 956.0 172H360.0Z"/>
+<text x="970.0" y="167.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">7.4</text>
+<path fill="#e76624" d="M360.0 176H733.0Q737.0 176 737.0 180V192Q737.0 196 733.0 196H360.0Z"/>
+<text x="747.0" y="191.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">4.65</text>
+<text x="32.0" y="248.0" font-size="14" fill="#dee5f0" text-anchor="start" font-weight="700">mmap + munmap, 4 processes</text>
+<text x="32.0" y="268.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">k ops/s</text>
+<path fill="#5b6778" d="M360.0 220H537.5Q541.5 220 541.5 224V236Q541.5 240 537.5 240H360.0Z"/>
+<text x="551.5" y="235.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">309.5</text>
+<path fill="#338ced" d="M360.0 244H956.0Q960.0 244 960.0 248V260Q960.0 264 956.0 264H360.0Z"/>
+<text x="970.0" y="259.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">1023</text>
+<path fill="#e76624" d="M360.0 268H553.9Q557.9 268 557.9 272V284Q557.9 288 553.9 288H360.0Z"/>
+<text x="567.9" y="283.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">337.5</text>
+<text x="32.0" y="340.0" font-size="14" fill="#dee5f0" text-anchor="start" font-weight="700">anonymous faults, 4 threads</text>
+<text x="32.0" y="360.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">rounds/s</text>
+<path fill="#5b6778" d="M360.0 312H558.5Q562.5 312 562.5 316V328Q562.5 332 558.5 332H360.0Z"/>
+<text x="572.5" y="327.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">1385</text>
+<path fill="#338ced" d="M360.0 336H956.0Q960.0 336 960.0 340V352Q960.0 356 956.0 356H360.0Z"/>
+<text x="970.0" y="351.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">4104</text>
+<path fill="#e76624" d="M360.0 360H656.4Q660.4 360 660.4 364V376Q660.4 380 656.4 380H360.0Z"/>
+<text x="670.4" y="375.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">2055</text>
+<text x="32.0" y="432.0" font-size="14" fill="#dee5f0" text-anchor="start" font-weight="700">fork + wait, 4 processes</text>
+<text x="32.0" y="452.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">ops/s</text>
+<path fill="#5b6778" d="M360.0 404H426.3Q430.3 404 430.3 408V420Q430.3 424 426.3 424H360.0Z"/>
+<text x="440.3" y="419.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">1160</text>
+<path fill="#338ced" d="M360.0 428H546.9Q550.9 428 550.9 432V444Q550.9 448 546.9 448H360.0Z"/>
+<text x="560.9" y="443.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">3150</text>
+<path fill="#e76624" d="M360.0 452H956.0Q960.0 452 960.0 456V468Q960.0 472 956.0 472H360.0Z"/>
+<text x="970.0" y="467.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">9900</text>
+<text x="32.0" y="508.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">Source: docs/performance.md, &quot;Without the giant lock&quot;. Each group has its own scale.</text>
+</svg>

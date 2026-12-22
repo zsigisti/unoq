@@ -32,11 +32,14 @@ tools/qemu-run.sh 40 input.txt # boot it in QEMU and type input.txt into the she
 - **Networking:** OpenBSD's TCP/IP stack, with optional pf and WireGuard.
 - **Testable without hardware:** almost everything boots in QEMU, and the tests check
   themselves (`PASS` / `FAIL` lines, sha256 on every transfer).
-- **Hosts an MCU platform:** [`duo`](../duo) builds and flashes apps for the board's STM32U585
+- **Hosts an MCU platform:** [`duo`](https://github.com/zsigisti/duo-gadgets) builds and flashes apps for the board's STM32U585
   from the CPU side, through this kernel's `gpio(4)` extension.
 
 This is a hobby kernel for one board. It is **not** a general-purpose OS (see
 [When to use something else](#when-to-use-something-else)).
+
+<p align="center"><img src="docs/img/boot.gif" alt="unoq booting in QEMU to a shell, then tmux with top" width="100%"></p>
+<p align="center"><sub>Recorded in QEMU: EFI loader, kernel, OpenBSD's ksh, then tmux and top. Nothing is retyped.</sub></p>
 
 ## Using it
 
@@ -86,6 +89,18 @@ numbers for each optimisation) is in **[docs/performance.md](docs/performance.md
 the board: syscall 276 ns, pipe round trip 6 us, fork 43 us, a 2 ms sleeper wakes 1 ms late under full load,
 eMMC 240 MB/s raw read (HS400), USB NCM 33-40 MiB/s.
 
+Against Arduino's own Linux on the same board, unoq wins some and loses some:
+
+![unoq against stock Linux, 13 measurements](docs/img/versus-linux.svg)
+
+What single optimisations changed:
+
+![Before and after five optimisations](docs/img/optimisations.svg)
+
+And what removing the giant lock did for four cores:
+
+![Throughput with and without the giant lock, and Linux](docs/img/giant-lock.svg)
+
 ## When to use something else
 
 - **A server you can log into.** There is no sshd yet; you manage the board over the USB
@@ -97,6 +112,8 @@ eMMC 240 MB/s raw read (HS400), USB NCM 33-40 MiB/s.
 - **Fast USB.** It tops out at USB 2.0 until the ANX7625 problem is solved.
 
 ## Design
+
+![How unoq fits together](docs/img/architecture.svg)
 
 ```
 sys/            kernel (about 154k lines, most of it the imported OpenBSD network stack)
@@ -132,15 +149,36 @@ Makefiles run through a small bmake shim, against a sysroot generated from the v
 `tests/net/qemu-dhcp-test.sh` once passed 13 of 18 checks in a run on 2026-11-19, probably a
 timing race; rerun before trusting a failure.
 
+The kernel's own self-test, from the same recording session as the animation above:
+
+<img src="docs/img/selftest.png" alt="selftest: 25 passed, 0 failed" width="70%">
+
+The pictures are made by `tools/media/terminal.py` (from QEMU recordings) and
+`tools/media/charts.py` (from the tables in `docs/performance.md`).
+
 ## Documentation
 
 Structured pages (architecture, boot, memory, processes, drivers, USB, network, debugging,
 known issues) are in the project's docs site under `docs/unoq/`; `docs/known-issues.md` in
 this repo is kept current. Board-specific traps are in the "board" page there.
 
+## Credits and sources
+
+- **AI:** Anthropic's Claude (through Claude Code) and Devin wrote the code, with a human directing.
+- **[OpenBSD](https://github.com/openbsd/src)**, commit `01f949d` (2026-11-15): the userland in `contrib/openbsd`,
+  the network stack, pf, WireGuard and other files in `sys/` that carry OpenBSD's headers.
+- **GNU mtools 4.0.48** in `contrib/`; **Arm Optimized Routines** for the libc string functions.
+- **Schedulers:** EEVDF (Stoica and Abdel-Wahab) and BORE's burst penalty, written from the papers.
+- **Hardware protocols:** JEDEC eMMC 5.1, the Linux kernel's `sdhci-msm` and `anx7625` drivers as references,
+  and the Arduino UNO Q schematic and datasheet.
+
+This public repository is a filtered copy of the development one: proprietary vendor
+firmware, build caches and private addresses were removed from its whole history. Dates are the real ones,
+but commit ids differ, so ids quoted in the documents may not resolve here.
+
 ## License
 
 MIT for unoq's own code, see [LICENSE](LICENSE). Third-party code keeps its own license:
 `contrib/` (OpenBSD's per-file BSD-style licenses, GNU mtools under GPL), files imported
-from OpenBSD that carry their own header, and the ANX7625 vendor firmware in
-`sys/dev/qcom/anx7625_ocm_mi2.c`, which is not covered.
+from OpenBSD that carry their own header. The ANX7625 vendor firmware
+(`sys/dev/qcom/anx7625_ocm_mi2.c`) is not covered and not published; the kernel builds without it.

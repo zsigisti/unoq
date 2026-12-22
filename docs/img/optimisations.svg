@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 520" width="1100" height="520" role="img" aria-label="What each optimisation bought" font-family="'JetBrains Mono','DejaVu Sans Mono',Menlo,Consolas,monospace">
+<rect width="1100" height="520" rx="12" fill="#0b0e14"/>
+<text x="32.0" y="46.0" font-size="20" fill="#dee5f0" text-anchor="start" font-weight="700">What each optimisation bought</text>
+<text x="32.0" y="72.0" font-size="13" fill="#8c99ad" text-anchor="start" font-weight="400">Each pair has its own scale, longest bar = the larger value. Measured on the board.</text>
+<rect x="780" y="34" width="12" height="12" rx="3" fill="#5b6778"/>
+<text x="800.0" y="45.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">before</text>
+<rect x="880" y="34" width="12" height="12" rx="3" fill="#338ced"/>
+<text x="900.0" y="45.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">after</text>
+<text x="32.0" y="126.0" font-size="14" fill="#dee5f0" text-anchor="start" font-weight="700">eMMC sequential read</text>
+<text x="32.0" y="146.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">HS400 bus mode</text>
+<path fill="#5b6778" d="M360.0 108H440.0Q444.0 108 444.0 112V124Q444.0 128 440.0 128H360.0Z"/>
+<text x="454.0" y="123.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">43.5 MB/s</text>
+<path fill="#338ced" d="M360.0 132H836.0Q840.0 132 840.0 136V148Q840.0 152 836.0 152H360.0Z"/>
+<text x="850.0" y="147.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">248.5 MB/s</text>
+<text x="1068.0" y="138.0" font-size="20" fill="#dee5f0" text-anchor="end" font-weight="700">5.7x</text>
+<text x="32.0" y="202.0" font-size="14" fill="#dee5f0" text-anchor="start" font-weight="700">LZ4 compression</text>
+<text x="32.0" y="222.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">Arm Optimized Routines in libc</text>
+<path fill="#5b6778" d="M360.0 184H519.2Q523.2 184 523.2 188V200Q523.2 204 519.2 204H360.0Z"/>
+<text x="533.2" y="199.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">310 MB/s</text>
+<path fill="#338ced" d="M360.0 208H836.0Q840.0 208 840.0 212V224Q840.0 228 836.0 228H360.0Z"/>
+<text x="850.0" y="223.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">912 MB/s</text>
+<text x="1068.0" y="214.0" font-size="20" fill="#dee5f0" text-anchor="end" font-weight="700">2.9x</text>
+<text x="32.0" y="278.0" font-size="14" fill="#dee5f0" text-anchor="start" font-weight="700">fork + wait, small process</text>
+<text x="32.0" y="298.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">page tables walked once</text>
+<path fill="#5b6778" d="M360.0 260H836.0Q840.0 260 840.0 264V276Q840.0 280 836.0 280H360.0Z"/>
+<text x="850.0" y="275.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">143 us</text>
+<path fill="#338ced" d="M360.0 284H500.3Q504.3 284 504.3 288V300Q504.3 304 500.3 304H360.0Z"/>
+<text x="514.3" y="299.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">43 us</text>
+<text x="1068.0" y="290.0" font-size="20" fill="#dee5f0" text-anchor="end" font-weight="700">3.3x</text>
+<text x="32.0" y="354.0" font-size="14" fill="#dee5f0" text-anchor="start" font-weight="700">fork + wait, 384 MiB</text>
+<text x="32.0" y="374.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">one TLB flush per table</text>
+<path fill="#5b6778" d="M360.0 336H836.0Q840.0 336 840.0 340V352Q840.0 356 836.0 356H360.0Z"/>
+<text x="850.0" y="351.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">79 ms</text>
+<path fill="#338ced" d="M360.0 360H440.5Q444.5 360 444.5 364V376Q444.5 380 440.5 380H360.0Z"/>
+<text x="454.5" y="375.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">13.9 ms</text>
+<text x="1068.0" y="366.0" font-size="20" fill="#dee5f0" text-anchor="end" font-weight="700">5.7x</text>
+<text x="32.0" y="430.0" font-size="14" fill="#dee5f0" text-anchor="start" font-weight="700">sleep wakes late by</text>
+<text x="32.0" y="450.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">EEVDF, 1000 Hz tick</text>
+<path fill="#5b6778" d="M360.0 412H836.0Q840.0 412 840.0 416V428Q840.0 432 836.0 432H360.0Z"/>
+<text x="850.0" y="427.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">8 ms</text>
+<path fill="#338ced" d="M360.0 436H416.0Q420.0 436 420.0 440V452Q420.0 456 416.0 456H360.0Z"/>
+<text x="430.0" y="451.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">1 ms</text>
+<text x="1068.0" y="442.0" font-size="20" fill="#dee5f0" text-anchor="end" font-weight="700">8.0x</text>
+<text x="32.0" y="498.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">Source: docs/performance.md, sections CPU and memory, Scheduler, Kernel paths, eMMC.</text>
+</svg>

@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 610" width="1100" height="610" role="img" aria-label="How unoq fits together" font-family="'JetBrains Mono','DejaVu Sans Mono',Menlo,Consolas,monospace">
+<rect width="1100" height="610" rx="12" fill="#0b0e14"/>
+<text x="32.0" y="46.0" font-size="20" fill="#dee5f0" text-anchor="start" font-weight="700">How unoq fits together</text>
+<text x="32.0" y="72.0" font-size="13" fill="#8c99ad" text-anchor="start" font-weight="400">One board, two processors. Everything in the blue box is this repository.</text>
+<rect x="32" y="100" width="700" height="430" rx="12" fill="none" stroke="#338ced" stroke-width="2"/>
+<text x="48.0" y="126.0" font-size="13" fill="#338ced" text-anchor="start" font-weight="700">QRB2210, 4 x Cortex-A53</text>
+<rect x="48" y="140" width="668" height="86" rx="8" fill="#121720" stroke="#262f3e"/>
+<text x="62.0" y="165.0" font-size="14" fill="#dee5f0" text-anchor="start" font-weight="700">OpenBSD userland, built unmodified</text>
+<text x="62.0" y="186.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">ksh, tmux, tcpdump, dhcpleased, pfctl, libc, libcrypto</text>
+<text x="62.0" y="204.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">plus static Linux programs through a translation layer</text>
+<text x="382.0" y="246.0" font-size="12" fill="#8c99ad" text-anchor="middle" font-weight="400">OpenBSD system call interface</text>
+<rect x="48" y="258" width="212" height="116" rx="8" fill="#121720" stroke="#262f3e"/>
+<text x="62.0" y="283.0" font-size="14" fill="#dee5f0" text-anchor="start" font-weight="700">Processes</text>
+<text x="62.0" y="304.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">EEVDF + BORE scheduler</text>
+<text x="62.0" y="322.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">threads, kqueue, ptys</text>
+<text x="62.0" y="340.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">signals, SysV IPC</text>
+<rect x="276" y="258" width="212" height="116" rx="8" fill="#121720" stroke="#262f3e"/>
+<text x="290.0" y="283.0" font-size="14" fill="#dee5f0" text-anchor="start" font-weight="700">Memory</text>
+<text x="290.0" y="304.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">copy-on-write fork</text>
+<text x="290.0" y="322.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">swap</text>
+<text x="290.0" y="340.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">page cache</text>
+<rect x="504" y="258" width="212" height="116" rx="8" fill="#121720" stroke="#262f3e"/>
+<text x="518.0" y="283.0" font-size="14" fill="#dee5f0" text-anchor="start" font-weight="700">Files and network</text>
+<text x="518.0" y="304.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">FFS on eMMC</text>
+<text x="518.0" y="322.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">OpenBSD&#x27;s TCP/IP</text>
+<text x="518.0" y="340.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">pf, WireGuard</text>
+<rect x="48" y="390" width="668" height="124" rx="8" fill="#121720" stroke="#262f3e"/>
+<text x="62.0" y="415.0" font-size="14" fill="#dee5f0" text-anchor="start" font-weight="700">Drivers</text>
+<text x="62.0" y="436.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">eMMC at HS400, USB console and Ethernet, UART, I2C</text>
+<text x="62.0" y="454.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">clocks, regulators, GPIO, watchdog, RTC</text>
+<text x="62.0" y="472.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">virtio disk and network, so the same kernel boots in QEMU</text>
+<rect x="800" y="140" width="268" height="150" rx="8" fill="#121720" stroke="#e76624"/>
+<text x="814.0" y="165.0" font-size="14" fill="#dee5f0" text-anchor="start" font-weight="700">STM32U585 microcontroller</text>
+<text x="814.0" y="186.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">LED matrix, RGB LEDs, pins</text>
+<text x="814.0" y="204.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">runs one duo app</text>
+<text x="814.0" y="222.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">flashed by unoq over SWD</text>
+<text x="814.0" y="240.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">talks over a 7.5 Mbaud link</text>
+<rect x="800" y="390" width="268" height="124" rx="8" fill="#121720" stroke="#262f3e"/>
+<text x="814.0" y="415.0" font-size="14" fill="#dee5f0" text-anchor="start" font-weight="700">Your PC</text>
+<text x="814.0" y="436.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">USB console</text>
+<text x="814.0" y="454.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">Ethernet over USB</text>
+<text x="814.0" y="472.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">duo builds and pushes apps</text>
+<path d="M732 215H800" stroke="#8c99ad" stroke-width="2"/>
+<path d="M740 210L732 215L740 220M792 210L800 215L792 220" fill="none" stroke="#8c99ad" stroke-width="2"/>
+<path d="M732 452H800" stroke="#8c99ad" stroke-width="2"/>
+<path d="M740 447L732 452L740 457M792 447L800 452L792 457" fill="none" stroke="#8c99ad" stroke-width="2"/>
+<text x="32.0" y="576.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">About 154k lines of kernel, most of it the imported OpenBSD network stack.</text>
+</svg>
