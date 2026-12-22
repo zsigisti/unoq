@@ -38,8 +38,7 @@ tools/qemu-run.sh 40 input.txt # boot it in QEMU and type input.txt into the she
 This is a hobby kernel for one board. It is **not** a general-purpose OS (see
 [When to use something else](#when-to-use-something-else)).
 
-<p align="center"><img src="docs/img/boot.gif" alt="unoq booting in QEMU to a shell, then tmux with top" width="100%"></p>
-<p align="center"><sub>Recorded in QEMU: EFI loader, kernel, OpenBSD's ksh, then tmux and top. Nothing is retyped.</sub></p>
+![Booting in QEMU, then tmux and top](docs/img/boot.gif)
 
 ## Using it
 
@@ -89,17 +88,9 @@ numbers for each optimisation) is in **[docs/performance.md](docs/performance.md
 the board: syscall 276 ns, pipe round trip 6 us, fork 43 us, a 2 ms sleeper wakes 1 ms late under full load,
 eMMC 240 MB/s raw read (HS400), USB NCM 33-40 MiB/s.
 
-Against Arduino's own Linux on the same board, unoq wins some and loses some:
+Compared with Arduino's Linux on the same board (2026-12-20):
 
-![unoq against stock Linux, 13 measurements](docs/img/versus-linux.svg)
-
-What single optimisations changed:
-
-![Before and after five optimisations](docs/img/optimisations.svg)
-
-And what removing the giant lock did for four cores:
-
-![Throughput with and without the giant lock, and Linux](docs/img/giant-lock.svg)
+![unoq speed divided by Linux speed, 13 measurements](docs/img/versus-linux.png)
 
 ## When to use something else
 
@@ -112,8 +103,6 @@ And what removing the giant lock did for four cores:
 - **Fast USB.** It tops out at USB 2.0 until the ANX7625 problem is solved.
 
 ## Design
-
-![How unoq fits together](docs/img/architecture.svg)
 
 ```
 sys/            kernel (about 154k lines, most of it the imported OpenBSD network stack)
@@ -149,12 +138,7 @@ Makefiles run through a small bmake shim, against a sysroot generated from the v
 `tests/net/qemu-dhcp-test.sh` once passed 13 of 18 checks in a run on 2026-11-19, probably a
 timing race; rerun before trusting a failure.
 
-The kernel's own self-test, from the same recording session as the animation above:
-
-<img src="docs/img/selftest.png" alt="selftest: 25 passed, 0 failed" width="70%">
-
-The pictures are made by `tools/media/terminal.py` (from QEMU recordings) and
-`tools/media/charts.py` (from the tables in `docs/performance.md`).
+The images are made by `tools/media/terminal.py` (QEMU recordings) and `tools/media/charts.py`.
 
 ## Documentation
 

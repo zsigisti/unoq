@@ -15,9 +15,9 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 COLS, ROWS = 124, 36
-BG, BAR, TEXT, DIM = '#0b0e14', '#121720', '#dee5f0', '#8c99ad'
-NAMED = {'black': '#1c2330', 'red': '#eb6263', 'green': '#5cd692', 'brown': '#d28e05',
-         'blue': '#4a9eff', 'magenta': '#e24d8b', 'cyan': '#00a888', 'white': '#dee5f0'}
+BG, TEXT = '#000000', '#d0d0d0'
+NAMED = {'black': '#000000', 'red': '#cd0000', 'green': '#00cd00', 'brown': '#cdcd00',
+         'blue': '#0000ee', 'magenta': '#cd00cd', 'cyan': '#00cdcd', 'white': '#e5e5e5'}   # xterm
 
 
 class Screen(pyte.Screen):
@@ -28,7 +28,7 @@ class Screen(pyte.Screen):
 
 @functools.cache
 def font(size, bold=False):
-    r = subprocess.run(['fc-match', '-f', '%{file}', 'JetBrains Mono:style=' + ('Bold' if bold else 'Regular')],
+    r = subprocess.run(['fc-match', '-f', '%{file}', 'DejaVu Sans Mono:style=' + ('Bold' if bold else 'Book')],
                        capture_output=True, text=True)
     return ImageFont.truetype(r.stdout, size)
 
@@ -66,12 +66,10 @@ def load(path):
 
 def draw(screen, scale=2):
     fs = 13 * scale
-    cw, lh = font(fs).getlength('M'), int(fs * 1.38)
-    pad, bar = 16 * scale, 30 * scale
+    cw, lh = font(fs).getlength('M'), int(fs * 1.2)
+    pad, bar = 4 * scale, 0
     img = Image.new('RGB', (int(cw * COLS) + 2 * pad, lh * ROWS + 2 * pad + bar), BG)
     d = ImageDraw.Draw(img)
-    d.rectangle((0, 0, img.width, bar), fill=BAR)
-    d.text((pad, bar // 2), 'unoq in QEMU, serial console', font=font(11 * scale), fill=DIM, anchor='lm')
     color = lambda c, default: default if c == 'default' else NAMED.get(c.replace('bright', ''), '#' + c if len(c) == 6 else default)
     for y in range(ROWS):
         for x in range(COLS):
