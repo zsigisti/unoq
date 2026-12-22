@@ -6,6 +6,10 @@
 secs=${1:-20}; input=${2:-/dev/null}
 cd "$(dirname "$0")/.."
 P=${PROFILE:-base}; O=obj/$P
+# a fresh checkout has no disk yet: start with a blank (sparse) one
+if [ -z "$DISK" ] && [ ! -e obj/disk.img ]; then
+	mkdir -p obj && truncate -s 1G obj/disk.img
+fi
 # NET=user: a virtio-net NIC on QEMU's user-mode network (guest 10.0.2.15,
 # gateway 10.0.2.2); HOSTFWD="tcp::5555-:5555,udp::5556-:5556" forwards ports
 netargs=
