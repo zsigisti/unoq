@@ -43,12 +43,17 @@ first within each section.
   works on the board 2026-11-19, opt-in boot option `qcrpm` (set in the
   board's unoq.conf). Polled, no interrupt; only regulator enable + voltage
   so far (no load votes, no clocks, no disable).
-- Bluetooth (WCN3988 on /dev/ttyQ2): powered (L15/L13/L10/L22 through
-  qcrpm) and answers HCI Reset with Command Complete after the wcn399x
-  power pulses (0xC0 at 2400 baud, then 0xFC at 115200, flow control
-  off); done by hand from the shell so far. Missing: an HCI stack in the
-  kernel or userland, QCA rampatch/NVM download (linux-firmware qca/),
-  and the first byte after power-up is a stray 0x00.
+- Bluetooth (WCN3988 on /dev/ttyQ2): `btd` runs it from userland, started by
+  rc (`bluetooth=YES`), log in /var/log/btd; `btctl scan|pair|status|input`.
+  Works on the board (2026-12-22): firmware at 3 Mbaud in 1.5 s, LE scan,
+  pairing with number comparison, keyboards and mice over GATT, reconnecting.
+  Tested over the radio against BlueZ playing a keyboard (tests/bt/blekbd.py),
+  not yet with a bought one. Limits: pairing with a passkey and the pre-4.2
+  method are only tested on the host; no classic Bluetooth, no serial link, no
+  audio yet; keys are only reported (`btctl input`), nothing types them into
+  a terminal.
+- The Bluetooth firmware comes from the build host's linux-firmware package
+  (qca/apbtfw11.tlv, apnv11.bin). Without it btd does not start.
 
 - gpio(4) (sys/dev/gpio/gpio.c, OpenBSD port; TLMM ops in qctlmm.c):
   /dev/gpio0 + gpioctl(8) work on the board 2026-11-19. Unoq extension
