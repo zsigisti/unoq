@@ -1051,10 +1051,19 @@ anx7625_probe(void)
 #define GPIO_CTRL_1	0x48
 #define  FLASH_WP_BIT	0x08	/* 1 = WP pin released */
 
-extern const uint8_t anx7625_ocm_main[];
-extern const unsigned anx7625_ocm_main_len;
-extern const uint8_t anx7625_ocm_secure[];
-extern const unsigned anx7625_ocm_secure_len;
+/* The vendor's firmware images (anx7625_ocm_mi2.c) are proprietary and are
+ * not in the public repository; weak, so the kernel links without them. */
+#define OCM_IMAGE	__attribute__((weak))
+extern const uint8_t anx7625_ocm_main[] OCM_IMAGE;
+extern const unsigned anx7625_ocm_main_len OCM_IMAGE;
+extern const uint8_t anx7625_ocm_secure[] OCM_IMAGE;
+extern const unsigned anx7625_ocm_secure_len OCM_IMAGE;
+
+static int
+anx7625_have_ocm(void)
+{
+	return &anx7625_ocm_main_len != NULL && &anx7625_ocm_secure_len != NULL;
+}
 
 /* MI-2 recovered/Flash.h: main OCM 0x1000-0x8fff, secure OCM
  * 0xa000-0xcfff.  This is the mask-ROM boot offset the vendor
@@ -1353,6 +1362,10 @@ anx7625_flashprog(void)
 {
 	int st;
 
+	if (!anx7625_have_ocm()) {
+		printf("anxflashprog: no firmware images in this build\n");
+		return;
+	}
 	anx_flash_hw_prep();
 	/* refuse to touch flash unless WRITE_ENABLE really reached it */
 	st = anx_flash_write_enable("anxflashprog: wen0");
@@ -1380,6 +1393,10 @@ anx7625_flashboot(void)
 	struct fdt_reg dreg;
 	int t;
 
+	if (!anx7625_have_ocm()) {
+		printf("anxflashboot: no firmware images in this build\n");
+		return;
+	}
 	t = fdt_find_compatible("snps,dwc3");
 	if (t > 0 && fdt_get_reg(fdt_node(t), 0, &dreg) == 0)
 		dwc3 = pmap_mapdev(dreg.addr, dreg.size);
