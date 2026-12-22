@@ -12,6 +12,8 @@
   <img alt="AI-generated" src="https://img.shields.io/badge/AI--generated-Claude%20%2B%20Devin-orange">
 </p>
 
+![An Arduino UNO Q running unoq, with a duo app on the LED matrix](docs/img/board.jpg)
+
 > [!IMPORTANT]
 > **AI-generated.** The kernel, the drivers, the build system, the tests, the documentation and
 > this README were written by AI agents (Anthropic's Claude via Claude Code, and Devin), with a
