@@ -173,6 +173,9 @@ extra_churntest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/churntest tests/fs/churntest.c
 }
 # parent and child stay apart after fork (tests/mem)
+extra_thrmemtest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/thrmemtest tests/mem/thrmemtest.c -lpthread
+}
 extra_forktest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/forktest tests/mem/forktest.c -lpthread
 }
