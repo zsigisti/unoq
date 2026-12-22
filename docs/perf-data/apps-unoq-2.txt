@@ -1,0 +1,84 @@
+/dev/sd0d on /home type ffs (local)
+unoq 0.1 (BASE) #0: Dec 22 2026 10:25:58
+RT zstd-unpack            234.6
+RT untar                  75.8
+RT lua-cpu                3749.7 3748.7 3752.0
+RT zstd-3-1thread         1233.7 1226.0 1221.7
+RT zstd-10-4threads       3422.1 3464.5 3443.3
+RT zstd-decompress        250.7 250.9 249.8
+CK zstd ok
+RT script-500-programs    727.1 725.5 724.5
+RT build-lua-x3-1job      831.8 832.7 830.5
+RT build-lua-x3-4jobs     404.1 404.0 404.5
+CK build ok
+RT compile-sqlite         405.4 404.9 405.7
+RT git-add-commit         1554.0 1576.0 1579.3
+RT git-status             343.2 342.5 344.3 342.7 343.7
+RT git-clone              2756.4 2774.9 2771.6
+RT git-gc                 2441.9
+CK git-clone ok
+CK git-status ok
+RT grep-tree              75.1 76.1 74.8
+RT sqlite-speedtest       5948.1 5918.9 5913.1
+CK sqlite ok
+RT sqlite-1000-inserts    166.0 164.4 167.4
+CK sqlite-ins ok
+RB plain "SET","39331.37","0.711","0.823"
+RB plain "GET","39062.50","0.687","0.759"
+RB plain "LPUSH","40404.04","1.015","1.623"
+RB plain "LPUSH (needed to benchmark LRANGE)","40040.04","1.039","1.631"
+RB plain "LRANGE_100 (first 100 elements)","6740.82","3.687","4.407"
+RB plain "SET","39138.95","0.719","0.847"
+RB plain "GET","39100.68","0.687","0.775"
+RB plain "LPUSH","40000.00","1.047","1.639"
+RB plain "LPUSH (needed to benchmark LRANGE)","39920.16","1.047","1.639"
+RB plain "LRANGE_100 (first 100 elements)","6753.33","3.687","4.495"
+RB plain "SET","39331.37","0.719","0.839"
+RB plain "GET","39024.39","0.687","0.775"
+RB plain "LPUSH","39880.36","1.047","1.647"
+RB plain "LPUSH (needed to benchmark LRANGE)","39960.04","1.047","1.631"
+RB plain "LRANGE_100 (first 100 elements)","6690.08","3.719","4.439"
+RB pipe16 "SET","100704.94","7.343","9.015"
+RB pipe16 "GET","126903.55","5.711","7.247"
+RB pipe16 "SET","100603.62","7.359","9.079"
+RB pipe16 "GET","127307.45","5.695","7.367"
+RB pipe16 "SET","100502.52","7.367","9.063"
+RB pipe16 "GET","126903.55","5.711","7.343"
+RV redis-fork-us 1023
+RV redis-fork-us 1053
+RV redis-fork-us 992
+used_memory_rss_human:211.01M
+rdb_last_bgsave_status:ok
+BENCHDONE
+== disk
+RT zstd-unpack            250.3
+RT untar                  471.2
+RT script-500-programs    725.2 724.7 725.6
+RT build-lua-x3-1job      849.7 854.8 868.0
+RT build-lua-x3-4jobs     411.2 410.6 411.6
+CK build ok
+RT compile-sqlite         408.7 405.4 407.7
+RT git-add-commit         2462.7 2460.0 3685.0
+RT git-status             356.6 356.1 355.1 355.3 356.0
+RT git-clone              6248.2 5194.5 4914.9
+RT git-gc                 3290.7
+CK git-clone ok
+CK git-status ok
+RT grep-tree              76.9 78.0 78.5
+RT sqlite-speedtest       20161.9 21671.1 20554.7
+CK sqlite ok
+RT sqlite-1000-inserts    8364.1 7076.4 8392.1
+CK sqlite-ins ok
+RT untar-sync             808.4 878.8 893.8
+RT remove-tree            50.6
+RT cold-git-status        707.5
+RT cold-grep-tree         431.6
+RT cold-read-30MB         144.1
+RT cold-git-status        713.6
+RT cold-grep-tree         432.0
+RT cold-read-30MB         144.2
+RT cold-git-status        708.4
+RT cold-grep-tree         431.2
+RT cold-read-30MB         144.4
+COLDDONE
+ALLRUN

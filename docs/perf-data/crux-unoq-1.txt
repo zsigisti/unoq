@@ -1,0 +1,36 @@
+=== crux unoq  (117 s) ===
+[CPU]  ST score 131  MT score 380  speedup 2.90x  (4 threads)
+       LZ4 ST 901 MB/s  SHA-256 ST 101.4 MB/s  sort ST 11.41 M/s
+[MEM]  STREAM copy 4.82  scale 4.63  add 3.24  triad 3.05 GB/s
+[OS]   syscall (getppid)        221 ns
+       pipe round trip          p50    6.8 us  p99    8.1 us  max    9.7 us  (n=5000)
+       fork + wait              p50    176 us  p99    182 us  max    195 us  (n=300)
+       fork + exec + wait       p50    318 us  p99    328 us  max    376 us  (n=150)
+       page fault (anon)        424 ns
+       mmap + munmap 64 KiB     3.9 us
+       file create/4K/unlink    p50   37.8 us  p99   44.9 us  max   2829 us  (n=500)
+[SCHED] 8 hogs; hz 1000, BORE on
+       wake late (2 ms), idle   p50    2.5 us  p99    2.7 us  max    4.9 us  (n=500)
+       wake late (2 ms), load   p50    3.2 us  p99    3.8 us  max    5.4 us  (n=500)
+       pipe round trip, load    p50    9.0 us  p99   11.3 us  max   13.3 us  (n=500)
+       UI frame 6 ms / 16 ms      p50   6016 us  p99   6113 us  max   6182 us  (n=300)  missed 0
+       fairness min/max         0.999
+       nice 10 vs 0 share       17%
+[I/O]  raw device               /dev/rsd0c
+       raw seq read             226.7 MB/s
+       raw seq read, hogs       211.1 MB/s
+       raw random 4K read       p50    179 us  p99    195 us  max    272 us  (n=1000)
+       file write + fsync       96.9 MB/s  (.)
+       TCP to 10.0.0.1:5201     board->peer 37.8 MiB/s  peer->board 33.0 MiB/s
+[SMP]  1 vs 4 processes          ops/s 1 -> N      speedup
+       syscall getppid            1877094 -> 5834933   3.11x
+       anon faults 1 MiB             6946 -> 9038      1.30x
+       anon faults, threads          6817 -> 6841      1.00x
+       mmap+munmap 64K             244286 -> 772518    3.16x
+       fork+wait                     5516 -> 12556     2.28x
+[OS+]  fork + wait, 256 MiB      p50    213 us  p99    321 us  max    364 us  (n=30)
+       page fault (file, cached) 481 ns
+[I/O+] 4K write + fsync         p50   1100 us  p99   2684 us  max   8846 us  (n=200)
+       file read, cached, 64K   2283 MB/s
+       raw seq read, 64K reqs   250.8 MB/s
+===================================================
