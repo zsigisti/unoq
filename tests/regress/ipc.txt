@@ -11,6 +11,7 @@ flocktest 2>&1 | tail -1
 fcntltest 2>&1 | tail -1
 strtest 2>&1 | tail -1
 dyntest 2>&1 | tail -2
+(echo sockmsg | nc -lU /home/x.sock > /home/x.out &) ; sleep 1; echo hello | nc -NU /home/x.sock | grep sockmsg && ls -l /home/x.sock | grep -q ^s && echo "PASS socket on FFS" || echo "FAIL socket on FFS"; rm -f /home/x.sock /home/x.out
 cd /; sync; umount /home && echo UMOUNTED; fsck_ffs -fn /dev/rvd0c 2>&1 | grep -v '^\*\*'
 dmesg | grep -i -E "witness:|panic|lock order|KASSERT|stall" | grep -v "checking on" | tail -8
 echo ALLDONE; reboot

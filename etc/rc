@@ -211,6 +211,9 @@ mkdir -p /tmp/vi.recover && chmod 1777 /tmp/vi.recover
 # the profile's own startup, then local additions
 [ -f /etc/rc.profile ] && . /etc/rc.profile
 # the duo app chosen with "duo enable APP" (writes this script)
+if yes "$bluetooth" && [ -x /usr/sbin/btd ] && [ -c /dev/ttyQ2 ]; then
+	btd >/dev/null 2>/var/log/btd &		# takes 1.5 s, nobody waits
+fi
 yes "$duo" && [ -x /usr/local/duo/autostart ] && /usr/local/duo/autostart
 [ -f /etc/rc.local ] && . /etc/rc.local
 # last: from here on gpio(4) only reaches the gpio_pins above

@@ -60,6 +60,23 @@ extra_hassh64() {
 extra_emmcctl() {
 	tools/xcc -O2 -Wall -I sys/dev/sdmmc -o $R/usr/sbin/emmcctl userland/emmcctl/emmcctl.c
 }
+# Bluetooth: the daemon, its control program and the chip's firmware, which
+# is not ours to put into the repository; linux-firmware has it
+extra_btd() {
+	tools/xcc -O2 -Wall -Wextra -o $R/usr/sbin/btd userland/btd/*.c -lcrypto &&
+	tools/xcc -O2 -Wall -Wextra -o $R/usr/bin/btctl userland/btctl/btctl.c || return 1
+	mkdir -p $R/etc/firmware/qca
+	for f in apbtfw11.tlv apnv11.bin; do
+		for d in ${FIRMWARE:-/usr/lib/firmware /lib/firmware}; do
+			[ -f $d/qca/$f ] && cp $d/qca/$f $R/etc/firmware/qca/ && continue 2
+			[ -f $d/qca/$f.zst ] && zstd -dqf $d/qca/$f.zst -o $R/etc/firmware/qca/$f && continue 2
+			[ -f $d/qca/$f.xz ] && xz -dc $d/qca/$f.xz > $R/etc/firmware/qca/$f && continue 2
+		done
+		echo "no qca/$f on this host (package linux-firmware): Bluetooth will not start" >&2
+	done
+	chmod 644 $R/etc/firmware/qca/* 2>/dev/null
+	return 0
+}
 # kernel leak soak (tests/leak, run by tests/leak/qemu-leak.sh)
 extra_leaksoak() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/leaksoak tests/leak/leaksoak.c -lutil -lpthread
