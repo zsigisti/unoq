@@ -1,0 +1,49 @@
+== usb gadget
+RT zstd-unpack            242.1
+RT untar                  169.5
+RT lua-cpu                2946.2 2944.8 2939.9
+RT zstd-3-1thread         1239.3 1252.0 1238.7
+RT zstd-10-4threads       2991.5 3006.2 3006.5
+RT zstd-decompress        255.6 270.0 266.3
+CK zstd ok
+RT script-500-programs    1090.1 1099.1 1099.6
+RT build-lua-x3-1job      913.8 916.4 915.2
+RT build-lua-x3-4jobs     400.0 400.9 400.2
+CK build ok
+RT compile-sqlite         348.2 351.1 348.2
+RT git-add-commit         10.9(FAILED:128) 10.0(FAILED:128) 10.1(FAILED:128)
+RT git-status             2.8(FAILED:128) 2.9(FAILED:128) 2.8(FAILED:128) 2.8(FAILED:128) 3.0(FAILED:128)
+RT git-clone              14.3 14.5 14.5
+RT git-gc                 2.8(FAILED:128)
+CK git-clone WRONG: got 'HEAD' want ''
+CK git-status ok
+RT grep-tree              3.1(FAILED:128) 3.2(FAILED:128) 3.2(FAILED:128)
+RT sqlite-speedtest       5282.3 5304.3 5294.2
+CK sqlite ok
+RT sqlite-1000-inserts    200.6 204.5 201.5
+CK sqlite-ins ok
+RB plain "SET","25641.03","0.999","1.159"
+RB plain "GET","25641.03","0.999","1.159"
+RB plain "LPUSH","25624.60","1.007","1.175"
+RB plain "LPUSH (needed to benchmark LRANGE)","25542.79","1.007","1.175"
+RB plain "LRANGE_100 (first 100 elements)","10755.58","2.359","2.447"
+RB plain "SET","25624.60","0.999","1.151"
+RB plain "GET","25542.79","1.007","1.159"
+RB plain "LPUSH","25608.19","1.007","1.175"
+RB plain "LPUSH (needed to benchmark LRANGE)","25641.03","1.007","1.175"
+RB plain "LRANGE_100 (first 100 elements)","10881.39","2.327","2.439"
+RB plain "SET","25332.49","1.015","1.159"
+RB plain "GET","25284.45","1.015","1.167"
+RB plain "LPUSH","25364.62","1.023","1.175"
+RB plain "LPUSH (needed to benchmark LRANGE)","25396.82","1.015","1.183"
+RB plain "LRANGE_100 (first 100 elements)","10807.89","2.343","2.439"
+RB pipe16 "SET","170357.75","4.591","5.983"
+RB pipe16 "GET","201207.23","3.735","5.143"
+RB pipe16 "SET","169923.53","4.607","5.999"
+RB pipe16 "GET","201207.23","3.735","5.135"
+RB pipe16 "SET","170068.03","4.599","6.007"
+RB pipe16 "GET","201005.03","3.735","5.151"
+RV redis-fork-us 11853
+RV redis-fork-us 10933
+RV redis-fork-us 10815
+== disk

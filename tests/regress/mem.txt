@@ -1,0 +1,8 @@
+mkdir -p /home; newfs /dev/rvd0c >/dev/null 2>&1; mount /dev/vd0c /home && echo MOUNTED
+forktest 14
+smpstress 2>&1 | grep -E 'PASS|FAIL'
+reaptest 2>&1 | tail -2
+swaptest 450 /home/swapfile 2>&1 | grep -E 'FAIL|swaptest:'
+cd /; sync; umount /home && echo UMOUNTED; fsck_ffs -fn /dev/rvd0c 2>&1 | grep -v '^\*\*'
+dmesg | grep -i -E "witness:|panic|lock order|KASSERT|stall" | grep -v "checking on" | tail -8
+echo ALLDONE; reboot

@@ -241,6 +241,15 @@ first within each section.
   file sees later changes to the file in the pages it had dropped.
   Executable mappings are protected by ETXTBSY instead.
 
+- Static Linux binaries linked with Debian's glibc crash at start in the Linux
+  translation layer (null pointer). set_robust_list and rseq are not
+  implemented; the cause is not confirmed. musl binaries work.
+- The first duo_call after a boot timed out once ("MCU did not answer",
+  2026-12-22, /dev/ttyQ1); every later call worked. Not reproduced.
+- The hang detector reports "in the kernel without switching for 5 s" when one
+  process flushes a file of several hundred MB in QEMU with the other CPUs
+  idle. The flush finishes and nothing else waits for it.
+
 ## Build
 - Userland build prints ~8 warnings (libcurses fallback.c pointer-sign,
   missing outline_atomic `.S` files in compiler_rt); harmless so far.

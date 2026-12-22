@@ -14,6 +14,7 @@
 #   bench.sh  shell script run by Linux's busybox sh in / with $OUT set
 #             (the output directory on the ESP); files land in /
 #   outdir    where the results go on the host
+#   LXB_OVERLAY=dir   a tree to lay over the root (Debian packages, programs)
 set -e
 cd "$(dirname "$0")/.."
 [ $# -ge 2 ] || { sed -n 2,17p "$0"; exit 2; }
@@ -36,6 +37,7 @@ rm -rf $W/root && mkdir -p $W/root
 (cd $W/root && zstd -dc ../initrd.debian | cpio -idm --quiet)
 cp "$script" $W/root/bench.sh
 for f in "$@"; do cp "$f" $W/root/; done
+[ -z "$LXB_OVERLAY" ] || cp -a "$LXB_OVERLAY/." $W/root/
 cat > $W/root/bench-init <<'EOF'
 #!/bin/sh
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin

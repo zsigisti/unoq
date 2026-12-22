@@ -1,0 +1,11 @@
+mkdir -p /home; newfs /dev/rvd0c >/dev/null 2>&1; mount /dev/vd0c /home && echo MOUNTED
+storetest /home 25 4 48
+churntest /home 6 500 | tail -1
+mkdir -p /home/fsx; for w in 1 2 3 4; do (i=0; while [ $i -lt 60 ]; do dd if=/dev/zero of=/home/fsx/f$w.$i bs=8k count=$((i%9+1)) 2>/dev/null; i=$((i+1)); done) & done; wait; ls /home/fsx | wc -l | grep -q 240 && echo PASS fsx || echo FAIL fsx
+for w in 1 2 3 4; do (cp /bin/ksh /home/fsx/k$w; cmp /bin/ksh /home/fsx/k$w && /home/fsx/k$w -c 'echo PASS copy' || echo FAIL copy) & done; wait
+rm -rf /home/fsx
+for i in 1 2 3; do nameracetest /home & done; wait
+filemaptest /home 100 2>&1 | tail -1
+cd /; sync; umount /home && echo UMOUNTED; fsck_ffs -fn /dev/rvd0c 2>&1 | grep -v '^\*\*'
+dmesg | grep -i -E "witness:|panic|lock order|KASSERT|stall" | grep -v "checking on" | tail -8
+echo ALLDONE; reboot

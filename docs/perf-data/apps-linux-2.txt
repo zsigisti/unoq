@@ -1,0 +1,159 @@
+== usb gadget
+RT zstd-unpack            238.9
+RT untar                  169.9
+RT lua-cpu                2960.0 2966.9 2965.5
+RT zstd-3-1thread         1253.0 1253.8 1255.8
+RT zstd-10-4threads       3004.3 2957.1 2958.2
+RT zstd-decompress        257.6 266.8 270.9
+CK zstd ok
+RT script-500-programs    1109.0 1113.7 1113.0
+RT build-lua-x3-1job      918.3 919.4 919.5
+RT build-lua-x3-4jobs     383.3 384.5 384.8
+CK build ok
+RT compile-sqlite         348.5 349.3 348.7
+RT git-add-commit         1700.5 1736.5 1728.4
+RT git-status             336.4 336.0 335.8 336.3 335.7
+RT git-clone              2731.1 2775.5 2765.9
+RT git-gc                 2449.9
+CK git-clone ok
+CK git-status ok
+RT grep-tree              61.5 59.4 62.2
+RT sqlite-speedtest       5323.3 5311.1 5317.4
+CK sqlite ok
+RT sqlite-1000-inserts    203.5 205.8 206.0
+CK sqlite-ins ok
+RB plain "SET","25773.20","0.999","1.151"
+RB plain "GET","25706.94","0.999","1.151"
+RB plain "LPUSH","25723.47","1.007","1.191"
+RB plain "LPUSH (needed to benchmark LRANGE)","25641.03","1.007","1.167"
+RB plain "LRANGE_100 (first 100 elements)","10911.08","2.327","2.415"
+RB plain "SET","25608.19","0.999","1.143"
+RB plain "GET","25608.19","0.999","1.143"
+RB plain "LPUSH","25559.11","1.015","1.175"
+RB plain "LPUSH (needed to benchmark LRANGE)","25559.11","1.007","1.175"
+RB plain "LRANGE_100 (first 100 elements)","10893.25","2.327","2.415"
+RB plain "SET","25542.79","1.007","1.167"
+RB plain "GET","25364.62","1.015","1.159"
+RB plain "LPUSH","25542.79","1.015","1.175"
+RB plain "LPUSH (needed to benchmark LRANGE)","25493.95","1.015","1.175"
+RB plain "LRANGE_100 (first 100 elements)","10822.51","2.343","2.439"
+RB pipe16 "SET","169635.28","4.615","6.039"
+RB pipe16 "GET","198609.73","3.791","5.183"
+RB pipe16 "SET","169491.53","4.615","6.023"
+RB pipe16 "GET","198412.69","3.791","5.207"
+RB pipe16 "SET","169635.28","4.615","6.023"
+RB pipe16 "GET","198412.69","3.799","5.207"
+RV redis-fork-us 12086
+RV redis-fork-us 11072
+RV redis-fork-us 10982
+RT zstd-unpack            239.0
+RT untar                  169.3
+RT lua-cpu                2957.3 2960.5 2960.9
+RT zstd-3-1thread         1261.8 1258.7 1255.5
+RT zstd-10-4threads       2959.3 3005.8 3017.3
+RT zstd-decompress        258.5 271.0 271.1
+CK zstd ok
+RT script-500-programs    1114.1 1101.8 1109.3
+RT build-lua-x3-1job      918.0 922.9 921.3
+RT build-lua-x3-4jobs     384.9 385.0 385.0
+CK build ok
+RT compile-sqlite         348.8 352.3 349.2
+RT git-add-commit         1707.5 1728.0 1737.5
+RT git-status             336.1 336.0 336.1 336.6 336.8
+RT git-clone              2732.4 2781.2 2778.4
+RT git-gc                 2445.0
+CK git-clone ok
+CK git-status ok
+RT grep-tree              72.3 63.2 63.5
+RT sqlite-speedtest       5323.8 5313.0 5313.5
+CK sqlite ok
+RT sqlite-1000-inserts    206.0 204.3 204.5
+CK sqlite-ins ok
+RB plain "SET","25591.81","0.999","1.167"
+RB plain "GET","25559.11","1.007","1.151"
+RB plain "LPUSH","25591.81","1.015","1.167"
+RB plain "LPUSH (needed to benchmark LRANGE)","25575.45","1.015","1.183"
+RB plain "LRANGE_100 (first 100 elements)","10860.71","2.335","2.431"
+RB plain "SET","25510.21","1.007","1.167"
+RB plain "GET","25380.71","1.015","1.151"
+RB plain "LPUSH","25526.48","1.015","1.191"
+RB plain "LPUSH (needed to benchmark LRANGE)","25380.71","1.023","1.175"
+RB plain "LRANGE_100 (first 100 elements)","10854.82","2.335","2.439"
+RB plain "SET","25380.71","1.007","1.159"
+RB plain "GET","25236.59","1.015","1.167"
+RB plain "LPUSH","25461.49","1.015","1.183"
+RB plain "LPUSH (needed to benchmark LRANGE)","25220.68","1.023","1.191"
+RB plain "LRANGE_100 (first 100 elements)","10831.30","2.343","2.431"
+RB pipe16 "SET","170068.03","4.607","6.007"
+RB pipe16 "GET","199800.19","3.767","5.175"
+RB pipe16 "SET","169779.30","4.615","6.031"
+RB pipe16 "GET","200200.20","3.759","5.175"
+RB pipe16 "SET","170068.03","4.599","6.015"
+RB pipe16 "GET","200400.80","3.743","5.159"
+RV redis-fork-us 12043
+RV redis-fork-us 11013
+RV redis-fork-us 11013
+RT nothp-lua-cpu          2964.3 2956.2 2965.5
+RT nothp-zstd-3-1thread   1295.0 1297.3 1296.3
+RT nothp-zstd-decompress  257.8 271.2 271.5
+RT nothp-compile-sqlite   348.5 348.4 348.8
+RT nothp-sqlite-speedtest 5305.8 5305.5
+== disk
+RT zstd-unpack            240.0
+RT untar                  270.6
+RT script-500-programs    1113.5 1115.9 1125.3
+RT build-lua-x3-1job      937.6 944.4 943.5
+RT build-lua-x3-4jobs     394.3 395.0 394.3
+CK build ok
+RT compile-sqlite         349.4 351.4 350.7
+RT git-add-commit         2091.8 2145.1 3521.3
+RT git-status             351.8 349.7 1042.3 351.0 350.4
+RT git-clone              5476.1 3301.4 3322.6
+RT git-gc                 2911.6
+CK git-clone ok
+CK git-status ok
+RT grep-tree              65.8 65.7 69.4
+RT sqlite-speedtest       17760.2 15243.2 15332.1
+CK sqlite ok
+RT sqlite-1000-inserts    6972.6 5360.7 6727.4
+CK sqlite-ins ok
+RT untar-sync             608.0 2087.9 2017.5
+RT remove-tree            139.0
+RT cold-git-status        804.4
+RT cold-grep-tree         224.2
+RT cold-read-30MB         130.5
+RT cold-git-status        803.4
+RT cold-grep-tree         224.3
+RT cold-read-30MB         130.5
+RT cold-git-status        799.4
+RT cold-grep-tree         221.4
+RT cold-read-30MB         130.6
+RT zstd-unpack            236.6
+RT untar                  268.3
+RT script-500-programs    1244.7 1236.7 1242.6
+RT build-lua-x3-1job      1413.1 986.3 987.1
+RT build-lua-x3-4jobs     409.8 406.0 406.7
+CK build ok
+RT compile-sqlite         350.8 351.3 350.0
+RT git-add-commit         2331.1 2269.9 3123.1
+RT git-status             351.9 351.1 351.6 351.4 351.2
+RT git-clone              2872.3 2958.8 3324.2
+RT git-gc                 3263.5
+CK git-clone ok
+CK git-status ok
+RT grep-tree              63.0 66.4 73.1
+RT sqlite-speedtest       16303.0 13974.0 15451.5
+CK sqlite ok
+RT sqlite-1000-inserts    6796.5 5457.3 6714.5
+CK sqlite-ins ok
+RT untar-sync             2153.0 2033.6 2020.4
+RT remove-tree            151.8
+RT cold-git-status        795.3
+RT cold-grep-tree         220.0
+RT cold-read-30MB         124.7
+RT cold-git-status        801.1
+RT cold-grep-tree         223.8
+RT cold-read-30MB         124.3
+RT cold-git-status        806.4
+RT cold-grep-tree         220.3
+RT cold-read-30MB         124.4
