@@ -1,5 +1,7 @@
 # Performance
 
+The tables compare unoq with the Linux that Arduino ships, losses included.
+
 Everything here was measured on the board (Arduino UNO Q: Qualcomm QRB2210, 4 × Cortex-A53,
 2 GB RAM, eMMC, USB 2.0 to a Linux host) unless it says QEMU. Each section says how to
 reproduce it.
@@ -18,73 +20,149 @@ crux is a general benchmark; nothing in it knows about unoq except that its boar
 kernel's `hz` and the BORE switch to print them. Kernel changes are judged by the same tests
 run on Linux, and by small C programs that isolate one path (examples below).
 
-## Current numbers (`crux unoq --peer`, 2026-12-20)
+## unoq and Linux today: crux (2026-12-22)
 
-Kernel `001a1ad` (the promoted build, `uname -v` base-f232c42-dirty-20261220.171407: known-bad
-fixes, witness, clean-page dropping), two full runs back to back with `crux peer` on the Linux
-host. The block is run 1; run 2 is within a few percent everywhere, and the table compares both
-with 2026-12-19.
+Same board, same day. unoq is `7ab259c`, the default build: **one** full run of
+`crux unoq --peer`. Linux is Arduino's own kernel (7.0.0-g122c2c22d838), booted once from a
+RAM-only root by `tools/linux-bench.sh`: two runs, shown as a range. Neither system changes
+the CPU clock, and the equal CPU scores confirm it. A difference under 3 % is a tie.
 
-```
-[CPU]  ST score 131  MT score 426  speedup 3.26x  (4 threads)
-       LZ4 ST 907 MB/s  SHA-256 ST 101.5 MB/s  sort ST 11.42 M/s
-[MEM]  STREAM copy 4.83  scale 4.55  add 3.30  triad 3.10 GB/s
-[OS]   syscall (getppid)        293 ns
-       pipe round trip          p50    6.3 us  p99    7.7 us  max    9.9 us  (n=5000)
-       fork + wait              p50    734 us  p99    740 us  max    813 us  (n=300)
-       fork + exec + wait       p50   1025 us  p99   1079 us  max   4701 us  (n=150)
-       page fault (anon)        1081 ns
-       mmap + munmap 64 KiB     3.7 us
-       file create/4K/unlink    p50   36.5 us  p99   50.2 us  max   2433 us  (n=500)
-[SCHED] 8 hogs; hz 1000, BORE on
-       wake late (2 ms), idle   p50    1.2 us  p99   1002 us  max   1002 us  (n=500)
-       wake late (2 ms), load   p50   1002 us  p99   1002 us  max   1004 us  (n=500)
-       pipe round trip, load    p50    7.9 us  p99    9.1 us  max   12.2 us  (n=500)
-       UI frame 6 ms / 16 ms      p50   6516 us  p99   6990 us  max   6999 us  (n=300)  missed 0
-       fairness min/max         0.995
-       nice 10 vs 0 share       17%
-[I/O]  raw device               /dev/rsd0c
-       raw seq read             248.2 MB/s
-       raw seq read, hogs       247.8 MB/s
-       raw random 4K read       p50    180 us  p99    195 us  max   2319 us  (n=1000)
-       file write + fsync       23.4 MB/s  (.)
-       TCP to 10.0.0.1:5201     board->peer 38.6 MiB/s  peer->board 33.2 MiB/s
-[SMP]  1 vs 4 processes          ops/s 1 -> N      speedup
-       syscall getppid            1708387 -> 4890110   2.86x
-       anon faults 1 MiB             3267 -> 8033      2.46x
-       anon faults, threads          3340 -> 1361      0.41x
-       mmap+munmap 64K             264142 -> 304859    1.15x
-       fork+wait                     1354 -> 1204      0.89x
-[OS+]  fork + wait, 256 MiB      p50   10.5 ms  p99   10.7 ms  max   10.8 ms  (n=30)
-       page fault (file, cached) 22741 ns
-[I/O+] 4K write + fsync         p50   1273 us  p99   7353 us  max   9376 us  (n=200)
-       file read, cached, 64K   178 MB/s
-       raw seq read, 64K reqs   249.3 MB/s
-```
-
-| | 2026-12-19 | 2026-12-20 run 1 / run 2 | |
+| Measurement | unoq | Linux | Ahead |
 |---|---|---|---|
-| ST / MT score | 131 / 428 | 131 / 426, 131 / 430 | same |
-| syscall (getppid) | 276 ns | 293 ns, 293 ns | 6% slower |
-| page fault (anon) | 1675 ns | 1081 ns, 1071 ns | 36% faster |
-| fork + wait p50 | 711 us | 734 us, 770 us | 3-8% slower |
-| fork + exec + wait p50 | 872 us | 1025 us, 1100 us | 18-26% slower |
-| raw seq read (HS400) | 239.6 MB/s | 248.2, 249.3 MB/s | 4% faster |
-| raw random 4K p50 / p99 | 178 / 215 us | 180 / 195, 177 / 194 us | p99 better |
-| file write + fsync | 24.6 MB/s | 23.4, 22.8 MB/s | card variance |
-| TCP board → host / host → board | 38.6 / 33.4 MiB/s | 38.6 / 33.2, 39.0 / 33.1 MiB/s | same |
+| CPU score, 1 / 4 threads | 131 / 428 | 131-132 / 428-430 | tie |
+| STREAM copy | 4.76 GB/s | 4.62-4.86 GB/s | tie |
+| STREAM scale | 4.66 GB/s | 4.39-4.90 GB/s | tie |
+| STREAM add | 3.24 GB/s | 3.60-3.67 GB/s | Linux 1.12× |
+| STREAM triad | 3.10 GB/s | 3.42-3.46 GB/s | Linux 1.11× |
+| system call (getppid) | 221 ns | 330-334 ns | **unoq 1.50×** |
+| pipe round trip | 6.9 us | 17.0 us | **unoq 2.5×** |
+| pipe round trip, 8 CPU hogs | 8.0 us | 16.5 us | **unoq 2.1×** |
+| fork + wait | 174 us | 242-244 us | **unoq 1.40×** |
+| fork + wait, 256 MiB touched | 204 us | 646-657 us | **unoq 3.2×** |
+| fork + exec + wait | 310 us | 1345-1351 us | **unoq 4.3×** |
+| page fault, anonymous | 425 ns | 430-431 ns | tie |
+| page fault, cached file | 419 ns | 796-803 ns | **unoq 1.9×** |
+| 2 ms sleep wakes late, idle | 2.6 us | 59.8 us | **unoq 23×** |
+| 2 ms sleep wakes late, 8 hogs | 3.0 us | 58.9 us | **unoq 20×** |
+| UI frame (6 ms of work every 16 ms), 8 hogs | 6.0 ms, 0 of 300 missed | 14.1 ms, 69-102 missed | **unoq 2.4×** |
+| raw eMMC sequential read | 235 MB/s | 233 MB/s | tie |
+| same, 8 CPU hogs | 249 MB/s | 208-213 MB/s | **unoq 1.18×** |
+| raw eMMC, 64 KiB requests | 246 MB/s | 136 MB/s | **unoq 1.8×** |
+| raw eMMC, random 4 KiB | 178 us | 214 us | **unoq 1.20×** |
+| cached file read, 64 KiB | 2244 MB/s | 1869-1874 MB/s | **unoq 1.20×** |
+| TCP over USB, board to host | 37.9 MiB/s | 43.5 MiB/s | Linux 1.15× |
+| TCP over USB, host to board | 33.6 MiB/s | 29.1-29.5 MiB/s | **unoq 1.15×** |
+| 4 processes: getppid | 7.16 M/s | 4.6 M/s | **unoq 1.6×** |
+| 4 processes: 1 MiB of anonymous faults | 9288/s | 2720/s | **unoq 3.4×** |
+| 4 threads: 1 MiB of anonymous faults | 6955/s | 2136-2162/s | **unoq 3.2×** |
+| 4 processes: mmap + munmap | 968 k/s | 337 k/s | **unoq 2.9×** |
+| 4 processes: fork + wait | 15335/s | 9542-9871/s | **unoq 1.6×** |
 
-Neither change was bisected. The fork + exec slowdown is the one to chase. Two candidates
-from 2026-12-20's commits: file pages are now mapped read-only with the clean-file bit, so
-the first write to each data page faults a second time; and every executable mapping is
-counted for `ETXTBSY` under the giant lock. The faster anonymous fault probably comes from the
-fault path running under the per-vmspace `vm_lock` instead of the giant lock (same day).
+Not comparable, so left out: file create, write and `fsync` in crux ran on Linux's RAM root
+but on the eMMC under unoq. The disk table below covers files. The cached file read is on
+FFS under unoq and in RAM under Linux.
 
-crux's fork and fork+exec are slower than a small C program's because crux itself is a large
-process (fork costs per resident page, see below). File write + `fsync` varies between 13 and
-19 MB/s from run to run (one 16 KiB block per command then; see Storage).
+## Real programs (2026-12-22)
 
-For scale, a laptop with an i5-1245U scores 1055 single-threaded and 3793 multi-threaded.
+The same program versions, compiled by the same clang with the same options, on the same data,
+run by the same script (`tools/realapps/`): zstd, Lua 5.4, tcc, git, SQLite, Redis and dash.
+Each is linked statically with its system's own libc: OpenBSD's on unoq, glibc on Linux. `tar`
+is each system's own program, OpenBSD's against GNU's, so that row does not compare kernels
+alone. unoq is `7ab259c`. The outputs are checked (zstd's
+round trip, file counts, the cloned commit, SQLite's integrity check), and a run with a wrong
+result is dropped.
+
+Medians over two passes, usually of three runs each; the range is given when it is wider than
+10 %. Under 3 % is a tie, and so is under 10 % when the two ranges overlap. Where they
+overlap with a bigger gap it says "unclear" and who is likely ahead. The raw results are in `docs/perf-data/`.
+
+**In RAM (tmpfs on both)**
+
+| Program | unoq | Linux | Ahead |
+|---|---|---|---|
+| zstd -3, 30 MB | 1.64 s | 1.25 s | Linux 1.31× |
+| zstd -10, 4 threads | 4.05 s | 3.00 s | Linux 1.35× |
+| zstd decompress | 466 ms | 267 ms | Linux 1.75× |
+| Lua: trees, sort, strings, floats | 3.80 s | 2.96 s | Linux 1.28× |
+| compile SQLite (tcc, one file) | 411 ms | 349 ms | Linux 1.18× |
+| compile Lua 3 times, 1 job | 849 ms | 918 ms | **unoq 1.08×** |
+| compile Lua 3 times, 4 jobs | 415 ms | 385 ms | Linux 1.08× |
+| shell script, 500 programs and 500 `$(...)` | 721 ms | 1.11 s | **unoq 1.54×** |
+| git add + commit, Redis source | 1.62 s | 1.73 s | **unoq 1.06×** |
+| git status | 353 ms | 336 ms | Linux 1.05× |
+| git clone | 2.80 s | 2.77 s | tie |
+| git gc | 2.48 s | 2.45 s | tie |
+| git grep | 78 ms | 63 ms (59 ms-72 ms) | Linux 1.24× |
+| SQLite speedtest1, size 20 | 6.01 s | 5.31 s | Linux 1.13× |
+| SQLite, 1000 inserts, a transaction each | 163 ms | 204 ms | **unoq 1.26×** |
+| untar 30 MB (system tar) | 82 ms (77 ms-87 ms) | 170 ms | **unoq 2.07×** |
+| Redis SET | 38 686/s | 25 592/s | **unoq 1.51×** |
+| Redis GET | 38 629/s | 25 543/s | **unoq 1.51×** |
+| Redis LPUSH | 39 370/s | 25 559/s | **unoq 1.54×** |
+| Redis LRANGE 100 | 6 740/s | 10 855/s | Linux 1.61× |
+| Redis SET, 16 per request | 99 206/s | 169 924/s | Linux 1.71× |
+| Redis GET, 16 per request | 125 510/s | 200 200/s | Linux 1.60× |
+| Redis: pause when a save starts (150 MB+) | 1.1 ms | 11.0 ms (10.8 ms-12.1 ms) | **unoq 10.41×** |
+
+**On the eMMC (FFS on unoq, ext4 on Linux)**
+
+| Program | unoq | Linux | Ahead |
+|---|---|---|---|
+| compile Lua 3 times, 1 job | 868 ms | 965 ms (938 ms-1.41 s) | **unoq 1.11×** |
+| compile Lua 3 times, 4 jobs | 423 ms | 400 ms | Linux 1.06× |
+| shell script, 500 programs and 500 `$(...)` | 712 ms | 1.18 s (1.11 s-1.24 s) | **unoq 1.66×** |
+| git add + commit, Redis source | 3.50 s (2.48 s-3.90 s) | 2.30 s (2.09 s-3.52 s) | unclear, Linux likely |
+| git status | 366 ms | 351 ms (350 ms-1.04 s) | tie |
+| git clone | 4.82 s (3.43 s-5.23 s) | 3.31 s (2.87 s-5.48 s) | unclear, Linux likely |
+| git gc | 3.24 s | 3.09 s (2.91 s-3.26 s) | tie |
+| git grep | 80 ms | 66 ms (63 ms-73 ms) | Linux 1.22× |
+| SQLite speedtest1, size 20 | 20.36 s | 15.39 s (13.97 s-17.76 s) | Linux 1.32× |
+| SQLite, 1000 inserts, a transaction each | 7.09 s (6.97 s-9.64 s) | 6.72 s (5.36 s-6.97 s) | Linux 1.05× |
+| untar 30 MB (system tar) | 480 ms (435 ms-526 ms) | 269 ms | Linux 1.78× |
+| untar 30 MB + sync | 881 ms (842 ms-2.28 s) | 2.03 s (608 ms-2.15 s) | unclear, unoq likely |
+| remove the tree + sync | 50 ms | 145 ms | **unoq 2.91×** |
+| git status, nothing cached | 723 ms | 802 ms | **unoq 1.11×** |
+| git grep, nothing cached | 435 ms | 223 ms | Linux 1.96× |
+| read 30 MB, not cached | 143 ms | 128 ms | Linux 1.12× |
+
+On the eMMC, the results vary a lot from run to run, on both systems. Linux used ext4 on the
+blocks of a file that unoq lent it, so both were on the same card.
+
+### Where Linux wins, and why
+
+- **zstd, and part of tcc:** a compiler default. clang's OpenBSD target reads unaligned words
+  one byte at a time, which makes zstd's loops about three times as long. With
+  `-munaligned-access`, on the same kernel, zstd -3 took 1.24-1.25 s (Linux 1.24-1.26) and
+  decompression 248-252 ms (Linux 256-271). The builds in these tables do not have it yet.
+- **Lua:** OpenBSD's hardened `malloc`. With a plain test allocator the same program took
+  2.64 s, against 2.94-2.97 s on Linux and 3.8 s with OpenBSD's `malloc`. The hardening is a
+  security feature and stays on.
+- **Huge pages are not the reason.** Linux with transparent huge pages off gave the same Lua,
+  zstd and SQLite times.
+- **Pipelined Redis, `LRANGE`, SQLite, `git grep`:** probably the
+  same two points, since they do much work per system call. Not measured separately.
+- **Unpacking files and SQLite on the eMMC, `git grep` with nothing cached:** not looked into yet.
+- **STREAM add and triad, TCP from board to host:** cause not confirmed.
+
+### How to rerun
+
+```sh
+export RA_WORK=<empty directory>
+tools/realapps/fetch.sh                 # sources, a static glibc, test data
+tools/realapps/build.sh unoq            # and: build.sh linux
+tools/realapps/unoq-run.sh              # on the board
+LXB_OVERLAY=<tree> tools/linux-bench.sh tools/realapps/lxapps.sh <outdir>
+tools/realapps/table.py <unoq results> -- <Linux results>
+```
+
+The Linux boot leaves the installed system alone: its root is in RAM. For crux use
+`tools/lxbench/crux-bench.sh` instead. Two traps: unoq's watchdog stays armed into Linux
+(`bench-init` loads `qcom-wdt`, which keeps petting it), and a static musl crux pinned itself
+to one core after its single-thread tests (fixed in crux).
+
+# How it got here
+
+One section per change, with the numbers of that day. For today's, see the tables above.
 
 ## CPU and memory
 
@@ -194,68 +272,10 @@ both ends (`tests/net/ncm-bench.sh`); USB 2.0 high speed carries about 45-53 MiB
 endpoints use 16-TRB rings (from 24/12 MiB/s with single TRBs). SuperSpeed is blocked by the
 board's ANX7625 (no OCM firmware), see `known-issues.md`.
 
-## Compared with stock Linux (2026-12-20)
-
-Same board, same crux source, back to back. Linux is Arduino's own kernel
-(7.0.0-g122c2c22d838, `PREEMPT`, transparent huge pages `always`), booted once from the ESP
-by `tools/linux-bench.sh` with udev, the NCM gadget and a RAM-only root; crux is the static
-musl build. Neither system loads a cpufreq driver here, so both run at the firmware's clock;
-the equal CPU scores (131-132) confirm it. Two runs each; ranges are run 1-run 2.
-
-| Measurement | unoq | Linux | Ahead |
-|---|---|---|---|
-| ST / MT score | 131 / 426-430 | 132 / 428-430 | tie |
-| STREAM add / triad | 3.27-3.30 / 3.07-3.10 GB/s | 3.67-3.70 / 3.46-3.49 GB/s | Linux 1.12× |
-| syscall (getppid) | 293 ns | 333-352 ns | unoq 1.15× |
-| pipe round trip | 6.3 us | 16.9-17.0 us | unoq 2.7× |
-| fork + wait (crux) | 734-770 us | 239-244 us | Linux 3.1× |
-| fork + wait, 256 MiB touched | 10.5-10.7 ms | 0.67 ms | Linux 16× |
-| fork + exec + wait | 1025-1100 us | 1990-1995 us | unoq 1.9× |
-| page fault, anonymous | 1071-1081 ns | 434-435 ns | Linux 2.5× |
-| page fault, file, cached | 22.2-22.7 us | 0.79 us | Linux 28× |
-| mmap + munmap 64 KiB | 3.7-3.8 us | 13.6-14.2 us | unoq 3.7× |
-| wake lateness, 2 ms sleep, p50 | 1002 us (tick) | 59 us | Linux 17× |
-| pipe round trip, 8 hogs | 7.9-8.1 us | 16.2-16.4 us | unoq 2.0× |
-| UI frame (6 ms every 16 ms), 8 hogs | 6.5 ms, 0 of 300 missed | 12.6-14.1 ms, 80-96 missed | unoq |
-| nice 10 vs nice 0 CPU share | 17% | 10% | Linux matches the nice weights |
-| raw eMMC seq read / with hogs | 248-249 / 248-250 MB/s | 245 / 208-218 MB/s | unoq 1.0× / 1.15× |
-| raw random 4K read p50 | 177-180 us | 213 us | unoq 1.2× |
-| raw seq read, 64 KiB requests | 249 MB/s | 130 MB/s | unoq 1.9× |
-| TCP board → host / host → board | 38.6-39.0 / 33.1-33.2 MiB/s | 42.8-43.5 / 29.4 MiB/s | Linux 1.11× / unoq 1.13× |
-| 4 processes: getppid ops/s | 4.89 M | 4.63-4.67 M | unoq 1.05× |
-| 4 processes: 1 MiB anon fault rounds/s | 8025-8033 | 2708-2720 | unoq 3.0× |
-| 4 threads: 1 MiB anon fault rounds/s | 1348-1361 | 2042-2069 | Linux 1.5× |
-| 4 processes: mmap + munmap ops/s | 301-305 k | 337-338 k | Linux 1.1× |
-| 4 processes: fork + wait ops/s | 1169-1204 | 9887-9912 | Linux 8.3× |
-
-Not comparable, so left out: file create/unlink, file write + `fsync`, 4K `fsync` and cached
-64 KiB file reads ran on Linux's RAM root (`/tmp`) but on FFS on the eMMC under unoq. (The
-cached read still says something: 178 MB/s from unoq's buffer cache against a 4.8 GB/s
-memcpy is slow on any file system.)
-
-Where Linux is ahead, and why:
-- **File faults (28×), cached reads:** Linux maps page-cache pages straight into the process;
-  unoq copies each page out of the buffer cache on every fault.
-- **fork (3-16×), anonymous faults (2.5×), STREAM (1.12×):** transparent huge pages. A 256 MiB
-  region is 128 2 MiB entries for Linux to copy at fork and 65 536 4 KiB entries for unoq;
-  huge pages also zero 2 MiB per fault and miss the TLB less. Where crux maps and unmaps
-  1 MiB at a time (no huge page fits), unoq is 3× faster.
-- **Wake lateness (17×):** Linux programs the timer for the next deadline (high-resolution
-  timers); unoq wakes sleepers on the next 1 ms tick.
-- **SMP fork and threads:** fork runs under the giant lock, and threads of one process share
-  one `vm_lock`.
-
-How to rerun: `tools/linux-bench.sh <bench.sh> <outdir> crux libcomposite.ko u_ether.ko
-usb_f_ncm.ko` with `tools/lxbench/crux-bench.sh` as the bench script (the modules come from
-Arduino's linux-image package). Two traps found doing it: unoq's watchdog
-stays armed into Linux (`bench-init` now loads `qcom-wdt`, which keeps petting it), and a
-static musl crux pinned itself to one core after its single-thread tests (fixed in crux:
-musl's `sysconf(_SC_NPROCESSORS_ONLN)` follows the affinity mask).
-
-## Without the giant lock (branch `nogiant`, 2026-12-21)
+## Without the giant lock (2026-12-21)
 
 Same board and evening, `crux unoq --peer` twice each: master `be1234b` against `nogiant`
-`2f5518e`. The Linux column is the 2026-12-20 run above (not repeated).
+`2f5518e`. The Linux column is from 2026-12-20.
 
 | Measurement | master | nogiant | Linux |
 |---|---|---|---|
@@ -287,7 +307,7 @@ The benchmark found three bugs, all fixed on the branch:
 - the FFS fragment search began at block 0 of the group; it now starts at `cg_frotor`
   (65 → 32 us per cycle in churntest).
 
-## Storage (branch `nogiant`, 2026-12-21)
+## Storage (2026-12-21)
 
 Before is `2f5518e`, after is the storage change on top of it; same board, `crux unoq`
 twice before and three times after, the file read and the `sync` with `dd` (128 MiB,
@@ -320,7 +340,7 @@ Bugs found on the way (`tests/fs/storetest` covers the first three):
 - `fsync` returned while the syncer was still writing some of the blocks, and never
   reported a write error.
 
-## fork and memory (branch `nogiant`, 2026-12-22)
+## fork and memory (2026-12-22)
 
 Before is `4255e6e`. Same board, `crux unoq`; one full run after. Linux is the 2026-12-20 run.
 
@@ -358,29 +378,6 @@ Two bugs, one old and one new:
   one `glocktest` run in QEMU and then none of 6. With random delays in that window it
   crashed in the first run, and the fixed kernel passed 11 of 11 with more delays added.
   forktest does not catch this one, even with the delays; glocktest does.
-
-## Beating Linux everywhere: what has to change
-
-Every row where Linux is ahead, the change that closes it, and roughly how big it is.
-Ordered by gap size per unit of work.
-
-| Gap (Linux ahead) | Change | Size |
-|---|---|---|
-| Cached file reads 10×, file faults 28× | **Buffer cache sized by its byte budget** (it was capped at 2048 buffers = 32 MiB, so a 32 MiB file missed on every block). **Done (master, 2026-12-21):** reads 178 → 2335 MB/s (Linux 1890), file faults 22.5 → 2.2 us, with whole-page buffer data, the pagedaemon shrinking the cache and clustered direct swap I/O | done |
-| Wake lateness 17× | **Exact sleep deadlines**: the timer is programmed (absolute compare) for the earlier of the next tick and the earliest sleeper; `nanosleep` wakes at its deadline instead of the next tick. **Done for `nanosleep` (master, 2026-12-21):** 2 ms sleep late by 2.7 us idle, 3.2 us under 8 hogs (p50; was 1002 us, Linux 59 us). Still to do: `poll`/`select`/`kevent` timeouts | small (rest) |
-| ~~File faults (remaining 3×)~~ **done on `nogiant`** | **Map buffer pages into processes** instead of copying them: buffer data is now page-aligned whole pages, so a read-only file fault can map the buffer's page directly (refcounted, so evicting the buffer doesn't free a mapped page). This is Linux's page cache in miniature | medium |
-| ~~fork + wait 3× (crux)~~ **done on `nogiant`** by sharing page tables instead | **Skip clean file pages at fork**: the child faults text and read-only data back in from the cache instead of fork copying every PTE (Linux does this for shared file mappings). Written and merged, but **off** (`fork_skip_clean = 0`): with 2.2 us file faults the child's text faults cost more than the skipped PTEs (board: fork + wait 752 → 912 us, fork + exec 1036 → 1187 us with it on). Turn on after the row above | small, waits on page mapping |
-| ~~Anonymous fault 2.5×, fork 256 MiB 16×~~ **done on `nogiant`** without large pages; STREAM 1.12× | **Large pages for anonymous memory**: 2 MiB block mappings for big aligned regions (one entry to copy at fork, one fault per 2 MiB, fewer TLB misses), split on partial munmap/mprotect, COW and swap-out. A cheaper first step: anonymous fault-around (zero and map 16 pages per fault) for most of the fault gap | large (first step small) |
-| ~~4 threads faulting 1.5×~~ **done on `nogiant`** | **Faults take the address-space lock shared**: `vm_lock` becomes a reader/writer lock (faults read, map changes write) with a lock per page-table page for PTE updates | medium |
-| ~~fork 8×; mmap 1.1×~~ **done on `nogiant`** | **fork, mmap and munmap off the giant lock**: they need only the address-space lock and the process table lock | medium |
-| getppid scaling (2.86× vs 3.97×; 3.8× on `nogiant`) | **Giant-free system call entry** for calls marked MP-safe | small |
-| TCP board → host 1.11× | NCM transmit: more datagrams per transfer block, fewer interrupts | small |
-| nice 10 share (17% vs 10%) | The weights already are Linux's table; nice + BORE burst score is clamped at 19, so a nice-10 CPU hog with a burst penalty hits the floor and its distance to nice 0 shrinks. Extend the weights past 19 instead of clamping | small |
-
-Already ahead and worth keeping ahead: syscalls, pipes (2.7×), mmap (3.7×), exec (1.9×),
-raw eMMC (1.2-1.9×), UI frames under load, TCP host → board. The comparison misses file
-create/write/fsync (Linux ran on a RAM root); a fair one needs a disk file system under
-Linux, which the board has no spare partition for.
 
 ## Landed 2026-12-21 (buffer cache, exact sleeps)
 
@@ -421,47 +418,11 @@ What these changes are:
   in `agtimer.c`; `nanosleep` uses it.
 - `fork_skip_clean` (`ATTR_SW_FCLEAN` in a vnode entry), default 0.
 
-## SMP scaling
+## Still to do
 
-`crux unoq`'s [SMP] rows run the same operation in 1 and in 4 processes (or threads) and
-compare throughput. Two runs on 2026-12-20 gave the same ratios to two digits:
-
-| Operation | 1 → 4 | Why |
-|---|---|---|
-| CPU work (MT score vs ST × 4) | 3.26-3.29× | no kernel involvement |
-| syscall `getppid` | 2.86× | the syscall path still takes the giant lock briefly |
-| anonymous faults, 4 processes | 2.46× | each process has its own `vm_lock` |
-| mmap + munmap 64 KiB | 1.15-1.17× | map changes run under the giant lock |
-| fork + wait | 0.89-0.90× | fork runs under the giant lock; adding CPUs costs |
-| anonymous faults, 4 threads of one process | 0.41× | all four contend for one `vm_lock` |
-
-(An earlier run the same afternoon, without `--peer` and on a freshly booted board, gave 2.44×
-for `getppid` and 2.31× for faults; the rest matched.)
-
-## Known slow paths
-
-What `crux unoq` shows is slow, worst first.
-
-1. **Threads faulting in one process.** 0.41× with 4 threads: one `vm_lock` per address
-   space serializes them (see SMP scaling). Fork (0.9×) and mmap (1.15×) are held back by the
-   giant lock the same way.
-2. **File-mapping faults.** 22-23 us per page with the file cached: there is no page cache, so
-   each fault copies the data out of the buffer cache into a fresh page (fault-around reads up
-   to 64 KiB per fault). An anonymous fault is about 1.1 us.
-3. **fork + exec.** 1025-1100 us from crux (a large process), up from 872 us on 2026-12-19;
-   see Current numbers.
-4. **Page fault.** 1.1 us per anonymous page (exception, map lookup, table walks, zeroing);
-   about what Linux takes on an A53.
-5. **eMMC writes.** 91-99 MB/s write + `fsync` with merged commands (see Storage); random 4K
-   reads (178 us at queue depth 1) are the card's own latency. Command
-   queueing (CQE, which the device tree allows) would overlap requests.
-
-Isolating one path: this C program (built with `tools/xcc`) is how the fork cost was pinned
-down (79 ms before the fork change, 13.9 ms after):
-
-```c
-size_t l = 384 << 20;
-char *p = mmap(0, l, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-memset(p, 1, l);
-/* time fork() + child _exit(0) + waitpid() */
-```
+- `poll`, `select` and `kevent` timeouts end on the 1 ms tick; only `nanosleep` has exact deadlines.
+- NCM transmit: more datagrams per transfer, fewer interrupts.
+- eMMC command queueing (CQE) would overlap random reads.
+- nice 10 gets a larger share than Linux gives it (17 % against 10 %, 2026-12-20), because
+  nice plus the burst penalty is clamped at 19.
+- 2 MiB pages for large anonymous regions.

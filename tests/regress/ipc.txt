@@ -1,0 +1,16 @@
+mkdir -p /home; newfs /dev/rvd0c >/dev/null 2>&1; mount /dev/vd0c /home && echo MOUNTED
+pttest 2>&1 | tail -1
+kqtest 2>&1 | tail -1
+devkqtest 2>&1 | tail -1
+sigiotest 2>&1 | tail -1
+sh /usr/tests/ipc/run.sh 2>&1 | grep -E 'ALL PASS|FAIL'
+for i in 1 2 3 4; do (dd if=/dev/zero bs=64k count=200 2>/dev/null | cat | cat | wc -c) & done; wait
+glocktest stress 10 2>&1 | grep -E 'FAIL|glocktest:'
+thrtest 2>&1 | tail -1
+flocktest 2>&1 | tail -1
+fcntltest 2>&1 | tail -1
+strtest 2>&1 | tail -1
+dyntest 2>&1 | tail -2
+cd /; sync; umount /home && echo UMOUNTED; fsck_ffs -fn /dev/rvd0c 2>&1 | grep -v '^\*\*'
+dmesg | grep -i -E "witness:|panic|lock order|KASSERT|stall" | grep -v "checking on" | tail -8
+echo ALLDONE; reboot
