@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 660" width="1100" height="660" role="img" aria-label="unoq against stock Linux on the same board" font-family="'JetBrains Mono','DejaVu Sans Mono',Menlo,Consolas,monospace">
+<rect width="1100" height="660" rx="12" fill="#0b0e14"/>
+<text x="32.0" y="46.0" font-size="20" fill="#dee5f0" text-anchor="start" font-weight="700">unoq against stock Linux on the same board</text>
+<text x="32.0" y="72.0" font-size="13" fill="#8c99ad" text-anchor="start" font-weight="400">How many times faster the winner is, log scale. Board, 2026-12-20, midpoints of two runs.</text>
+<path d="M610.0 128.0L610.0 602.0" stroke="#5b6778"/>
+<text x="598.0" y="116.0" font-size="13" fill="#dee5f0" text-anchor="end" font-weight="700">Linux faster</text>
+<text x="622.0" y="116.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="700">unoq faster</text>
+<text x="32.0" y="155.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">mmap + munmap 64 KiB</text>
+<path fill="#338ced" d="M610.0 142H723.2Q727.2 142 727.2 146V156Q727.2 160 723.2 160H610.0Z"/>
+<text x="735.2" y="156.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="700">3.7x</text>
+<text x="1068.0" y="155.0" font-size="12" fill="#8c99ad" text-anchor="end" font-weight="400">3.75 vs 13.9 us</text>
+<text x="32.0" y="191.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">pipe round trip</text>
+<path fill="#338ced" d="M610.0 178H694.5Q698.5 178 698.5 182V192Q698.5 196 694.5 196H610.0Z"/>
+<text x="706.5" y="192.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="700">2.7x</text>
+<text x="1068.0" y="191.0" font-size="12" fill="#8c99ad" text-anchor="end" font-weight="400">6.3 vs 16.95 us</text>
+<text x="32.0" y="227.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">fork + exec + wait</text>
+<path fill="#338ced" d="M610.0 214H662.3Q666.3 214 666.3 218V228Q666.3 232 662.3 232H610.0Z"/>
+<text x="674.3" y="228.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="700">1.9x</text>
+<text x="1068.0" y="227.0" font-size="12" fill="#8c99ad" text-anchor="end" font-weight="400">1062 vs 1992 us</text>
+<text x="32.0" y="263.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">eMMC random 4K read</text>
+<path fill="#338ced" d="M610.0 250H621.8Q625.8 250 625.8 254V264Q625.8 268 621.8 268H610.0Z"/>
+<text x="633.8" y="264.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="700">1.2x</text>
+<text x="1068.0" y="263.0" font-size="12" fill="#8c99ad" text-anchor="end" font-weight="400">178.5 vs 213 us</text>
+<text x="32.0" y="299.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">system call</text>
+<path fill="#338ced" d="M610.0 286H619.8Q623.8 286 623.8 290V300Q623.8 304 619.8 304H610.0Z"/>
+<text x="631.8" y="300.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="700">1.2x</text>
+<text x="1068.0" y="299.0" font-size="12" fill="#8c99ad" text-anchor="end" font-weight="400">293 vs 342 ns</text>
+<text x="32.0" y="335.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">TCP host to board</text>
+<path fill="#338ced" d="M610.0 322H616.7Q620.7 322 620.7 326V336Q620.7 340 616.7 340H610.0Z"/>
+<text x="628.7" y="336.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="700">1.1x</text>
+<text x="1068.0" y="335.0" font-size="12" fill="#8c99ad" text-anchor="end" font-weight="400">33.15 vs 29.4 MiB/s</text>
+<text x="32.0" y="371.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">CPU score, 4 threads</text>
+<text x="601.8" y="372.0" font-size="13" fill="#dee5f0" text-anchor="end" font-weight="700">tie</text>
+<text x="1068.0" y="371.0" font-size="12" fill="#8c99ad" text-anchor="end" font-weight="400">428 vs 429</text>
+<text x="32.0" y="407.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">TCP board to host</text>
+<path fill="#e76624" d="M610.0 394H604.5Q600.5 394 600.5 398V408Q600.5 412 604.5 412H610.0Z"/>
+<text x="592.5" y="408.0" font-size="13" fill="#dee5f0" text-anchor="end" font-weight="700">1.1x</text>
+<text x="1068.0" y="407.0" font-size="12" fill="#8c99ad" text-anchor="end" font-weight="400">38.8 vs 43.15 MiB/s</text>
+<text x="32.0" y="443.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">memory, STREAM add</text>
+<path fill="#e76624" d="M610.0 430H603.7Q599.7 430 599.7 434V444Q599.7 448 603.7 448H610.0Z"/>
+<text x="591.7" y="444.0" font-size="13" fill="#dee5f0" text-anchor="end" font-weight="700">1.1x</text>
+<text x="1068.0" y="443.0" font-size="12" fill="#8c99ad" text-anchor="end" font-weight="400">3.285 vs 3.685 GB/s</text>
+<text x="32.0" y="479.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">page fault, anonymous</text>
+<path fill="#e76624" d="M610.0 466H532.9Q528.9 466 528.9 470V480Q528.9 484 532.9 484H610.0Z"/>
+<text x="520.9" y="480.0" font-size="13" fill="#dee5f0" text-anchor="end" font-weight="700">2.5x</text>
+<text x="1068.0" y="479.0" font-size="12" fill="#8c99ad" text-anchor="end" font-weight="400">1076 vs 434.5 ns</text>
+<text x="32.0" y="515.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">fork + wait</text>
+<path fill="#e76624" d="M610.0 502H512.4Q508.4 502 508.4 506V516Q508.4 520 512.4 520H610.0Z"/>
+<text x="500.4" y="516.0" font-size="13" fill="#dee5f0" text-anchor="end" font-weight="700">3.1x</text>
+<text x="1068.0" y="515.0" font-size="12" fill="#8c99ad" text-anchor="end" font-weight="400">752 vs 241.5 us</text>
+<text x="32.0" y="551.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">wake after 2 ms sleep</text>
+<path fill="#e76624" d="M610.0 538H360.7Q356.7 538 356.7 542V552Q356.7 556 360.7 556H610.0Z"/>
+<text x="348.7" y="552.0" font-size="13" fill="#dee5f0" text-anchor="end" font-weight="700">17x</text>
+<text x="1068.0" y="551.0" font-size="12" fill="#8c99ad" text-anchor="end" font-weight="400">1002 vs 59 us</text>
+<text x="32.0" y="587.0" font-size="13" fill="#dee5f0" text-anchor="start" font-weight="400">page fault, cached file</text>
+<path fill="#e76624" d="M610.0 574H314.6Q310.6 574 310.6 578V588Q310.6 592 314.6 592H610.0Z"/>
+<text x="302.6" y="588.0" font-size="13" fill="#dee5f0" text-anchor="end" font-weight="700">28x</text>
+<text x="1068.0" y="587.0" font-size="12" fill="#8c99ad" text-anchor="end" font-weight="400">22.45 vs 0.79 us</text>
+<text x="1068.0" y="116.0" font-size="12" fill="#8c99ad" text-anchor="end" font-weight="400">unoq vs Linux</text>
+<text x="32.0" y="636.0" font-size="12" fill="#8c99ad" text-anchor="start" font-weight="400">Source: docs/performance.md, &quot;Compared with stock Linux&quot;. Linux is Arduino&#x27;s own 7.0 kernel.</text>
+</svg>
