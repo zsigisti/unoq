@@ -182,6 +182,32 @@ take_block(struct fs *fs, struct cg *cgp, daddr_t bno)
 	fs->fs_cs(fs, cg).cs_nbfree--;
 }
 
+/*
+ * For the searches: the free fragments of block h as bits, the first one
+ * lowest, and the state of 8 blocks at once (only if a byte is a block, as
+ * with the usual 8 fragments).  One bit at a time, unpacking an archive
+ * spent more time looking here than on everything else.
+ */
+static inline unsigned
+blockbits(struct fs *fs, const uint8_t *map, daddr_t h)
+{
+	daddr_t b = h * fs->fs_frag;
+
+	return (map[b / NBBY] >> (b % NBBY)) & ((1U << fs->fs_frag) - 1);
+}
+
+static inline int
+skip8(struct fs *fs, const uint8_t *map, daddr_t h, daddr_t nblks,
+    uint64_t what)
+{
+	uint64_t w;
+
+	if (fs->fs_frag != NBBY || h + 8 > nblks)
+		return 0;
+	memcpy(&w, map + h, sizeof(w));
+	return w == what;
+}
+
 /* Allocate a full block in cg; returns cg-relative frag number or -1. */
 static daddr_t
 cg_alloc_block(struct fs *fs, struct cg *cgp, daddr_t pref)
@@ -193,9 +219,16 @@ cg_alloc_block(struct fs *fs, struct cg *cgp, daddr_t pref)
 		return -1;
 	start = (pref >= 0 && pref < cgp->cg_ndblk) ? fragstoblks(fs, pref) :
 	    fragstoblks(fs, cgp->cg_rotor);
-	for (daddr_t i = 0; i < nblks; i++) {
-		daddr_t h = (start + i) % nblks;
-		if (isblock(fs, map, h)) {
+	unsigned full = (1U << fs->fs_frag) - 1;
+	for (daddr_t i = 0, h = start; i < nblks; i++, h++) {
+		if (h >= nblks)
+			h = 0;
+		while (skip8(fs, map, h, nblks, 0) && i + 8 < nblks) {
+			i += 8;
+			if ((h += 8) >= nblks)
+				h = 0;
+		}
+		if (blockbits(fs, map, h) == full) {
 			daddr_t bno = blkstofrags(fs, h);
 			take_block(fs, cgp, bno);
 			cgp->cg_rotor = bno;
@@ -229,20 +262,26 @@ cg_alloc_frags(struct fs *fs, struct cg *cgp, int nfrags)
 		    cgp->cg_frotor < cgp->cg_ndblk ?
 		    fragstoblks(fs, cgp->cg_frotor) : 0;	/* disk data */
 
-		for (daddr_t n = 0; n < nblks; n++) {
-			daddr_t h = (start + n) % nblks;
+		unsigned full = (1U << fs->fs_frag) - 1;
+		for (daddr_t n = 0, h = start; n < nblks; n++, h++) {
+			if (h >= nblks)
+				h = 0;
+			while ((skip8(fs, map, h, nblks, 0) ||
+			    skip8(fs, map, h, nblks, ~0ULL)) &&
+			    n + 8 < nblks) {
+				n += 8;
+				if ((h += 8) >= nblks)
+					h = 0;
+			}
 			daddr_t b0 = blkstofrags(fs, h);
-			if (isblock(fs, map, h))
+			unsigned m = blockbits(fs, map, h);
+			if (m == 0 || m == full)
 				continue;
-			for (int i = 0; i + nfrags <= fs->fs_frag; i++) {
-				int ok = 1;
-				for (int j = 0; j < nfrags; j++)
-					if (!isset(map, b0 + i + j)) {
-						ok = 0;
-						break;
-					}
-				if (!ok)
-					continue;
+			/* a bit stays if nfrags in a row start there */
+			for (int j = 1; j < nfrags; j++)
+				m &= m >> 1;
+			if (m != 0) {
+				int i = __builtin_ctz(m);
 				fragacct(fs, map, b0, cgp->cg_frsum, -1);
 				for (int j = 0; j < nfrags; j++)
 					clrbit(map, b0 + i + j);
@@ -341,15 +380,24 @@ ffs_realloccg(struct inode *ip, daddr_t lbn, daddr_t bprev, int osize,
 {
 	struct ffsmount *ump = ip->i_ump;
 	struct fs *fs = ump->um_fs;
-	struct buf *bp;
+	struct buf *bp, *obp, *nbp;
 	struct cg *cgp;
 	int err, cg = dtog(fs, bprev);
 
-	if ((err = cg_read(ump, cg, &bp, &cgp)) != 0)
+	/* the old data first: once the map says it is longer, it must be */
+	if ((err = bread(ump->um_dev, fsbtodb(fs, bprev), osize, &obp)) != 0) {
+		brelse(obp);
 		return err;
+	}
+	if ((err = cg_read(ump, cg, &bp, &cgp)) != 0) {
+		brelse(obp);
+		return err;
+	}
 	if (cg_extend_frags(fs, cgp, dtogd(fs, bprev), numfrags(fs, osize),
 	    numfrags(fs, nsize)) == 0) {
 		cg_done(ump, bp, cgp);
+		bgrow(obp, nsize);
+		bdwrite(obp);
 		DIP(ip)->di_blocks += btodb(nsize - osize);
 		ip->i_flag |= IN_MODIFIED;
 		*bnp = bprev;
@@ -358,10 +406,7 @@ ffs_realloccg(struct inode *ip, daddr_t lbn, daddr_t bprev, int osize,
 	brelse(bp);
 	/* move: allocate the new size, copy, free the old run */
 	daddr_t nb;
-	if ((err = ffs_alloc(ip, lbn, bprev, nsize, &nb)) != 0)
-		return err;
-	struct buf *obp, *nbp;
-	if ((err = bread(ump->um_dev, fsbtodb(fs, bprev), osize, &obp)) != 0) {
+	if ((err = ffs_alloc(ip, lbn, bprev, nsize, &nb)) != 0) {
 		brelse(obp);
 		return err;
 	}

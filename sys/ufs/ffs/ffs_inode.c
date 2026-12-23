@@ -601,12 +601,16 @@ ffs_rdwr(struct inode *ip, struct uio *uio, int ioflag)
 			break;
 		long bs = blksz(ip, lbn, DIP(ip)->di_size);
 		struct buf *bp;
-		if ((err = bread(dev, fsbtodb(fs, bn), bs, &bp)) != 0) {
+		if (n == (size_t)bs) {		/* all of it: no need to read */
+			bp = getblk(dev, fsbtodb(fs, bn), bs);
+		} else if ((err = bread(dev, fsbtodb(fs, bn), bs, &bp)) != 0) {
 			brelse(bp);
 			break;
 		}
 		err = uiomove((char *)bp->b_data + off, n, uio);
 		if (err) {
+			if (!(bp->b_flags & B_DONE))	/* half new, half junk */
+				BUF_SET(bp, B_INVAL);
 			brelse(bp);
 			break;
 		}

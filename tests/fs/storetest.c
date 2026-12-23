@@ -9,8 +9,12 @@
  *  3. files too big for a small cache read back right, in order and
  *     from random places.
  *
+ *  4. a file growing a few bytes at a time keeps what it had, and what
+ *     was never written reads as zeroes, not as somebody's deleted file.
+ *
  *   storetest [dir] [seconds] [workers] [big file MiB]
  */
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <err.h>
 #include <fcntl.h>
@@ -108,6 +112,74 @@ worker(const char *dir, int id, int secs)
 	return 0;
 }
 
+/* leave 0xa5 all over the free fragments */
+static int
+litter(const char *dir)
+{
+	static char b[16384], path[256];
+	int fd;
+
+	memset(b, 0xa5, sizeof(b));
+	for (int i = 0; i < 400; i++) {
+		snprintf(path, sizeof(path), "%s/st.l%d", dir, i);
+		if ((fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600)) < 0)
+			return -1;
+		if (write(fd, b, 2048 * (1 + i % 7)) < 0)
+			return -1;
+		close(fd);
+	}
+	sync();
+	for (int i = 0; i < 400; i++) {
+		snprintf(path, sizeof(path), "%s/st.l%d", dir, i);
+		unlink(path);
+	}
+	sync();
+	return 0;
+}
+
+static int
+grow(const char *dir, int how)
+{
+	static char b[40000], w[40000], path[256];
+	int bad = 0, fd;
+
+	for (int i = 0; i < 60; i++) {
+		size_t len = 0;
+
+		memset(w, 0, sizeof(w));
+		snprintf(path, sizeof(path), "%s/st.g", dir);
+		unlink(path);
+		if ((fd = open(path, O_RDWR | O_CREAT, 0600)) < 0)
+			return 1;
+		while (len < 30000) {
+			size_t n = 100 + (len * 7 + i * 131) % 1500;
+
+			memset(w + len, 'a' + i % 26, n);
+			if (pwrite(fd, w + len, n, len) != (ssize_t)n)
+				bad++;
+			len += n;
+			if (how == 1)		/* a hole */
+				len += 1900 + i * 10;
+			if (how == 2) {
+				len += 1900 + i * 10;
+				if (ftruncate(fd, len) != 0)
+					bad++;
+			}
+			if (i % 8 == 7)
+				fsync(fd);
+			struct stat sb;
+			if (fstat(fd, &sb) != 0 || pread(fd, b, sizeof(b), 0) !=
+			    sb.st_size || memcmp(b, w, sb.st_size) != 0) {
+				bad++;
+				break;
+			}
+		}
+		close(fd);
+	}
+	unlink(path);
+	return bad;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -138,6 +210,17 @@ main(int argc, char **argv)
 	unlink(path);
 	printf("%s cut unsaved files short\n", bad ? "FAIL" : "PASS");
 	fails += bad;
+
+	bad = litter(dir) != 0;
+	for (int how = 0; how < 3; how++) {
+		static const char *const what[] = { "appending bit by bit",
+		    "holes read as zeroes", "longer by ftruncate" };
+		int n = grow(dir, how);
+
+		printf("%s %s (%d files wrong)\n", n || bad ? "FAIL" : "PASS",
+		    what[how], n);
+		fails += n || bad;
+	}
 
 	if ((sp = fork()) == 0)
 		for (;;) {

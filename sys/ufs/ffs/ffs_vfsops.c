@@ -205,7 +205,8 @@ ffs_mountfs(dev_t dev, int ronly, const char *from, struct mount **mpp)
 	}
 	fs = bp->b_data;
 	if (fs->fs_magic != FS_UFS2_MAGIC || fs->fs_bsize > MAXBSIZE ||
-	    fs->fs_sbsize > SBLOCKSIZE || fs->fs_bsize < (int)sizeof(struct fs)) {
+	    fs->fs_sbsize > SBLOCKSIZE || fs->fs_bsize < (int)sizeof(struct fs) ||
+	    fs->fs_frag < 1 || fs->fs_frag > MAXFRAG) {
 		brelse(bp);
 		return EINVAL;		/* not FFS2 */
 	}

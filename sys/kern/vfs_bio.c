@@ -332,6 +332,36 @@ getnewbuf(size_t size)
 	}
 }
 
+/*
+ * A busy, valid buffer gets longer where it is: its contents stay, the new
+ * part is zeroes.  For a file's last fragments (ffs_realloccg); through
+ * getblk() the block was written, dropped and read again for every few
+ * bytes appended, and the new part held whatever was on the disk.
+ */
+void
+bgrow(struct buf *bp, size_t size)
+{
+	size_t have = bp->b_bcount;
+
+	KASSERT((bp->b_flags & (B_BUSY | B_DONE)) == (B_BUSY | B_DONE));
+	if (size <= have)
+		return;
+	if (bp->b_bufsize < size) {
+		struct buf old = { .b_data = bp->b_data,
+		    .b_bufsize = bp->b_bufsize, .b_mapped = bp->b_mapped };
+
+		/* bsetsize() may sleep; bp stays busy, so nobody looks */
+		bp->b_data = NULL;
+		bp->b_bufsize = 0;
+		bp->b_mapped = 0;
+		bsetsize(bp, size);
+		memcpy(bp->b_data, old.b_data, have);
+		bdata_free(&old);
+	}
+	bp->b_bcount = size;
+	memset((char *)bp->b_data + have, 0, size - have);
+}
+
 /* A new buffer becomes the (still empty) cached copy of a block. */
 static void
 bassign(struct buf *bp, dev_t dev, daddr_t blkno)

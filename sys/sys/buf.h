@@ -63,6 +63,7 @@ int		 bread(dev_t, daddr_t, size_t, struct buf **);
 int		 bread_more(struct buf *, int);
 int		 bwrite(struct buf *);
 void		 bdwrite(struct buf *);
+void		 bgrow(struct buf *, size_t);
 void		 bawrite(struct buf *);
 void		 brelse(struct buf *);
 int		 biowait(struct buf *);
