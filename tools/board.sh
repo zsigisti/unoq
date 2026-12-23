@@ -24,6 +24,12 @@ CON=tools/con.py
 ESPDEV=/dev/sd0i
 BOOTOPTS="${BOOTOPTS:-msgbuf=0xb8000000,0x100000 panic=reboot emmc=rw root=sd0a qcuart qcrpm}"
 
+# A file to the board: ssh over the cable (33 MB/s), else the console (1 MB/s)
+put() {
+	tools/arduq -u put "$1" "$2" >/dev/null 2>&1 && echo "put $1 -> $2" ||
+	    $CON put "$1" "$2"
+}
+
 # Wait for our shell; answer a crash-dump reset (the watchdog-bite reset
 # lands in Qualcomm's dump mode, which needs the host to continue).
 wait_console() {
@@ -51,8 +57,8 @@ upgrade() {
 	    { tail -20 $O/userland.log; exit 1; }
 	make -s PROFILE=$P
 	id=$(sed -n 's/.*"\(.*\)".*/\1/p' $O/buildid.c)
-	$CON put $O/base.tgz /tmp/base.tgz
-	$CON put $O/efiboot.efi /tmp/unoq.efi
+	put $O/base.tgz /tmp/base.tgz
+	put $O/efiboot.efi /tmp/unoq.efi
 	$CON sh "set -e; cd / && tar -xzpf /tmp/base.tgz && rm /tmp/base.tgz
 	sync; unoq-verify | tail -1
 	mcopy -o -i $ESPDEV /tmp/unoq.efi ::/EFI/unoq/unoq.efi
@@ -72,7 +78,7 @@ upgrade() {
 
 try_kernel() {
 	make -s PROFILE=$P
-	$CON put $O/efiboot.efi /tmp/unoq.efi
+	put $O/efiboot.efi /tmp/unoq.efi
 	# TRYOPTS: boot options for this one try boot (the flag names the
 	# image and its command line); empty keeps the boot entry's options
 	if [ -n "$TRYOPTS" ]; then
@@ -80,7 +86,7 @@ try_kernel() {
 	else
 		: > $O/try
 	fi
-	$CON put $O/try /tmp/try
+	put $O/try /tmp/try
 	$CON sh "set -e; mcopy -o -i $ESPDEV /tmp/unoq.efi ::/EFI/unoq/unoq.efi
 	mcopy -o -i $ESPDEV /tmp/try ::/EFI/unoq/try; sync" 300
 	con_reboot
@@ -95,12 +101,12 @@ promote() {
 
 esp_setup() {
 	make -s PROFILE=$P
-	$CON put $O/efiboot.efi /tmp/unoq.efi
+	put $O/efiboot.efi /tmp/unoq.efi
 	printf 'title   unoq\nefi     /EFI/unoq/good.efi\noptions %s\n' \
 	    "$BOOTOPTS" > $O/unoq.conf
 	printf 'default unoq.conf\ntimeout 0\n' > $O/loader.conf
-	$CON put $O/unoq.conf /tmp/unoq.conf
-	$CON put $O/loader.conf /tmp/loader.conf
+	put $O/unoq.conf /tmp/unoq.conf
+	put $O/loader.conf /tmp/loader.conf
 	$CON sh "set -e; E=$ESPDEV
 	mcopy -o -i \$E /tmp/unoq.efi ::/EFI/unoq/good.efi
 	mcopy -o -i \$E /tmp/unoq.efi ::/EFI/unoq/unoq.efi
