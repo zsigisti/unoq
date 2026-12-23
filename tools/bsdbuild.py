@@ -26,7 +26,8 @@ RESDIR = subprocess.run(['clang', '-print-resource-dir'], capture_output=True,
 BASE = ['clang', '--target=aarch64-unknown-openbsd', '-nostdinc',
         '-isystem', str(SYSROOT / 'usr/include'),
         '-idirafter', RESDIR + '/include',
-        '-fno-pic', '-fno-pie', '-mno-outline-atomics', '-mcpu=cortex-a53', '-munaligned-access',
+        '-fno-pic', '-fno-pie', '-mno-outline-atomics', '-mbranch-protection=none',
+        '-mcpu=cortex-a53', '-munaligned-access',
         '-fstack-protector-strong', '-fno-common', '-D__OpenBSD__',
         '-Wno-error', '-Wno-unused-command-line-argument']
 

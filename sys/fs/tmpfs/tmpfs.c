@@ -47,6 +47,7 @@ struct tmpnode {
 		struct {
 			paddr_t	*pages;
 			size_t	 npages;	/* slots in pages[] */
+			size_t	 nused;		/* ... that hold a page */
 		} reg;
 		char	*link;
 	} tn_u;
@@ -92,6 +93,7 @@ reg_truncate(struct tmpnode *tn, off_t len)
 		if (tn->tn_u.reg.pages[i]) {
 			uvm_page_free_pa(tn->tn_u.reg.pages[i]);
 			tn->tn_u.reg.pages[i] = 0;
+			tn->tn_u.reg.nused--;
 		}
 	/* zero the tail of the last kept page */
 	if (len % PAGE_SIZE && keep > 0 && keep <= tn->tn_u.reg.npages &&
@@ -435,6 +437,7 @@ tmpfs_write(struct vnode *vp, struct uio *uio, int ioflag)
 			if (pa == 0)
 				return ENOSPC;
 			tn->tn_u.reg.pages[pg] = pa;
+			tn->tn_u.reg.nused++;
 		}
 		err = uiomove((char *)PHYS_TO_DMAP(tn->tn_u.reg.pages[pg]) +
 		    off, n, uio);
@@ -469,12 +472,8 @@ tmpfs_getattr(struct vnode *vp, struct vattr *va)
 	va->va_ctime = tn->tn_ctime;
 	va->va_rdev = tn->tn_rdev;
 	va->va_flags = tn->tn_flags;
-	if (tn->tn_type == VREG) {
-		size_t n = 0;
-		for (size_t i = 0; i < tn->tn_u.reg.npages; i++)
-			n += tn->tn_u.reg.pages[i] != 0;
-		va->va_bytes = n * PAGE_SIZE;
-	}
+	if (tn->tn_type == VREG)
+		va->va_bytes = tn->tn_u.reg.nused * PAGE_SIZE;
 	return 0;
 }
 

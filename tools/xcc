@@ -3,6 +3,8 @@
 # static non-PIE aarch64 executables.  Usage like cc(1).
 # -munaligned-access: clang's OpenBSD target loads unaligned words byte by
 # byte; the A53 and this kernel don't need that, and it made zstd 1.9x slower.
+# No pointer signing or branch targets (OpenBSD's default): the A53 has
+# neither and runs the instructions as NOPs.
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SR=$ROOT/obj/sysroot
 RES=$(clang -print-resource-dir)
@@ -12,7 +14,7 @@ for a in "$@"; do
 done
 set -- --target=aarch64-unknown-openbsd -nostdinc \
 	-isystem "$SR/usr/include" -idirafter "$RES/include" \
-	-fno-pic -fno-pie -mno-outline-atomics -mcpu=cortex-a53 -munaligned-access \
+	-fno-pic -fno-pie -mno-outline-atomics -mbranch-protection=none -mcpu=cortex-a53 -munaligned-access \
 	-fstack-protector-strong -Wno-unused-command-line-argument "$@"
 if [ $link = 1 ]; then
 	exec clang "$@" -fuse-ld=lld -nostdlib -static -Wl,--no-pie \

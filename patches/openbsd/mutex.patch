@@ -1,0 +1,50 @@
+--- a/lib/libc/thread/rthread_mutex.c
++++ b/lib/libc/thread/rthread_mutex.c
+@@ -216,9 +216,25 @@
+ 	return (_rthread_mutex_timedlock(mutexp, 0, abs, 1));
+ }
+ 
++/*
++ * unoq: the common case first, a lock nobody has.  TIB_GET()->tib_thread is
++ * pthread_self() once a program that uses threads has started, and NULL
++ * before that, when the long way sets things up.
++ */
+ int
+ pthread_mutex_lock(pthread_mutex_t *mutexp)
+ {
++	pthread_t self = TIB_GET()->tib_thread;
++	pthread_mutex_t mutex;
++	unsigned int unlocked = UNLOCKED;
++
++	if (__predict_true(self != NULL && mutexp != NULL &&
++	    (mutex = *mutexp) != NULL) &&
++	    __atomic_compare_exchange_n(&mutex->lock, &unlocked, LOCKED, 0,
++	    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
++		mutex->owner = self;
++		return (0);
++	}
+ 	return (_rthread_mutex_timedlock(mutexp, 0, NULL, 0));
+ }
+ DEF_STRONG(pthread_mutex_lock);
+@@ -226,9 +242,20 @@
+ int
+ pthread_mutex_unlock(pthread_mutex_t *mutexp)
+ {
+-	pthread_t self = pthread_self();
++	pthread_t self = TIB_GET()->tib_thread;
+ 	pthread_mutex_t mutex;
+ 
++	if (__predict_true(self != NULL && mutexp != NULL &&
++	    (mutex = *mutexp) != NULL && mutex->owner == self) &&
++	    (mutex->type != PTHREAD_MUTEX_RECURSIVE || mutex->count == 0)) {
++		mutex->owner = NULL;
++		if (__atomic_exchange_n(&mutex->lock, UNLOCKED,
++		    __ATOMIC_RELEASE) == CONTENDED)
++			_wake(&mutex->lock, 1);
++		return (0);
++	}
++	self = pthread_self();
++
+ 	if (mutexp == NULL)
+ 		return (EINVAL);
+ 
