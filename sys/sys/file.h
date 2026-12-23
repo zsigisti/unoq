@@ -38,7 +38,7 @@ struct file {
 	int			 f_type;
 	u_int			 f_flag;	/* FREAD|FWRITE|O_* */
 	u_int			 f_iflags;	/* FIF_* */
-	int			 f_offbusy;	/* f_mtx: foffset_lock held */
+	int			 f_offbusy;	/* foffset_lock: 0, 1 or 2 */
 	off_t			 f_offset;	/* see foffset_lock */
 	void			*f_data;	/* vnode, pipe or socket */
 	const struct fileops	*f_ops;

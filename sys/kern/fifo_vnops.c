@@ -373,6 +373,8 @@ fifo_poll(struct vnode *vp, int fflag, int events, struct proc *p)
 		rev |= events & (POLLOUT | POLLWRNORM);
 	if ((fflag & FWRITE) && fi->fi_readers == 0)
 		rev |= POLLERR;
+	if (rev == 0)
+		selrecord(&vp->v_klist.kl_sel);
 	rw_exit_write(&fifo_lock);
 	return rev;
 }

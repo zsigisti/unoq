@@ -113,28 +113,36 @@ foffset_locks(struct file *fp)
 	    (vp->v_type == VREG || vp->v_type == VDIR);
 }
 
+/*
+ * f_offbusy: 0 free, 1 taken, 2 taken and somebody sleeps.  A sleeper looks
+ * again under sched_lock, which wakeup() takes: none is missed.
+ */
+static int
+foffset_moved(const void *busy)
+{
+	return __atomic_load_n((const int *)busy, __ATOMIC_RELAXED) != 2;
+}
+
 off_t
 foffset_lock(struct file *fp)
 {
-	off_t off;
+	int is = 0;
 
-	mtx_enter(&fp->f_mtx);
-	while (fp->f_offbusy)
-		msleep(&fp->f_offbusy, &fp->f_mtx, 0, "foffset", 0);
-	fp->f_offbusy = 1;
-	off = fp->f_offset;
-	mtx_leave(&fp->f_mtx);
-	return off;
+	if (!__atomic_compare_exchange_n(&fp->f_offbusy, &is, 1, 0,
+	    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+		while (__atomic_exchange_n(&fp->f_offbusy, 2,
+		    __ATOMIC_ACQUIRE) != 0)
+			tsleep_unless(&fp->f_offbusy, 0, "foffset", 0,
+			    foffset_moved, &fp->f_offbusy);
+	return fp->f_offset;
 }
 
 void
 foffset_unlock(struct file *fp, off_t off)
 {
-	mtx_enter(&fp->f_mtx);
 	fp->f_offset = off;
-	fp->f_offbusy = 0;
-	wakeup(&fp->f_offbusy);
-	mtx_leave(&fp->f_mtx);
+	if (__atomic_exchange_n(&fp->f_offbusy, 0, __ATOMIC_RELEASE) == 2)
+		wakeup(&fp->f_offbusy);
 }
 
 /* slots up to want at least; fdplock held (the allocation may sleep) */

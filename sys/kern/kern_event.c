@@ -2100,6 +2100,7 @@ knote_locked(struct klist *list, long hint)
 
 	KLIST_ASSERT_LOCKED(list);
 
+	selwakeup(&list->kl_sel);
 	SLIST_FOREACH_SAFE(kn, &list->kl_list, kn_selnext, kn0) {
 		if (filter_event(kn, hint)) {
 			kq = kn->kn_kq;
@@ -2361,6 +2362,7 @@ klist_init(struct klist *klist, const struct klistops *ops, void *arg)
 	SLIST_INIT(&klist->kl_list);
 	klist->kl_ops = ops;
 	klist->kl_arg = arg;
+	klist->kl_sel = NULL;
 }
 
 void

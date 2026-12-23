@@ -70,9 +70,9 @@ static void
 ptcwakeup(struct pt_softc *pti, int flag)
 {
 	if (flag & FREAD)
-		wakeup(&pti->pt_rchan);
+		ttywakeup(&pti->pt_tty, &pti->pt_rchan);
 	if (flag & FWRITE)
-		wakeup(&pti->pt_tty.t_rawq);
+		ttywakeup(&pti->pt_tty, &pti->pt_tty.t_rawq);
 }
 
 /* t_oproc: one byte of slave output (echo included) */
@@ -356,7 +356,7 @@ ptcread_l(dev_t dev, struct uio *uio, int flag)
 			break;
 		err = uiomove(buf, n, uio);
 	}
-	wakeup(&tp->t_outq);		/* slave writers */
+	ttywakeup(tp, &tp->t_outq);		/* slave writers */
 	memset(buf, 0, sizeof(buf));	/* no stale input on the stack */
 	return err;
 }
@@ -387,7 +387,7 @@ again:
 			cnt += cc;
 		}
 		cc = i = 0;
-		wakeup(&tp->t_canq);
+		ttywakeup(tp, &tp->t_canq);
 		goto done;
 	}
 	do {
@@ -442,6 +442,7 @@ ptcpoll_l(dev_t dev, int events, struct proc *p)
 	struct tty *tp = &pti->pt_tty;
 	int rev = 0;
 
+	selrecord(&tp->t_sel);
 	if ((events & (POLLIN | POLLRDNORM)) &&
 	    ((ttyq_len(&tp->t_outq) > 0 && !(tp->t_state & TS_STOPPED)) ||
 	    ((tp->t_state & TS_ISOPEN) && (((pti->pt_flags & PF_PKT) &&
@@ -529,7 +530,7 @@ ptyioctl(struct pt_softc *pti, int master, u_long cmd, void *data, int flag,
 		case TIOCSETAF:
 			/* a stty from the master must not wait on output */
 			ttyq_flush(&tp->t_outq);
-			wakeup(&tp->t_outq);
+			ttywakeup(tp, &tp->t_outq);
 			break;
 		case TIOCSIG: {
 			unsigned int sig = *(unsigned int *)data;

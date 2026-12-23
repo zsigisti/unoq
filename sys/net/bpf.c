@@ -503,6 +503,8 @@ bpfpoll(dev_t dev, int events, struct proc *p)
 		if (d->bd_hlen != 0 ||
 		    (d->bd_state == BPF_S_DONE && d->bd_slen != 0))
 			revents |= events & (POLLIN | POLLRDNORM);
+		else
+			selrecord(&d->bd_klist.kl_sel);
 		mtx_leave(&d->bd_mtx);
 	}
 	return (revents);

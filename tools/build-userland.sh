@@ -144,6 +144,9 @@ extra_locale() { tools/build-locale.sh $R; }
 extra_thrtest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/thrtest tests/thr/thrtest.c -lpthread
 }
+extra_polltest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/polltest tests/poll/polltest.c -lpthread -lutil
+}
 extra_ipctests() { tests/ipc/build.sh $R; }
 # ktrace(1)/kdump(1): kdump's ioctl and flag tables are generated from
 # the sysroot headers (tools/gen-kdump.sh), its syscall names come from

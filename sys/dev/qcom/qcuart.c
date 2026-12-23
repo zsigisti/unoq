@@ -211,7 +211,7 @@ qcuart_txfill(struct qcuart_softc *sc)
 	wr(sc, GENI_M_CMD0, GENI_M_CMD0_OPCODE_UART_START_TX);
 	for (int i = 0; i < n && (c = ttyq_get(&tp->t_outq)) >= 0; i++)
 		wr(sc, GENI_TX_FIFO, (uint8_t)c);
-	wakeup(&tp->t_outq);		/* room for writers */
+	ttywakeup(tp, &tp->t_outq);		/* room for writers */
 }
 
 static void

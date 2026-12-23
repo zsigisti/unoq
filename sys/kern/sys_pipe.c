@@ -203,6 +203,8 @@ pipe_poll(struct file *fp, int events, struct proc *p)
 		rev |= events & (POLLOUT | POLLWRNORM);
 	if (pp->readers == 0 && (fp->f_flag & FWRITE))
 		rev |= POLLERR;
+	if (rev == 0)
+		selrecord(&pp->klist.kl_sel);
 	rw_exit_write(&pp->lock);
 	return rev;
 }

@@ -3,6 +3,7 @@ pttest 2>&1 | tail -1
 kqtest 2>&1 | tail -1
 devkqtest 2>&1 | tail -1
 sigiotest 2>&1 | tail -1
+polltest 2>&1 | grep -v ^PASS
 sh /usr/tests/ipc/run.sh 2>&1 | grep -E 'ALL PASS|FAIL'
 for i in 1 2 3 4; do (dd if=/dev/zero bs=64k count=200 2>/dev/null | cat | cat | wc -c) & done; wait
 glocktest stress 10 2>&1 | grep -E 'FAIL|glocktest:'

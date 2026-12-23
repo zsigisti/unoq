@@ -501,7 +501,9 @@ pollsleep(uint64_t deadline)
 	/* bounded naps so devices that don't wake us still get re-polled */
 	if (timo == 0 || timo > hz / 10)
 		timo = hz / 10;
-	int err = tsleep(&selchan, PCATCH, "poll", timo);
+	int err = deadline && timo < hz / 10 ?
+	    tsleep_until(&selchan, PCATCH, "poll", deadline) :
+	    tsleep(&selchan, PCATCH, "poll", timo);
 	curproc->p_selcheck = 0;
 	return err == EWOULDBLOCK ? 0 : err;
 }

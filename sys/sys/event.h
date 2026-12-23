@@ -157,6 +157,7 @@ struct klist {
 	struct knlist		 kl_list;
 	const struct klistops	*kl_ops;
 	void			*kl_arg;
+	void			*kl_sel;	/* unoq: who polls (selrecord) */
 };
 
 #ifdef _KERNEL

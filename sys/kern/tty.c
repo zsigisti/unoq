@@ -89,6 +89,14 @@ tty_setup(struct tty *tp, const char *name, void (*oproc)(struct tty *, int))
 }
 
 /* Hardware ttys: their raw input is moved by the ttyd thread. */
+/* somebody may go on: a sleeper on chan, and whoever polls the terminal */
+void
+ttywakeup(struct tty *tp, const volatile void *chan)
+{
+	wakeup(chan);
+	selwakeup(&tp->t_sel);
+}
+
 void
 tty_init(struct tty *tp, const char *name, void (*oproc)(struct tty *, int))
 {
@@ -118,12 +126,12 @@ ttyflush(struct tty *tp, int rw)
 			tp->t_rawq.head = tp->t_rawq.tail;
 			spin_unlock(&tp->t_rawlock);
 		}
-		wakeup(&tp->t_rawq);
+		ttywakeup(tp, &tp->t_rawq);
 		pkt |= TIOCPKT_FLUSHREAD;
 	}
 	if ((rw & FWRITE) && tp->t_start) {
 		ttyq_flush(&tp->t_outq);
-		wakeup(&tp->t_outq);
+		ttywakeup(tp, &tp->t_outq);
 		pkt |= TIOCPKT_FLUSHWRITE;
 	}
 	if (pkt && tp->t_notify)
@@ -160,8 +168,8 @@ ttyhangup(struct tty *tp)
 		pgsignal(tp->t_pgrp, SIGHUP, 1);
 	PROCTREE_UNLOCK();
 	ttyflush(tp, FREAD | FWRITE);
-	wakeup(&tp->t_canq);
-	wakeup(&tp->t_outq);
+	ttywakeup(tp, &tp->t_canq);
+	ttywakeup(tp, &tp->t_outq);
 	srw_exit(&tp->t_lock);
 }
 
@@ -343,7 +351,7 @@ ttyinput(struct tty *tp, int c)
 			if (tp->t_linelen == 0)
 				tp->t_state |= TS_EOF;
 			tp->t_linelen = 0;
-			wakeup(&tp->t_canq);
+			ttywakeup(tp, &tp->t_canq);
 			return;
 		}
 literal:
@@ -359,7 +367,7 @@ literal:
 				for (int i = 0; i < tp->t_linelen; i++)
 					q_put(&tp->t_canq, tp->t_line[i]);
 				tp->t_linelen = 0;
-				wakeup(&tp->t_canq);
+				ttywakeup(tp, &tp->t_canq);
 			}
 			return;
 		}
@@ -367,7 +375,7 @@ literal:
 	/* non-canonical */
 	if (q_put(&tp->t_canq, c) == 0)
 		echo(tp, c);
-	wakeup(&tp->t_canq);
+	ttywakeup(tp, &tp->t_canq);
 }
 
 void
@@ -525,7 +533,7 @@ ttread_locked(struct tty *tp, struct uio *uio, int flag)
 	}
 	(void)first;
 	wakeup(&ttyd_chan);	/* room in t_canq: resume held-back input */
-	wakeup(&tp->t_rawq);	/* pty master writers wait for that too */
+	ttywakeup(tp, &tp->t_rawq);	/* pty master writers wait for that too */
 	return 0;
 }
 
@@ -686,7 +694,7 @@ ttioctl_locked(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
 				for (int i = 0; i < tp->t_linelen; i++)
 					q_put(&tp->t_canq, tp->t_line[i]);
 				tp->t_linelen = 0;
-				wakeup(&tp->t_canq);
+				ttywakeup(tp, &tp->t_canq);
 			}
 		}
 		return 0;
@@ -756,6 +764,7 @@ ttpoll_locked(struct tty *tp, int events, struct proc *p)
 {
 	int rev = 0;
 
+	selrecord(&tp->t_sel);
 	tty_process_input(tp);
 	if (tp->t_state & TS_ZOMBIE)
 		return POLLHUP | (events & (POLLIN | POLLRDNORM));

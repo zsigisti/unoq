@@ -78,7 +78,7 @@ enum { I_NONE, I_FREE, I_USED };
 
 static struct rwlock tx_lock = RWLOCK_INITIALIZER("glinktx"); /* ring out */
 static struct mutex gl_mtx = MUTEX_INITIALIZER(0);	/* the rest */
-extern int selchan;
+static void *glink_sel;		/* who polls /dev/qrtr */
 
 /* --- the rings --- */
 
@@ -239,7 +239,7 @@ rx_data(const struct hdr *h, uint32_t chunk, uint32_t left)
 		gl.queued++;
 		mtx_leave(&gl_mtx);
 		wakeup(&gl.head);
-		wakeup(&selchan);
+		selwakeup(&glink_sel);
 	} else if (gl.open)
 		printf("glink: message of %u bytes lost\n", gl.have);
 	gl.have = 0;
@@ -559,6 +559,7 @@ qrtr_poll(int events)
 {
 	int r = events & (POLLOUT | POLLWRNORM);
 
+	selrecord(&glink_sel);
 	if (gl.head != NULL)
 		r |= events & (POLLIN | POLLRDNORM);
 	return r;

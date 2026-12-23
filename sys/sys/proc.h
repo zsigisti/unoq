@@ -147,6 +147,7 @@ struct process {
 
 struct proc {
 	TAILQ_ENTRY(proc)	p_runq;		/* run, sleep or dead queue */
+	TAILQ_ENTRY(proc)	p_tmoq;		/* sleepers with a timeout */
 	TAILQ_ENTRY(proc)	p_thr_link;	/* ps_threads */
 	LIST_ENTRY(proc)	p_list;		/* allthreads */
 	struct process		*p_p;
@@ -162,6 +163,7 @@ struct proc {
 	uint64_t		p_sleepns_req;	/* set by tsleep_until, taken by the sleep */
 	int			p_hrcpu;	/* CPU whose timer is armed for p_sleepns */
 	int			p_slptimeo;	/* set when timed out */
+	int			p_ontmoq;	/* on tmoq */
 	u_int			p_selseen;	/* poll: wakeup generation scanned */
 	int			p_selcheck;	/* poll: skip the sleep if it moved */
 	/* scheduler (kern_synch.c: EEVDF + BORE), under sched_lock */
@@ -365,6 +367,8 @@ void	 wakeup_locked(const volatile void *);	/* sched_lock held */
 int	 sleep_interlocked(const volatile void *, int, const char *, int,
 	    uint64_t (*)(void *), void *);
 void	 wakeup_one(const volatile void *);
+void	 selrecord(void **);			/* poll: ask to be told */
+void	 selwakeup(void **);			/* the event it waits for */
 void	 setrunnable(struct proc *);
 void	 setrunnable_locked(struct proc *);
 void	 sched_add(struct proc *);

@@ -56,6 +56,7 @@ struct tty {
 	const char	*t_name;
 	int		 t_async;	/* FIOASYNC/O_ASYNC: SIGIO on input */
 	struct sigio_ref	 t_sigio;	/* F_SETOWN/FIOSETOWN target */
+	void		*t_sel;		/* who polls it, or its pty master */
 };
 #define TS_ISOPEN	0x01
 #define TS_STOPPED	0x02	/* ^S */
@@ -68,6 +69,7 @@ struct tty {
 #define t_lflag	t_termios.c_lflag
 #define t_cc	t_termios.c_cc
 
+void	ttywakeup(struct tty *, const volatile void *);
 void	tty_init(struct tty *, const char *name, void (*oproc)(struct tty *, int));
 void	tty_setup(struct tty *, const char *name, void (*oproc)(struct tty *, int));
 void	ttyinput(struct tty *, int c);		/* process context */

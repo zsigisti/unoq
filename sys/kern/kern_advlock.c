@@ -37,6 +37,7 @@ struct posixlock {
 };
 
 static int advlock_waitchan;
+static int advlock_waiters;	/* sleepers on it; advlock_rwl */
 static struct rwlock advlock_rwl = RWLOCK_INITIALIZER("advlock");
 
 static int
@@ -150,7 +151,8 @@ plock_grant(struct vnode *vp, struct process *owner, off_t s, off_t e,
 	l->pl_type = type;
 	LIST_INSERT_HEAD(&vp->v_advlocks, l, pl_link);
 	plock_coalesce(vp);
-	wakeup(&advlock_waitchan);
+	if (advlock_waiters)
+		wakeup(&advlock_waitchan);
 }
 
 /* drop every lock owner holds on vp; returns 1 if any went away */
@@ -169,7 +171,7 @@ plock_revoke(struct vnode *vp, struct process *owner)
 		}
 		l = next;
 	}
-	if (dropped)
+	if (dropped && advlock_waiters)
 		wakeup(&advlock_waitchan);
 	return dropped;
 }
@@ -251,8 +253,9 @@ posixlock_advlock(struct proc *p, struct file *fp, int cmd, struct flock *fl)
 		rw_enter_write(&advlock_rwl);
 		plock_subtract(vp, owner, s, e);
 		plock_coalesce(vp);
+		if (advlock_waiters)
+			wakeup(&advlock_waitchan);
 		rw_exit_write(&advlock_rwl);
-		wakeup(&advlock_waitchan);
 		return 0;
 	}
 
@@ -268,9 +271,12 @@ posixlock_advlock(struct proc *p, struct file *fp, int cmd, struct flock *fl)
 			break;
 		if (cmd == F_SETLK)
 			err = EAGAIN;
-		else
+		else {
+			advlock_waiters++;
 			err = rwsleep(&advlock_waitchan, &advlock_rwl,
 			    PWAIT | PCATCH, "plock", 0);
+			advlock_waiters--;
+		}
 		if (err) {
 			rw_exit_write(&advlock_rwl);
 			return err;

@@ -65,7 +65,21 @@ struct spinlock		sched_lock;
 int			nowake;		/* tsleep ident nobody wakes: a pure sleep */
 static TAILQ_HEAD(prochead, proc) runq = TAILQ_HEAD_INITIALIZER(runq);
 static volatile int	nrunq;		/* threads on runq (not running) */
-static TAILQ_HEAD(, proc) sleepq = TAILQ_HEAD_INITIALIZER(sleepq);
+/*
+ * Sleepers by channel, and apart from that the ones with a timeout, which
+ * the clock looks through every tick.  Both under sched_lock.
+ */
+#define SLPQ_N		128		/* a power of 2 */
+static struct prochead	sleepqs[SLPQ_N];
+static struct prochead	tmoq = TAILQ_HEAD_INITIALIZER(tmoq);
+
+static inline struct prochead *
+slpq(const volatile void *chan)
+{
+	uintptr_t c = (uintptr_t)chan;
+
+	return &sleepqs[((c >> 3) ^ (c >> 10) ^ (c >> 17)) & (SLPQ_N - 1)];
+}
 int			sched_bore = 1;	/* kern.1002 (KERN_SCHED_BORE) */
 
 /* ---- stall watchdog ---- */
@@ -185,6 +199,8 @@ static int64_t	vload;			/* sum of weights */
 void
 sched_init(void)
 {
+	for (int i = 0; i < SLPQ_N; i++)
+		TAILQ_INIT(&sleepqs[i]);
 }
 
 static inline int64_t
@@ -705,8 +721,8 @@ sched_tick(void)
 
 	if (ci->ci_cpuid == 0) {
 		/* sleep timeouts */
-		for (q = TAILQ_FIRST(&sleepq); q; q = nq) {
-			nq = TAILQ_NEXT(q, p_runq);
+		for (q = TAILQ_FIRST(&tmoq); q; q = nq) {
+			nq = TAILQ_NEXT(q, p_tmoq);
 			if (q->p_sleepend && q->p_sleepend <= ticks) {
 				q->p_slptimeo = 1;
 				wake(q);	/* a stopped sleeper stays stopped */
@@ -842,7 +858,9 @@ sleep_common(const volatile void *chan, int pri, const char *wmesg,
 	else
 		PFLAG_CLR(p, P_SINTR);
 	p->p_stat = SSLEEP;
-	TAILQ_INSERT_TAIL(&sleepq, p, p_runq);
+	TAILQ_INSERT_TAIL(slpq(chan), p, p_runq);
+	if ((p->p_ontmoq = p->p_sleepend != 0 || p->p_sleepns != 0))
+		TAILQ_INSERT_TAIL(&tmoq, p, p_tmoq);
 	if (unlock)
 		daif = unlock(arg);
 	mi_switch();
@@ -905,8 +923,8 @@ sched_hrexpire(uint64_t now, int cpu)
 	int woke = 0;
 
 	spin_lock(&sched_lock);
-	for (q = TAILQ_FIRST(&sleepq); q; q = nq) {
-		nq = TAILQ_NEXT(q, p_runq);
+	for (q = TAILQ_FIRST(&tmoq); q; q = nq) {
+		nq = TAILQ_NEXT(q, p_tmoq);
 		if (q->p_sleepns == 0)
 			continue;
 		if (q->p_sleepns <= now) {
@@ -943,18 +961,60 @@ tsleep_nsec(const volatile void *chan, int pri, const char *wmesg,
 static void
 wake(struct proc *p)
 {
-	TAILQ_REMOVE(&sleepq, p, p_runq);
+	TAILQ_REMOVE(slpq(p->p_wchan), p, p_runq);
+	if (p->p_ontmoq) {
+		TAILQ_REMOVE(&tmoq, p, p_tmoq);
+		p->p_ontmoq = 0;
+	}
 	p->p_wchan = NULL;
 	if (p->p_stat == SSLEEP)
 		sched_add(p);
 }
 
 /*
- * poll/select sleep on selchan; any wakeup may have made a descriptor
- * ready, so they are woken too and re-scan (cheap on a small system).
+ * poll/select sleep on selchan.  A descriptor that is not ready remembers
+ * who asked (selrecord), one thread or "several"; the event that makes it
+ * ready wakes just those (selwakeup), and they scan again.  Record first,
+ * then look at the state (or do both under the object's lock): then an
+ * event in between is not lost.  The thread is only compared, never
+ * followed, so a stale record costs a scan at worst.
  */
 int selchan;
-volatile u_int selgen;		/* bumped by every wakeup (see selsnap) */
+volatile u_int selgen;		/* bumped by every selwakeup (see selsnap) */
+#define SEL_SEVERAL	((void *)-1)
+
+void
+selrecord(void **rec)
+{
+	void *old = __atomic_load_n(rec, __ATOMIC_RELAXED);
+
+	if (old == curproc || old == SEL_SEVERAL)
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	else if (!__atomic_compare_exchange_n(rec, &old, old == NULL ?
+	    (void *)curproc : SEL_SEVERAL, 0, __ATOMIC_SEQ_CST,
+	    __ATOMIC_SEQ_CST))
+		__atomic_store_n(rec, SEL_SEVERAL, __ATOMIC_SEQ_CST);
+}
+
+void
+selwakeup(void **rec)
+{
+	struct proc *p, *np;
+	void *who;
+
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);	/* the event, then this */
+	if (__atomic_load_n(rec, __ATOMIC_RELAXED) == NULL ||
+	    (who = __atomic_exchange_n(rec, NULL, __ATOMIC_ACQ_REL)) == NULL)
+		return;
+	spin_lock(&sched_lock);
+	selgen++;
+	for (p = TAILQ_FIRST(slpq(&selchan)); p; p = np) {
+		np = TAILQ_NEXT(p, p_runq);
+		if (p->p_wchan == &selchan && (who == SEL_SEVERAL || who == p))
+			wake(p);
+	}
+	spin_unlock(&sched_lock);
+}
 
 /* wakeup() for callers already holding sched_lock (sleep interlocks) */
 void
@@ -962,10 +1022,9 @@ wakeup_locked(const volatile void *chan)
 {
 	struct proc *p, *np;
 
-	selgen++;		/* under sched_lock */
-	for (p = TAILQ_FIRST(&sleepq); p; p = np) {
+	for (p = TAILQ_FIRST(slpq(chan)); p; p = np) {
 		np = TAILQ_NEXT(p, p_runq);
-		if (p->p_wchan == chan || p->p_wchan == &selchan)
+		if (p->p_wchan == chan)
 			wake(p);
 	}
 }
@@ -990,7 +1049,7 @@ wakeup_one(const volatile void *chan)
 	struct proc *p;
 
 	spin_lock(&sched_lock);
-	TAILQ_FOREACH(p, &sleepq, p_runq)
+	TAILQ_FOREACH(p, slpq(chan), p_runq)
 		if (p->p_wchan == chan) {
 			wake(p);
 			break;

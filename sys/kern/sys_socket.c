@@ -88,8 +88,10 @@ soo_poll(struct file *fp, int events, struct proc *p)
 	 * and poll fell back to its 100 ms re-scan nap).
 	 */
 	if ((events & (POLLIN | POLLRDNORM | POLLPRI | POLLRDBAND)) &&
-	    revents == 0)
+	    revents == 0) {
 		so->so_rcv.sb_flags |= SB_WAIT;
+		selrecord(&so->so_rcv.sb_klist.kl_sel);
+	}
 	mtx_leave(&so->so_rcv.sb_mtx);
 	/* POLLHUP and POLLOUT are mutually exclusive */
 	if (so->so_state & SS_ISDISCONNECTED)
@@ -102,6 +104,7 @@ soo_poll(struct file *fp, int events, struct proc *p)
 			/* same for space: sowwakeup() once ACKs free it */
 			mtx_enter(&so->so_snd.sb_mtx);
 			so->so_snd.sb_flags |= SB_WAIT;
+			selrecord(&so->so_snd.sb_klist.kl_sel);
 			mtx_leave(&so->so_snd.sb_mtx);
 		}
 	}

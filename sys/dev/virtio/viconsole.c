@@ -274,7 +274,7 @@ viconsole_txfill(struct viconsole_softc *sc)
 		wr(sc, VIRTIO_QUEUE_NOTIFY, 1);
 	}
 	mtx_leave(&sc->sc_txmtx);
-	wakeup(&tp->t_outq);	/* room for writers */
+	ttywakeup(tp, &tp->t_outq);	/* room for writers */
 }
 
 /* queue-1 completions free transmit buffers; 1: there is room */
