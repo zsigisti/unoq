@@ -166,8 +166,6 @@ hashfree(void *hash, int elements, int type)
 }
 
 /* ---- time ---- */
-extern struct timespec boottime_ts;
-
 static void
 kt_nanouptime(struct timespec *ts)
 {
@@ -180,7 +178,7 @@ kt_nanouptime(struct timespec *ts)
 static void
 kt_nanotime(struct timespec *ts)
 {
-	int64_t ns = (int64_t)nsecuptime() + nsecboottime();
+	int64_t ns = nsecrealtime();
 
 	ts->tv_sec = ns / 1000000000LL;
 	ts->tv_nsec = ns % 1000000000LL;
@@ -243,7 +241,10 @@ getmicrotime(struct timeval *tv)
 void
 microboottime(struct timeval *tv)
 {
-	TIMESPEC_TO_TIMEVAL(tv, &boottime_ts);
+	int64_t ns = nsecboottime();
+
+	tv->tv_sec = ns / 1000000000LL;
+	tv->tv_usec = ns % 1000000000LL / 1000;
 }
 
 time_t

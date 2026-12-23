@@ -61,7 +61,6 @@
 
 static char	hostname[256] = "unoq";
 static char	domainname[256];
-extern struct timespec boottime_ts;
 static const char version[] = OSNAME " " OSRELEASE " (" KPROFILE ") #0: "
     __DATE__ " " __TIME__ "\n";
 
@@ -326,8 +325,9 @@ do_sysctl(SYSARGS)
 			    sizeof(domainname));
 			break;
 		case KERN_BOOTTIME: {
-			struct timeval tv = { boottime_ts.tv_sec,
-			    boottime_ts.tv_nsec / 1000 };
+			struct timeval tv;
+
+			microboottime(&tv);
 			err = out_data(uold, &oldlen, &tv, sizeof(tv));
 			break;
 		}

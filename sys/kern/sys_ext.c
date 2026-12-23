@@ -10,7 +10,7 @@
  *   waitid(2)     POSIX wait status reporting, siginfo flavour of wait4
  *
  * Deliberately not here: getfh/fhopen/fhstat/fhstatfs need a VFS file
- * handle that does not exist; adjtime/adjfreq need clock discipline;
+ * handle that does not exist;
  * acct/quotactl/nfssvc/profil need subsystems; sysarch has no arm64
  * meaning (upstream's sysarch.h is empty).
  */

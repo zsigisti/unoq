@@ -19,7 +19,6 @@
 #define MNT_UPDATE_FLAG	0x00010000
 #define MNT_FORCE_FLAG	0x00080000
 
-extern struct timespec boottime_ts;
 void	ffs_specops_init(void);
 
 /* Write the cylinder-group summary and the superblock. */
@@ -42,7 +41,7 @@ ffs_sbupdate(struct ffsmount *ump)
 		if ((err = bwrite(bp)) != 0)
 			return err;
 	}
-	fs->fs_time = boottime_ts.tv_sec + nsecuptime() / 1000000000ULL;
+	fs->fs_time = nsecrealtime() / 1000000000LL;
 	fs->fs_fmod = 0;
 	bp = getblk(ump->um_dev, SBLOCK_UFS2 / DEV_BSIZE, SBLOCKSIZE);
 	memset(bp->b_data, 0, SBLOCKSIZE);

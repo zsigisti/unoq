@@ -215,6 +215,9 @@ rtc_read(dev_t dev, struct uio *uio, int ioflag)
 
 	if (!rtc_offset_valid || uio->uio_offset > 0)
 		return 0;
+	/* the clock may have been slewed since it was set */
+	qcrtc_clock_set(nsecrealtime() /
+	    1000000000LL);
 	n = snprintf(buf, sizeof(buf), "%lld\n", (long long)rtc_offset);
 	return uiomove(buf, MIN((size_t)n, uio->uio_resid), uio);
 }

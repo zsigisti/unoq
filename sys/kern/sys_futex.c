@@ -20,7 +20,6 @@
 
 #define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
 
-extern struct timespec boottime_ts;
 
 struct futex {
 	TAILQ_ENTRY(futex)	 ft_entry;
@@ -236,10 +235,8 @@ sys___thrsleep(SYSARGS)
 	if (tsp != NULL) {
 		if ((err = ts2nsec(tsp, &when)) != 0)
 			return err;
-		now = nsecuptime();
-		if (clock_id == CLOCK_REALTIME)
-			now += (uint64_t)boottime_ts.tv_sec * 1000000000ULL +
-			    boottime_ts.tv_nsec;
+		now = clock_id == CLOCK_REALTIME ? (uint64_t)nsecrealtime() :
+		    nsecuptime();
 		if (when <= now) {
 			if (lock && (err = copyout(&unlocked, lock,
 			    sizeof(unlocked))))

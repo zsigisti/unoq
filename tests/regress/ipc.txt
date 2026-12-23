@@ -9,6 +9,7 @@ glocktest stress 10 2>&1 | grep -E 'FAIL|glocktest:'
 thrtest 2>&1 | tail -1
 flocktest 2>&1 | tail -1
 fcntltest 2>&1 | tail -1
+clocktest 2>&1 | grep -E 'FAIL|clocktest:'
 strtest 2>&1 | tail -1
 dyntest 2>&1 | tail -2
 (echo sockmsg | nc -lU /home/x.sock > /home/x.out &) ; sleep 1; echo hello | nc -NU /home/x.sock | grep sockmsg && ls -l /home/x.sock | grep -q ^s && echo "PASS socket on FFS" || echo "FAIL socket on FFS"; rm -f /home/x.sock /home/x.out

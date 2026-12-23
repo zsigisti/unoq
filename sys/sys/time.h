@@ -326,6 +326,7 @@ time_t	getuptime(void);
 
 uint64_t	nsecuptime(void);
 uint64_t	getnsecuptime(void);
+int64_t		nsecrealtime(void);	/* wall clock, ns; lock-free */
 int64_t		nsecboottime(void);	/* realtime at uptime 0, lock-free */
 
 struct proc;

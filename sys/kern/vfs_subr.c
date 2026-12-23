@@ -236,11 +236,10 @@ vttoif(enum vtype t)
 void
 vfs_timestamp(struct timespec *ts)
 {
-	extern struct timespec boottime_ts;
-	uint64_t ns = nsecuptime();
+	int64_t ns = nsecrealtime();
 
-	ts->tv_sec = boottime_ts.tv_sec + ns / 1000000000ULL;
-	ts->tv_nsec = ns % 1000000000ULL;
+	ts->tv_sec = ns / 1000000000LL;
+	ts->tv_nsec = ns % 1000000000LL;
 }
 
 int

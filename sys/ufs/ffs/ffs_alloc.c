@@ -48,9 +48,8 @@ cg_read(struct ffsmount *ump, int cg, struct buf **bpp, struct cg **cgpp)
 static void
 cg_done(struct ffsmount *ump, struct buf *bp, struct cg *cgp)
 {
-	extern struct timespec boottime_ts;
-	cgp->cg_ffs2_time = cgp->cg_time = boottime_ts.tv_sec +
-	    (nsecuptime() / 1000000000ULL);
+	cgp->cg_ffs2_time = cgp->cg_time = 
+	    nsecrealtime() / 1000000000LL;
 	ump->um_fs->fs_fmod = 1;
 	bdwrite(bp);
 }

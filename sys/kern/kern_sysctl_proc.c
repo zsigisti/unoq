@@ -8,7 +8,6 @@
 #include <machine/cpu.h>
 #include <uvm/uvm_extern.h>
 
-extern struct timespec boottime_ts;
 
 /* The thread whose state stands for the process: the busiest one. */
 static struct proc *
@@ -112,7 +111,7 @@ fill_kproc(struct process *pr, struct proc *t, struct kinfo_proc *kp)
 	kp->p_rtime_sec = (ut + st) / hz;
 	kp->p_rtime_usec = ((ut + st) % hz) * (1000000 / hz);
 	kp->p_uvalid = 1;
-	kp->p_ustart_sec = boottime_ts.tv_sec + pr->ps_start.tv_sec;
+	kp->p_ustart_sec = nsecboottime() / 1000000000LL + pr->ps_start.tv_sec;
 	kp->p_uutime_sec = ut / hz;
 	kp->p_uutime_usec = (ut % hz) * (1000000 / hz);
 	kp->p_ustime_sec = st / hz;

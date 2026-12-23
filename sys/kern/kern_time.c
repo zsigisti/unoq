@@ -15,14 +15,28 @@
 #define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
 
 /*
- * Realtime at uptime 0.  boottime_nsec is the authority: one 64-bit
- * word, so clock_gettime() (and any other lock-free reader) can never
- * see half of an update.  Writers are serialized (boot, or
- * settime_lock) and keep boottime_ts, the
- * struct older code reads, in step.
+ * Realtime = uptime + base + (uptime - ref) * rate / 2^32.  The rate is
+ * what adjfreq(2) asks for plus, while adjtime(2) has something left to
+ * do, the slewing: the clock runs a little faster or slower, but never
+ * jumps and never goes back.  hardclock on CPU 0 moves base and ref on
+ * once a second.
+ *
+ * Readers take no lock: gen is odd while clk changes, and they try again
+ * if it was, or if it moved.  Writers hold clk_mtx.
  */
-static int64_t	boottime_nsec;
-struct timespec	boottime_ts;
+static struct {
+	uint32_t	gen;
+	int64_t		base;		/* realtime at uptime 0, as of ref */
+	int64_t		ref;		/* uptime, ns */
+	int64_t		rate;		/* freq + slew */
+	int64_t		freq, slew;	/* ns per ns, << 32 */
+	int64_t		left;		/* adjtime: still to go, ns */
+} clk;
+static struct mutex clk_mtx = MUTEX_INITIALIZER_FLAGS(IPL_HIGH, "clock", 0);
+
+#define NSEC		1000000000LL
+#define SLEW_MAX	5000000LL	/* ns per second, as OpenBSD */
+#define PER_SEC(x)	((int64_t)(((__int128)(x) << 32) / NSEC))
 void		(*clock_set_hook)(time_t);	/* RTC told about settimeofday */
 static uint64_t	next_alarm;		/* tick of the earliest ITIMER_REAL */
 static int	alarm_chan;
@@ -42,25 +56,160 @@ kt_nanouptime(struct timespec *ts)
 	ts->tv_nsec = ns % 1000000000ULL;
 }
 
+static inline int64_t
+clk_scale(int64_t ns, int64_t rate)
+{
+	return (int64_t)(((__int128)ns * rate) >> 32);
+}
+
+/*
+ * The wall clock, ns since 1970.  One look at the uptime: adding up
+ * nsecuptime() and nsecboottime() instead would let the clock step back
+ * when the caller is interrupted between the two while it is slewed.
+ */
+static int64_t
+clk_read(int64_t *up)
+{
+	int64_t now, v;
+	uint32_t g;
+
+	for (;;) {
+		g = __atomic_load_n(&clk.gen, __ATOMIC_ACQUIRE);
+		if (!(g & 1)) {
+			now = (int64_t)nsecuptime();
+			v = __atomic_load_n(&clk.base, __ATOMIC_RELAXED) +
+			    clk_scale(now -
+			    __atomic_load_n(&clk.ref, __ATOMIC_RELAXED),
+			    __atomic_load_n(&clk.rate, __ATOMIC_RELAXED));
+			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+			if (__atomic_load_n(&clk.gen, __ATOMIC_RELAXED) == g) {
+				*up = now;
+				return v + now;
+			}
+		}
+		__asm volatile("yield");
+	}
+}
+
+int64_t
+nsecrealtime(void)
+{
+	int64_t up;
+
+	return clk_read(&up);
+}
+
+/* realtime at uptime 0, as things stand */
 int64_t
 nsecboottime(void)
 {
-	return __atomic_load_n(&boottime_nsec, __ATOMIC_RELAXED);
+	int64_t up, now = clk_read(&up);
+
+	return now - up;
 }
 
-/* writers: the RTC at boot, settimeofday under settime_lock */
+/* bring clk up to now and work out the rate from here on; clk_mtx held */
+static void
+clk_update(const int64_t *newbase)
+{
+	int64_t now = (int64_t)nsecuptime(), dt = now - clk.ref, step;
+
+	__atomic_store_n(&clk.gen, clk.gen + 1, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	if (newbase != NULL) {
+		clk.base = *newbase;
+		clk.left = 0;
+	} else {
+		clk.base += clk_scale(dt, clk.rate);
+		clk.left -= clk_scale(dt, clk.slew);
+	}
+	clk.ref = now;
+	step = clk.left;
+	if (step > SLEW_MAX)
+		step = SLEW_MAX;
+	else if (step < -SLEW_MAX)
+		step = -SLEW_MAX;
+	clk.slew = PER_SEC(step);
+	clk.rate = clk.freq + clk.slew;
+	__atomic_store_n(&clk.gen, clk.gen + 1, __ATOMIC_RELEASE);
+}
+
+/* the RTC at boot, settimeofday */
 static void
 boottime_set(int64_t ns)
 {
-	__atomic_store_n(&boottime_nsec, ns, __ATOMIC_RELAXED);
-	boottime_ts.tv_sec = ns / 1000000000LL;
-	boottime_ts.tv_nsec = ns % 1000000000LL;
+	mtx_enter(&clk_mtx);
+	clk_update(&ns);
+	mtx_leave(&clk_mtx);
+}
+
+int
+sys_adjtime(SYSARGS)
+{
+	struct timeval tv;
+	int64_t left, delta = 0;
+	int err;
+
+	if (args[0]) {
+		if ((err = suser(p)) != 0)
+			return err;
+		if ((err = copyin((void *)args[0], &tv, sizeof(tv))) != 0)
+			return err;
+		/* a year is plenty, and does not overflow */
+		if (tv.tv_sec < -31536000 || tv.tv_sec > 31536000 ||
+		    tv.tv_usec <= -1000000 || tv.tv_usec >= 1000000)
+			return EINVAL;
+		delta = tv.tv_sec * NSEC + tv.tv_usec * 1000LL;
+	}
+	mtx_enter(&clk_mtx);
+	clk_update(NULL);
+	left = clk.left;
+	if (args[0]) {
+		clk.left = delta;
+		clk_update(NULL);	/* starts it now */
+	}
+	mtx_leave(&clk_mtx);
+	if (args[1]) {
+		tv.tv_sec = left / NSEC;
+		tv.tv_usec = (left % NSEC) / 1000;
+		if (tv.tv_usec < 0) {
+			tv.tv_sec--;
+			tv.tv_usec += 1000000;
+		}
+		return copyout(&tv, (void *)args[1], sizeof(tv));
+	}
+	return 0;
+}
+
+/* ns per second, << 32 */
+int
+sys_adjfreq(SYSARGS)
+{
+	int64_t f = 0, old;
+	int err;
+
+	if (args[0]) {
+		if ((err = suser(p)) != 0)
+			return err;
+		if ((err = copyin((void *)args[0], &f, sizeof(f))) != 0)
+			return err;
+		if (f < -(SLEW_MAX << 32) || f > SLEW_MAX << 32)
+			return EINVAL;
+	}
+	mtx_enter(&clk_mtx);
+	old = clk.freq * NSEC;
+	if (args[0]) {
+		clk.freq = f / NSEC;
+		clk_update(NULL);
+	}
+	mtx_leave(&clk_mtx);
+	return args[1] ? copyout(&old, (void *)args[1], sizeof(old)) : 0;
 }
 
 static void
 kt_nanotime(struct timespec *ts)
 {
-	int64_t ns = (int64_t)nsecuptime() + nsecboottime();
+	int64_t ns = nsecrealtime();
 
 	ts->tv_sec = ns / 1000000000LL;
 	ts->tv_nsec = ns % 1000000000LL;
@@ -113,6 +262,9 @@ hardclock(struct trapframe *tf)
 		if (ticks % hz == 0) {
 			qcwdt_pet();
 			led_tick();
+			mtx_enter(&clk_mtx);
+			clk_update(NULL);
+			mtx_leave(&clk_mtx);
 		}
 		/* in the tick, so it fires even if threads never run again */
 		if (autoreboot_tick && ticks >= autoreboot_tick) {
@@ -251,7 +403,7 @@ kt_settime(struct proc *p, const struct timespec *ts)
 
 	if ((err = suser(p)) != 0)
 		return err;
-	/* before 1970 or past the year 2255 does not fit boottime_nsec */
+	/* before 1970 or past the year 2255 does not fit clk.base */
 	if (ts->tv_sec < 0 || ts->tv_sec > 9000000000LL ||
 	    ts->tv_nsec < 0 || ts->tv_nsec >= 1000000000)
 		return EINVAL;

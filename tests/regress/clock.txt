@@ -1,0 +1,3 @@
+clocktest
+clocktest | tail -1
+echo ALLDONE; reboot
