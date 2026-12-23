@@ -56,6 +56,8 @@ all, forwarding stays off and no tunnel comes up.
 
 ## relay
 
+Sidelined on 2026-12-23: kept and still built, not being worked on.
+
 The relay dials out over WireGuard to fracture-a, so it needs no open port
 where it's plugged in. fracture-a sends selected traffic into the tunnel, and
 the relay forwards it, NATed, out of its uplink. So that traffic leaves from

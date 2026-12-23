@@ -174,6 +174,16 @@ first within each section.
   not running), not unoq.  Do not chase USB3 further on this unit.
   Afterwards unoq was restored from the full eMMC backup (recipe
   below).
+  CORRECTION 2026-12-23: "settled" was too strong.  Arduino's driver prints
+  "Firmware ver" only as a debug message, so its silence proves nothing.
+  The USB-C cable was never checked for SuperSpeed, and every test had the
+  board as a device on a PC.  The owners who report 5 Gbit/s use a hub with
+  the board as host.  What still points at a faulty chip: its flash engine
+  never runs a command and FLASH_LOAD_STA stays 0, also under stock Linux.
+  Its 3.0 V LDO is enabled by AVDD1P8V itself (R3024), so it did have power.
+  Not tried: a cable known to be SuperSpeed, a powered USB 3 hub under stock
+  Linux.  unoq has no USB host mode, so a hub does nothing under it today.
+  Sources: ../resources/usb3-anx7625/2026-12-23.
 
   Recovery recipe (tested 2026-12-19): full eMMC user-area backup =
   `dd if=/dev/rsd0c | nc` to the host (../backup/full-*/
