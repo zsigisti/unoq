@@ -33,6 +33,28 @@ static struct {
 	int64_t		freq, slew;	/* ns per ns, << 32 */
 	int64_t		left;		/* adjtime: still to go, ns */
 } clk;
+/*
+ * The same for programs, at SIGCODE_VA + SIGCODE_TK, read-only to them:
+ * libc computes the clocks from it without a system call, with the very
+ * arithmetic of clk_read() and nsecuptime()
+ * (patches/openbsd/lib/libc/sys/microtime.c, which has this struct too).
+ */
+struct unoq_timekeep {
+	/* where OpenBSD's struct timekeep has these two */
+	uint32_t	version;
+	uint8_t		unused1[72];
+	int		user;		/* 1: the ARM counter */
+	uint8_t		unused2[8];
+	uint32_t	gen;
+	int		shift;
+	uint64_t	mult;
+	int64_t		base, ref, rate;
+} *tk_page;
+_Static_assert(offsetof(struct unoq_timekeep, user) == 76 &&
+    offsetof(struct unoq_timekeep, gen) == 88, "libc has it so");
+extern uint64_t	cnt_mult;
+extern int	cnt_shift;
+
 static struct mutex clk_mtx = MUTEX_INITIALIZER_FLAGS(IPL_HIGH, "clock", 0);
 
 #define NSEC		1000000000LL
@@ -109,6 +131,27 @@ nsecboottime(void)
 	return now - up;
 }
 
+/* clk as programs see it; clk_mtx held */
+static void
+tk_update(void)
+{
+	struct unoq_timekeep *u = tk_page;
+
+	if (u == NULL)
+		return;
+	__atomic_store_n(&u->gen, u->gen + 1, __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	u->shift = cnt_shift;
+	u->mult = cnt_mult;
+	__atomic_store_n(&u->base, clk.base, __ATOMIC_RELAXED);
+	__atomic_store_n(&u->ref, clk.ref, __ATOMIC_RELAXED);
+	__atomic_store_n(&u->rate, clk.rate, __ATOMIC_RELAXED);
+	__atomic_store_n(&u->gen, u->gen + 1, __ATOMIC_RELEASE);
+	/* the counter's numbers are there: programs may start using it */
+	u->version = 0x756e6f71;
+	__atomic_store_n(&u->user, cnt_mult != 0, __ATOMIC_RELEASE);
+}
+
 /* bring clk up to now and work out the rate from here on; clk_mtx held */
 static void
 clk_update(const int64_t *newbase)
@@ -133,6 +176,16 @@ clk_update(const int64_t *newbase)
 	clk.slew = PER_SEC(step);
 	clk.rate = clk.freq + clk.slew;
 	__atomic_store_n(&clk.gen, clk.gen + 1, __ATOMIC_RELEASE);
+	tk_update();
+}
+
+void
+tk_init(void *va)
+{
+	tk_page = va;
+	mtx_enter(&clk_mtx);
+	tk_update();
+	mtx_leave(&clk_mtx);
 }
 
 /* the RTC at boot, settimeofday */
@@ -171,6 +224,7 @@ sys_adjtime(SYSARGS)
 	}
 	mtx_leave(&clk_mtx);
 	if (args[1]) {
+		left -= left % 1000;	/* a few ns over are not -1 us */
 		tv.tv_sec = left / NSEC;
 		tv.tv_usec = (left % NSEC) / 1000;
 		if (tv.tv_usec < 0) {

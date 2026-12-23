@@ -32,6 +32,20 @@ rd(clockid_t c)
 	return t.tv_sec * 1000000000LL + t.tv_nsec;
 }
 
+/* the same from the kernel: clock_gettime() itself makes no system call */
+static int64_t
+krd(clockid_t c)
+{
+	struct timespec t;
+	register long x0 __asm("x0") = c;
+	register void *x1 __asm("x1") = &t;
+	register long x8 __asm("x8") = 87;	/* SYS_clock_gettime */
+
+	__asm volatile("svc 0; dsb nsh; isb" : "+r" (x0) : "r" (x1), "r" (x8) :
+	    "memory", "cc");
+	return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
 /* wall minus uptime, ns; the closest pair out of a few */
 static int64_t
 off(void)
@@ -54,10 +68,11 @@ static void *
 reader(void *arg)
 {
 	int64_t last = 0, now;
+	unsigned n = 0;
 
 	(void)arg;
 	while (!stop) {
-		now = rd(CLOCK_REALTIME);
+		now = n++ & 1 ? krd(CLOCK_REALTIME) : rd(CLOCK_REALTIME);
 		if (now < last)
 			back++;
 		last = now;
@@ -77,6 +92,24 @@ main(void)
 	check(adjtime(&d, NULL) == 0, "adjtime(0)", 0);
 	f = 0;
 	check(adjfreq(&f, NULL) == 0, "adjfreq(0)", 0);
+	{
+		int64_t last = 0, now, t0 = rd(CLOCK_MONOTONIC), k0;
+		int bad = 0;
+
+		for (int i = 0; i < 200000; i++, last = now)
+			if ((now = i & 1 ? krd(CLOCK_MONOTONIC) :
+			    rd(CLOCK_MONOTONIC)) < last)
+				bad++;
+		check(bad == 0, "library and kernel agree, times back", bad);
+		t0 = krd(CLOCK_MONOTONIC);
+		for (int i = 0; i < 100000; i++)
+			rd(CLOCK_MONOTONIC);
+		k0 = krd(CLOCK_MONOTONIC);
+		for (int i = 0; i < 100000; i++)
+			krd(CLOCK_MONOTONIC);
+		printf("TIME clock_gettime %.0f ns, by system call %.0f ns\n",
+		    (k0 - t0) / 1e5, (krd(CLOCK_MONOTONIC) - k0) / 1e5);
+	}
 	a = off(); sleep(2); b = off();
 	check(llabs(b - a) < 20000, "left alone, us off in 2 s", (b - a) / 1e3);
 
@@ -95,8 +128,10 @@ main(void)
 	check(llabs(b - a - 12000000) < 60000, "all of it, ms", (b - a) / 1e6);
 
 	d.tv_sec = -1; d.tv_usec = 1000000 - 12000; a = off();
-	check(adjtime(&d, &o) == 0 && o.tv_sec == 0 && labs(o.tv_usec) < 60,
-	    "nothing left, us", o.tv_usec);
+	/* an update that came late overshoots by a few us, until the next */
+	int r = adjtime(&d, &o);
+	long us = o.tv_sec * 1000000L + o.tv_usec;
+	check(r == 0 && labs(us) < 60, "nothing left, us", us);
 	sleep(4); b = off();
 	check(llabs(b - a + 12000000) < 60000, "backward, ms", (b - a) / 1e6);
 

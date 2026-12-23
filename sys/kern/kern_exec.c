@@ -349,6 +349,7 @@ copyargs(struct proc *p, struct execargs *ea, struct loadinfo *li,
 		AUX_base, li->ldbase, AUX_flags, 0, AUX_entry, li->entry,
 		AUX_sun_uid, p->p_ucred->cr_uid, AUX_sun_ruid, p->p_ucred->cr_ruid,
 		AUX_sun_gid, p->p_ucred->cr_gid, AUX_sun_rgid, p->p_ucred->cr_rgid,
+		AUX_openbsd_timekeep, SIGCODE_VA + SIGCODE_TK,
 		AUX_openbsd_execpath, 0,
 		AUX_null, 0,
 	};

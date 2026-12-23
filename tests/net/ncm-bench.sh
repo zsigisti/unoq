@@ -14,7 +14,8 @@
 set -u
 cd "$(dirname "$0")/../.."
 mb=${1:-100}; bip=${2:-10.0.0.2}; hip=${3:-10.0.0.1}
-con=tools/con.py
+# ssh over the cable; the console mixes kernel messages into the answers
+on() { timeout "$2" tools/arduq -u "$1"; }
 w=$(mktemp -d "${TMPDIR:-/tmp}/ncm-bench.XXXXXX")
 trap 'rm -rf "$w"' EXIT
 
@@ -27,13 +28,13 @@ rate() {	# bytes, nanoseconds -> MiB/s
 }
 
 # host -> board: board listens in the background, host sends
-$con sh "rm -f /tmp/ncm.rx; (nc -l $bip 19200 > /tmp/ncm.rx &) ; sleep 1" 20 \
-    >/dev/null || { echo "FAIL board listener"; exit 1; }
+on "rm -f /tmp/ncm.rx; (nc -l $bip 19200 > /tmp/ncm.rx 2>/dev/null </dev/null &) ; sleep 1" 20 \
+    >/dev/null 2>&1 || { echo "FAIL board listener"; exit 1; }
 t0=$(date +%s%N)
 nc -N -w 30 "$bip" 19200 < "$w/src" || { echo "FAIL host->board nc"; exit 1; }
 t1=$(date +%s%N)
 sleep 1
-got=$($con sh "sha256 -q /tmp/ncm.rx" 120 | tr -d '\r\n')
+got=$(on "sha256 -q /tmp/ncm.rx" 120 | tr -d '\r\n')
 in=$(rate $((mb * 1048576)) $((t1 - t0)))
 [ "$got" = "$want" ] && ih=ok || ih=MISMATCH
 
@@ -52,7 +53,7 @@ print(time.monotonic_ns() - t0)
 ' "$hip" "$w/back" > "$w/ns" &
 lp=$!
 sleep 1
-$con sh "nc -N $hip 19201 < /tmp/ncm.rx; rm -f /tmp/ncm.rx" 600 >/dev/null
+on "nc -N $hip 19201 < /tmp/ncm.rx; rm -f /tmp/ncm.rx" 600 >/dev/null
 wait $lp
 out=$(rate "$(wc -c < "$w/back")" "$(cat "$w/ns")")
 [ "$(sha256sum "$w/back" | cut -d' ' -f1)" = "$want" ] && oh=ok || oh=MISMATCH

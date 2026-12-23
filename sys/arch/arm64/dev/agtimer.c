@@ -12,6 +12,8 @@ int		hz = 1000;		/* as Linux desktop/low-latency kernels */
 int		tick_nsec = 1000000;	/* ns per tick, set from hz */
 volatile uint64_t ticks;
 static uint64_t	freq, interval;
+uint64_t	cnt_mult;		/* counter * mult >> shift = ns */
+int		cnt_shift;
 static int	timer_irq = 27;
 
 void	hardclock(struct trapframe *);
@@ -20,7 +22,7 @@ uint64_t
 nsecuptime(void)
 {
 	uint64_t c = READ_SPECIALREG(cntvct_el0);
-	return (c / freq) * 1000000000ULL + (c % freq) * 1000000000ULL / freq;
+	return (uint64_t)(((unsigned __int128)c * cnt_mult) >> cnt_shift);
 }
 
 void
@@ -164,12 +166,35 @@ agtimer_poll(void)
 	return 1;
 }
 
+/* programs read the counter themselves (kern_time.c, tk_page) */
+static void
+user_counter(void)
+{
+	WRITE_SPECIALREG(cntkctl_el1, READ_SPECIALREG(cntkctl_el1) | 2);
+	isb();
+}
+
 void
 agtimer_init(void)
 {
 	int node = fdt_find_compatible("arm,armv8-timer"), type = IST_LEVEL;
 
 	freq = READ_SPECIALREG(cntfrq_el0);
+	/* 10^9 / freq to as many bits as fit: exact to the ns for centuries */
+	if (freq != 0) {
+		uint64_t q = 1000000000 / freq, r = 1000000000 % freq;
+
+		for (cnt_shift = 0; cnt_shift < 57 && !(q >> 63); cnt_shift++) {
+			q <<= 1;
+			r <<= 1;
+			if (r >= freq) {
+				r -= freq;
+				q++;
+			}
+		}
+		cnt_mult = q;
+	}
+	user_counter();
 	if (node > 0) {
 		/* interrupts: secure-phys, phys, virt, hyp */
 		int irq = fdt_intr_decode(node, 2, &type);
@@ -197,6 +222,7 @@ agtimer_init(void)
 void
 agtimer_init_secondary(void)
 {
+	user_counter();
 	intr_enable_irq(timer_irq);
 	arm_next();
 }
