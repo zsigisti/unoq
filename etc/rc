@@ -9,12 +9,21 @@ for f in /etc/rc.conf /etc/rc.conf.profile /etc/rc.conf.local; do
 done
 yes() { case $1 in [Yy][Ee][Ss]) return 0;; esac; return 1; }
 
-# reboot(8) and halt run "rc shutdown": keep the clock's offset from the
-# PMIC RTC counter (the RTC itself is read-only on this board)
+# Keep the clock: its offset from the PMIC RTC counter (the RTC itself is
+# read-only on this board), and the time, because without power the counter
+# starts again at 0 and the offset is worth nothing.
+clock_save() {
+	[ -c /dev/rtc ] && o=$(cat /dev/rtc) && [ -n "$o" ] || return 0
+	for f in "rtc.offset $o" "clock.last $(date +%s)"; do
+		echo "${f#* }" > /var/db/${f% *}.new &&
+		    mv /var/db/${f% *}.new /var/db/${f% *}
+	done
+}
+
+# reboot(8) and halt run "rc shutdown"
 if [ "$1" = shutdown ]; then
 	[ -x /etc/rc.shutdown ] && . /etc/rc.shutdown
-	[ -c /dev/rtc ] && o=$(cat /dev/rtc) && [ -n "$o" ] &&
-	    echo "$o" > /var/db/rtc.offset
+	clock_save
 	exit 0
 fi
 
@@ -77,10 +86,20 @@ if [ -s /etc/fstab ]; then
 	done
 fi
 
-# wall clock from the RTC counter and the offset saved at shutdown
-# (set it once with date(1); it is kept from then on)
-[ -c /dev/rtc ] && [ -s /var/db/rtc.offset ] &&
-    cat /var/db/rtc.offset > /dev/rtc
+# wall clock from the RTC counter and the saved offset (set it once with
+# date(1); it is kept from then on).  Earlier than the last saved time means
+# the power was gone: go on from that time until ntpd knows better.
+if [ -c /dev/rtc ] && [ -s /var/db/rtc.offset ]; then
+	o=$(cat /var/db/rtc.offset)
+	echo "$o" > /dev/rtc
+	last=$(cat /var/db/clock.last 2>/dev/null)
+	case $last in ''|*[!0-9]*) last=0;; esac
+	now=$(date +%s)
+	if [ $now -lt $last ]; then
+		echo $((o + last - now)) > /dev/rtc
+		echo "rc: the power was gone, the clock goes on from $(date)"
+	fi
+fi
 
 umask 077
 # accounts added after a disk root was installed (an upgrade from
@@ -233,19 +252,20 @@ done
 [ "${ip_forwarding:-0}" != 0 ] && [ -z "$pf_failed" ] && [ -x /sbin/sysctl ] &&
     sysctl -q net.inet.ip.forwarding=$ip_forwarding
 
-# The time from the network.  ntpd sets the clock only in its first seconds,
-# so it waits for a way out; from then on it steers.  The RTC's offset is
-# saved now and then, because the power may go without a shutdown.
+# The time from the network.  ntpd sets the clock only in its first seconds
+# and then just steers, so it waits until its server's name resolves.  A
+# default route is not enough: the fallback one may lead nowhere, and after
+# a power cut the router needs longer than this board.
 clock_start() {
-	until route -n show -inet | grep -q '^default'; do sleep 1; done
-	ntpd
-	while :; do
-		sleep 60
-		[ -c /dev/rtc ] && cat /dev/rtc > /var/db/rtc.new &&
-		    [ -s /var/db/rtc.new ] && mv /var/db/rtc.new /var/db/rtc.offset
-		sleep 3540
+	s=$(sed -n 's/^servers\{0,1\}  *\([^ ]*\).*/\1/p' /etc/ntpd.conf | head -1)
+	until [ -z "$s" ] || ping -q -c 1 -w 1 "$s" 2>/dev/null | grep -q '^PING'
+	do
+		sleep 2
 	done
+	ntpd
 }
+# saved now and then, because the power may go without a shutdown
+[ -c /dev/rtc ] && while sleep 600; do clock_save; done >/dev/null 2>&1 &
 yes "$ntpd" && [ -x /usr/sbin/ntpd ] && [ -f /etc/ntpd.conf ] &&
     clock_start >/dev/null 2>&1 &
 
