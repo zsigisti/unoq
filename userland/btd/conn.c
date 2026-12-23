@@ -4,7 +4,7 @@
  */
 #include <stdlib.h>
 #include <string.h>
-#include "btd.h"
+#include "br.h"
 
 struct conn *conns;
 
@@ -174,8 +174,9 @@ le_update(void)
 		return;
 	}
 	if (scanning != want_scan) {
-		/* active; listens all the time */
-		static const uint8_t par[7] = { 1, 0x60, 0, 0x60, 0, 0, 0 };
+		/* active; 30 of every 100 ms: listening all the time leaves
+		 * the search for classic devices (br.c) without the radio */
+		static const uint8_t par[7] = { 1, 0xa0, 0, 0x30, 0, 0, 0 };
 		uint8_t on[2] = { (uint8_t)want_scan, 0 };
 
 		if (want_scan)
@@ -486,8 +487,10 @@ sent(const uint8_t *p, size_t n)
 		struct conn *c = conn_get(get16(p + 1 + 4 * i));
 		unsigned k = get16(p + 3 + 4 * i);
 
-		if (c == NULL)
+		if (c == NULL) {
+			br_sent(get16(p + 1 + 4 * i) & 0xfff, k);
 			continue;
+		}
 		if (k > c->inflight)
 			k = c->inflight;
 		c->inflight -= k;
@@ -541,6 +544,8 @@ conn_acl(uint16_t h, const uint8_t *p, size_t n)
 {
 	struct conn *c = conn_get(h);
 
+	if (c == NULL)
+		br_acl(h, p, n);
 	if (c == NULL || c->dead)
 		return;
 	if ((h >> 12 & 3) != 1) {		/* a new packet */
@@ -606,6 +611,8 @@ conn_event(uint8_t code, const uint8_t *p, size_t n)
 {
 	struct conn *c;
 
+	if (br_event(code, p, n))
+		return;
 	switch (code) {
 	case 0x05: disconnected(p, n); break;
 	case 0x08: encrypted(p, n, 0); break;

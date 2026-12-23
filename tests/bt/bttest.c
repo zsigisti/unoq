@@ -48,6 +48,10 @@ void ctl_event(const char *f, ...) { (void)f; }
 void ctl_input_event(const char *f, ...)
 { va_list ap; va_start(ap, f); evt(f, ap); va_end(ap); }
 int store_save(void) { return 0; }
+/* the classic half has its own test, brtest.c */
+int br_event(uint8_t c, const uint8_t *p, size_t n) { (void)c; (void)p; (void)n; return 0; }
+void br_acl(uint16_t h, const uint8_t *p, size_t n) { (void)h; (void)p; (void)n; }
+int br_sent(uint16_t h, unsigned k) { (void)h; (void)k; return 0; }
 struct bond *bond_find(uint8_t t, const bdaddr_t *a)
 { struct bond *b;
   for (b = bonds; b && (b->type != t || memcmp(&b->addr, a, 6)); b = b->next) ;

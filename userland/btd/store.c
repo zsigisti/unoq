@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include "btd.h"
+#include "br.h"
 
 struct bond *bonds;
 const char *store_dir = "/var/db/btd";
@@ -88,6 +88,63 @@ bonds_body(FILE *f)
 	}
 }
 
+/* speakers */
+static void
+spk_body(FILE *f)
+{
+	for (struct spk *s = spks; s; s = s->next) {
+		if (!s->have_key)
+			continue;
+		fprintf(f, "%s %u %u", addr_str(&s->addr), s->keytype,
+		    s->keep);
+		hex(f, s->key, 16);
+		fprintf(f, " %s\n", s->name);
+	}
+}
+
+int
+spk_save(void)
+{
+	return replace("speakers", spk_body);
+}
+
+static void
+spk_load(void)
+{
+	char path[256], line[256], a[18], k[33];
+	struct spk **tail = &spks;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "%s/speakers", store_dir);
+	if ((f = fopen(path, "re")) == NULL)
+		return;
+	while (fgets(line, sizeof(line), f)) {
+		struct spk *s = calloc(1, sizeof(*s));
+		unsigned type, keep;
+		int at = 0;
+
+		if (s == NULL)
+			break;
+		if (sscanf(line, "%17s %u %u %32s%n", a, &type, &keep, k,
+		    &at) != 4 || parse_addr(a, &s->addr) < 0 ||
+		    unhex(k, s->key, 16) < 0) {
+			blog("%s: ignoring a damaged line", path);
+			free(s);
+			continue;
+		}
+		s->keytype = (uint8_t)type;
+		s->keep = keep != 0;
+		s->have_key = 1;
+		if (line[at] == ' ')
+			at++;
+		line[strcspn(line, "\n")] = 0;
+		snprintf(s->name, sizeof(s->name), "%.39s", line + at);
+		*tail = s;
+		tail = &s->next;
+	}
+	fclose(f);
+}
+
 int
 store_save(void)
 {
@@ -146,6 +203,7 @@ store_load(void)
 	}
 	if (own_address() < 0)
 		return -1;
+	spk_load();
 	snprintf(path, sizeof(path), "%s/bonds", store_dir);
 	if ((f = fopen(path, "re")) == NULL)
 		return errno == ENOENT ? 0 : -1;

@@ -16,7 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include "btd.h"
+#include "br.h"
 
 static char **args;
 
@@ -105,6 +105,7 @@ main(int argc, char **argv)
 		err(1, "%s", dev);
 	if (qca_start(fw, fast) < 0 || hci_init() < 0)
 		return again();
+	br_init();
 	unsetenv("BTD_TRY");
 	if (ctl_init(sock) < 0)
 		err(1, "%s", sock);
@@ -119,5 +120,6 @@ main(int argc, char **argv)
 		return 1;
 	hci_input();
 	le_update();
+	br_update();
 	loop_run();
 }
