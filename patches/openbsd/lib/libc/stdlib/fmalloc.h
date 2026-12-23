@@ -12,9 +12,15 @@
  *    corrupt it;
  *  - every free finds the slab from the address and checks that it is the
  *    start of a chunk that is in use: double and bogus frees abort;
- *  - chunks are picked at random from a slab, and a freed one comes back
- *    after a random number of allocations.
- * What is not: freed memory is not filled, so a write to it goes unnoticed.
+ *  - where chunks go is random: each batch (some 16) starts anywhere in its
+ *    slab and goes up or down, taking every chunk or every other one, and a
+ *    freed chunk comes back after a random number of allocations.
+ * What is not:
+ *  - each chunk at a place of its own, as OpenBSD has it.  Walking data
+ *    allocated in order then misses the cache every time (Lua: 8% slower);
+ *    this way the CPU's prefetcher follows, but what is next to a chunk is
+ *    easier to guess;
+ *  - freed memory is not filled, so a write to it goes unnoticed.
  *
  * Programs that talk to strangers do without it: they set malloc_options to
  * "q" or "S" (tools/build-userland.sh), and it is off in set-id programs and
@@ -332,6 +338,11 @@ fm_refill(struct fm *f, struct fm_cache *c, u_int class)
 	struct fm_bin *b = &c->bin[class];
 	struct fm_slab *head = &f->lists[class], *s;
 	u_int i, r, want = b->cap / 2 + FM_LOW / 2;
+	u_int pos = fm_rnd(c) << 8 | fm_rnd(c);
+	int step = 1 + (fm_rnd(c) & 1);
+
+	if (fm_rnd(c) & 1)
+		step = -step;
 
 	_MALLOC_LOCK(FM_LOCK_CLASS(class));
 	while (b->n < want) {
@@ -342,10 +353,8 @@ fm_refill(struct fm *f, struct fm_cache *c, u_int class)
 			head->next = head->prev = s;
 		}
 		for (; b->n < want && s->nfree > 0; s->nfree--) {
-			r = fm_rnd(c);
-			if (s->total > 256)
-				r = r << 8 | fm_rnd(c);
-			i = fm_pick(s->bits, s->total, r % s->total);
+			r = (pos % s->total + s->total + step) % s->total;
+			pos = i = fm_pick(s->bits, s->total, r);
 			s->bits[i / 64] &= ~(1ULL << (i % 64));
 			b->e[b->n].p = s->page + i * s->size;
 			b->e[b->n].used = &s->used[i];
