@@ -21,7 +21,7 @@ fi
 # Input goes in once the shell prompt shows up (a fixed delay lost the
 # input whenever boot ran long); QEMU_INPUT_DELAY=<s> forces the old
 # fixed delay, QEMU_BOOT_MAX caps the wait (default 90 s).
-log=$(mktemp /tmp/qemu-run.XXXXXX); trap 'rm -f $log' EXIT
+log=$(mktemp /tmp/qemu-run.XXXXXX); trap 'rm -f $log $log.pid' EXIT
 ( if [ -n "$QEMU_INPUT_DELAY" ]; then sleep "$QEMU_INPUT_DELAY"
   else
 	w=0
@@ -29,7 +29,10 @@ log=$(mktemp /tmp/qemu-run.XXXXXX); trap 'rm -f $log' EXIT
 	do sleep 1; w=$((w + 1)); done
 	sleep 1
   fi
-  cat "$input"; sleep "$secs" ) | timeout "$secs" \
+  cat "$input"
+  # keep the console open until QEMU is gone (it ends when the guest reboots)
+  while kill -0 "$(cat $log.pid)" 2>/dev/null; do sleep 0.5; done ) |
+  sh -c 'echo $$ > "$0"; exec "$@"' $log.pid timeout "$secs" \
   qemu-system-aarch64 -M virt,gic-version=3,acpi=off -cpu cortex-a53 -smp 4 \
   -m 2G -bios /usr/share/edk2/aarch64/QEMU_EFI.fd -nographic -no-reboot \
   -drive format=raw,file=fat:$O/esp,readonly=on -serial mon:stdio \
