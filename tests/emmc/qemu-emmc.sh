@@ -72,6 +72,8 @@ emmcctl -f $D pio >/dev/null
 dd if=$D of=/tmp/b bs=64k count=64 2>/dev/null
 cmp /tmp/a /tmp/b && echo "R1 dma-read-equals-pio"
 emmcctl -f $D dma >/dev/null
+ok=1; for n in 131072 1048576 4194304; do dd if=$D of=/tmp/c bs=$n count=$((4194304 / n)) 2>/dev/null; cmp /tmp/a /tmp/c || ok=0; done; [ $ok = 1 ] && echo "R1 large-raw-reads"
+emmcctl -f $D dma >/dev/null
 dd if=/dev/sd0c of=/tmp/d bs=64k count=64 2>/dev/null
 cmp /tmp/a /tmp/d && echo "R2 block-device-read-equal"
 dd if=/tmp/a of=$D bs=64k seek=256 2>/dev/null
@@ -87,7 +89,7 @@ dd if=/tmp/a of=$D bs=64k seek=1024 2>/dev/null
 emmcctl -f $D stat
 emmcctl -f $D dma || echo "F2 dma-stays-off"
 dmesg | grep -E '^sdhctest'
-echo ALL-DONE
+echo ALL-DONE; reboot
 EOF2
 
 for cfg in "32::" "64:,sd-spec-version=3,capareg=0x157834b4:,verify"; do
@@ -98,6 +100,7 @@ for cfg in "32::" "64:,sd-spec-version=3,capareg=0x157834b4:,verify"; do
 	has $n "ADMA2 $bits-bit" "ADMA2 $bits-bit selected"
 	has $n "DMA self-check passed" "self-check passed"
 	has $n "^R1 dma-read-equals-pio" "DMA read == PIO read (4 MiB raw)"
+	has $n "^R1 large-raw-reads" "the same in pieces of 128 KiB to 4 MiB"
 	has $n "^R2 block-device" "block device (buffer cache) read via DMA"
 	has $n "^W1 dma-write-readback" "DMA writes read back"
 	has $n "dma_errors=0 verified=[1-9]" "DMA writes verified by PIO readback"
@@ -119,7 +122,7 @@ dd if=/dev/rsd0c of=/tmp/a bs=64k count=4 2>/dev/null
 emmcctl -f /dev/rsd0c inject >/dev/null
 dd if=/tmp/a of=/dev/rsd0c bs=64k seek=512 2>/dev/null
 emmcctl -f /dev/rsd0c stat | head -1
-echo ALL-DONE
+echo ALL-DONE; reboot
 EOF2
 mkimg
 boot winj "sdhctest emmc=rw" "" $T/winj.in
@@ -131,7 +134,7 @@ imgcheck winj "$((32 * MB)) $((256 * 1024))"
 cat > $T/ro.in <<'EOF2'
 emmcctl -f /dev/rsd0c stat
 dd if=/dev/rsd0c bs=64k count=64 2>/dev/null | hassh64
-echo ALL-DONE
+echo ALL-DONE; reboot
 EOF2
 mkimg
 want=$(head -c $((4 * MB)) $T/orig.img > $T/h && obj/host/hassh64 -f $T/h | cut -d' ' -f1)

@@ -84,7 +84,31 @@ main(int argc, char **argv)
 		CHECK(0, "DIOCGDINFO (skipped)");
 	}
 
+	/* large transfers take a path of their own: 64 KiB pieces vs one */
+	enum { BIG = 3 * 1024 * 1024 + 70 * 1024 };
+	unsigned char *one = malloc(BIG + 1), *many = malloc(BIG + 1);
+	int same = 1;
+
+	for (int i = 0; i < BIG; i++)
+		many[i + 1] = (unsigned char)(i * 7 + i / 512 + i / 65536);
+	CHECK(pwrite(fd, many + 1, BIG, base) == BIG, "write 3 MiB at once");
+	for (off_t o = 0; o < BIG; o += 32768)
+		if (pread(fd, one + o, BIG - o < 32768 ? BIG - o : 32768,
+		    base + o) <= 0)
+			same = 0;
+	CHECK(same && memcmp(one, many + 1, BIG) == 0, "in small pieces");
+	memset(one, 0, BIG + 1);
+	CHECK(pread(fd, one + 1, BIG, base) == BIG, "read 3 MiB at once");
+	CHECK(memcmp(one + 1, many + 1, BIG) == 0, "the same bytes");
+	if (ioctl(fd, DIOCGDINFO, &dl) == 0) {
+		off_t end = (off_t)DL_GETPSIZE(&dl.d_partitions[RAW_PART]) *
+		    512;
+
+		r = pread(fd, one, BIG, end - 1024 * 1024);
+		CHECK(r == 1024 * 1024, "large read ends at the end");
+	}
+
 	close(fd);
-	printf("%d passed, %d failed\n", pass, fail);
+	printf("rawtest: %d passed, %d failed\n", pass, fail);
 	return fail != 0;
 }

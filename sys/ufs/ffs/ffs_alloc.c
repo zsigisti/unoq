@@ -51,7 +51,9 @@ cg_done(struct ffsmount *ump, struct buf *bp, struct cg *cgp)
 	cgp->cg_ffs2_time = cgp->cg_time = 
 	    nsecrealtime() / 1000000000LL;
 	ump->um_fs->fs_fmod = 1;
-	bdwrite(bp);
+	/* fsck rebuilds the maps from the inodes, but it looks for inodes only
+	 * up to cg_initediblk: ffs_ialloc writes that one for real */
+	bdwrite_lazy(bp);
 }
 
 /* frag-sized "block" helpers on the cg free map */
@@ -497,6 +499,7 @@ ffs_ialloc(struct inode *pip, mode_t mode, ino_t *inop)
 			continue;
 		if ((err = cg_read(ump, cg, &bp, &cgp)) != 0)
 			return err;
+		int newino = 0;
 		uint8_t *used = cg_inosused(cgp);
 		int found = -1;
 		for (uint32_t k = 0; k < (uint32_t)fs->fs_ipg; k++) {
@@ -529,6 +532,7 @@ ffs_ialloc(struct inode *pip, mode_t mode, ino_t *inop)
 			BUF_SET(ibp, B_DONE);
 			bwrite(ibp);
 			cgp->cg_initediblk += INOPB(fs);
+			newino = 1;
 		}
 		setbit(used, found);
 		cgp->cg_irotor = found;
@@ -540,7 +544,11 @@ ffs_ialloc(struct inode *pip, mode_t mode, ino_t *inop)
 			fs->fs_cstotal.cs_ndir++;
 			fs->fs_cs(fs, cg).cs_ndir++;
 		}
-		cg_done(ump, bp, cgp);
+		if (newino) {
+			ump->um_fs->fs_fmod = 1;
+			bdwrite(bp);
+		} else
+			cg_done(ump, bp, cgp);
 		*inop = (ino_t)cg * fs->fs_ipg + found;
 		return 0;
 	}

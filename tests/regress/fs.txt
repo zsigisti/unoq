@@ -8,4 +8,5 @@ for i in 1 2 3; do nameracetest /home & done; wait
 filemaptest /home 100 2>&1 | tail -1
 cd /; sync; umount /home && echo UMOUNTED; fsck_ffs -fn /dev/rvd0c 2>&1 | grep -v '^\*\*'
 dmesg | grep -i -E "witness:|panic|lock order|KASSERT|stall" | grep -v "checking on" | tail -8
+rawtest /dev/rvd0c | grep -E 'FAIL|rawtest:'
 echo ALLDONE; reboot

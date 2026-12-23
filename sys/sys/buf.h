@@ -31,11 +31,12 @@ struct buf {
 	int		 b_inrb;
 	int		 b_mapped;	/* data pages may be in page tables */
 	RB_ENTRY(buf)	 b_dnode;	/* B_DELWRI buffers, same order */
+	size_t		 b_doff, b_dend; /* B_DELWRI: what was changed */
 };
 
 /* neighbouring blocks moved by one disk command, in bytes and buffers */
 #define MAXRUN		(256 * 1024)
-#define MAXRUNBUFS	32
+#define MAXRUNBUFS	64
 
 #define B_BUSY		0x0001
 #define B_DONE		0x0002
@@ -47,6 +48,7 @@ struct buf {
 #define B_WANTED	0x0040
 #define B_ASYNC		0x0080
 #define B_RAW		0x0100		/* uncached transfer (physio) */
+#define B_LAZY		0x0200		/* B_DELWRI, but fsync can do without */
 
 /*
  * b_flags changes from several places at once (the owner of a busy
@@ -56,19 +58,46 @@ struct buf {
 #define BUF_SET(bp, f)	__atomic_or_fetch(&(bp)->b_flags, (f), __ATOMIC_RELEASE)
 #define BUF_CLR(bp, f)	__atomic_and_fetch(&(bp)->b_flags, ~(f), __ATOMIC_RELEASE)
 
+/*
+ * The part of a buffer a driver has to write: of a delayed write only what
+ * was changed, in whole 4 KiB pages (what flash writes at its best).
+ */
+static inline void
+buf_dirty(const struct buf *bp, size_t *off, size_t *len)
+{
+	size_t o = 0, e = bp->b_bcount;
+
+	if ((bp->b_flags & (B_DELWRI | B_READ)) == B_DELWRI &&
+	    bp->b_doff < bp->b_dend) {
+		o = bp->b_doff & ~(size_t)4095;
+		e = (bp->b_dend + 4095) & ~(size_t)4095;
+		if (e > bp->b_bcount)
+			e = bp->b_bcount;
+		if (o >= e)
+			o = 0;
+	}
+	*off = o;
+	*len = e - o;
+}
+
 void		 bufinit(void);
 struct buf	*getblk(dev_t, daddr_t, size_t);
 struct buf	*geteblk(size_t);
 int		 bread(dev_t, daddr_t, size_t, struct buf **);
 int		 bread_more(struct buf *, int);
+void		 bread_ahead(dev_t, daddr_t, size_t, int);
+int		 bstrategy_async(struct buf **, int);
 int		 bwrite(struct buf *);
 void		 bdwrite(struct buf *);
+void		 bdwrite_part(struct buf *, size_t off, size_t len);
+void		 bdwrite_lazy(struct buf *);
 void		 bgrow(struct buf *, size_t);
 void		 bawrite(struct buf *);
 void		 brelse(struct buf *);
 int		 biowait(struct buf *);
 void		 biodone(struct buf *);
 int		 bflush(dev_t);		/* dirty buffers of dev to stable storage */
+int		 bflush_fsync(dev_t);	/* the same without the B_LAZY ones */
 void		 binval(dev_t);		/* forget all buffers of dev */
 void		 bdiscard(dev_t, daddr_t, size_t); /* freed extent */
 void		 bufsync(void);

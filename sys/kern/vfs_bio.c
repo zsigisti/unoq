@@ -127,7 +127,7 @@ bundirty(struct buf *bp)
 {
 	BC_ASSERT();
 	if (bp->b_flags & B_DELWRI) {
-		BUF_CLR(bp, B_DELWRI);
+		BUF_CLR(bp, B_DELWRI | B_LAZY);
 		RB_REMOVE(dirtytree, &dirtyrb, bp);
 		CNT_ADD(ndirty, -1);
 	}
@@ -140,11 +140,12 @@ bundirty(struct buf *bp)
 static int
 bgather(struct buf *bp, struct buf **run)
 {
-	size_t len = bp->b_bcount;
+	size_t len = bp->b_bcount, off, dl, noff, ndl;
 	int n = 1;
 
 	BC_ASSERT();
 	run[0] = bp;
+	buf_dirty(bp, &off, &dl);
 	while (n < MAXRUNBUFS) {
 		struct buf *nb = RB_NEXT(dirtytree, &dirtyrb, bp);
 
@@ -153,6 +154,12 @@ bgather(struct buf *bp, struct buf **run)
 		    (nb->b_flags & (B_BUSY | B_INVAL)) ||
 		    len + nb->b_bcount > MAXRUN)
 			break;
+		/* much unchanged data between the two: a command for each */
+		buf_dirty(nb, &noff, &ndl);
+		if (bp->b_bcount - (off + dl) + noff > 8192)
+			break;
+		off = noff;
+		dl = ndl;
 		TAILQ_REMOVE(&freelist, nb, b_lru);
 		BUF_SET(nb, B_BUSY);
 		len += nb->b_bcount;
@@ -533,8 +540,10 @@ biodone(struct buf *bp)
 	int async = bp->b_flags & B_ASYNC;
 
 	BUF_SET(bp, B_DONE);	/* release: the contents are in place */
-	if (async)
-		brelse(bp);	/* async writes: nobody waits */
+	if (async) {
+		BUF_CLR(bp, B_READ);
+		brelse(bp);	/* read-ahead: nobody waits */
+	}
 	else
 		wakeup(bp);
 }
@@ -593,6 +602,100 @@ bread_more(struct buf *bp, int more)
 }
 
 /*
+ * Requests somebody else hands to the disk, so that the next piece of a
+ * file is on its way while this one is being copied: strategy routines
+ * return only when the data is there.  Runs of B_ASYNC buffers release
+ * themselves, others have a waiter in biowait().
+ */
+#define NRAQ	8
+static struct {
+	struct buf	*run[MAXRUNBUFS];
+	int		 n;
+} raq[NRAQ];
+static u_int		 raq_in, raq_out;	/* counts; [out] is under way */
+static int		 raq_on, raq_waiters;
+static struct mutex	 raq_mtx = MUTEX_INITIALIZER(IPL_BIO);
+
+static void
+readahead_thread(void *arg)
+{
+	mtx_enter(&raq_mtx);
+	raq_on = 1;
+	for (;;) {
+		while (raq_in == raq_out)
+			msleep(&raq_in, &raq_mtx, 0, "readahead", 0);
+		u_int i = raq_out % NRAQ;
+
+		mtx_leave(&raq_mtx);
+		bstrategy_run(raq[i].run, raq[i].n);
+		mtx_enter(&raq_mtx);
+		raq_out++;
+		if (raq_waiters)
+			wakeup(&raq_out);
+	}
+}
+
+/* Returns 0 if there is no room: do it yourself. */
+int
+bstrategy_async(struct buf **run, int n)
+{
+	int ok = 0;
+
+	mtx_enter(&raq_mtx);
+	if (raq_on && raq_in - raq_out < NRAQ && n <= MAXRUNBUFS) {
+		memcpy(raq[raq_in % NRAQ].run, run, n * sizeof(run[0]));
+		raq[raq_in % NRAQ].n = n;
+		raq_in++;
+		wakeup(&raq_in);
+		ok = 1;
+	}
+	mtx_leave(&raq_mtx);
+	return ok;
+}
+
+/* Whatever is queued now has been read. */
+static void
+readahead_drain(void)
+{
+	mtx_enter(&raq_mtx);
+	u_int upto = raq_in;
+
+	while ((int)(upto - raq_out) > 0) {
+		raq_waiters++;
+		msleep(&raq_out, &raq_mtx, 0, "radrain", 0);
+		raq_waiters--;
+	}
+	mtx_leave(&raq_mtx);
+}
+
+/* Start reading n adjacent blocks into the cache; does not wait for them. */
+void
+bread_ahead(dev_t dev, daddr_t blkno, size_t size, int n)
+{
+	struct buf *run[MAXRUNBUFS];
+	int k = 0;
+
+	n = MIN(n, (int)MIN(MAXRUNBUFS, MAXRUN / size));
+	if (!raq_on || raq_in - raq_out >= NRAQ)
+		return;			/* a hint; looked at again below */
+	while (k < n) {
+		struct buf *bp = getblk_new(dev, blkno +
+		    k * (daddr_t)btodb(size), size);
+
+		if (bp == NULL)
+			break;
+		BUF_SET(bp, B_READ | B_ASYNC);
+		run[k++] = bp;
+	}
+	if (k > 0 && !bstrategy_async(run, k))
+		for (int i = 0; i < k; i++) {
+			BUF_CLR(run[i], B_READ);
+			BUF_SET(run[i], B_INVAL);
+			brelse(run[i]);
+		}
+}
+
+/*
  * Write n busy, adjacent buffers and release them.  They stay B_DELWRI
  * until the data is out: see dirtyrb.
  */
@@ -627,6 +730,8 @@ bwrite_run(struct buf **run, int n)
 int
 bwrite(struct buf *bp)
 {
+	bp->b_doff = 0;		/* the caller may have changed any of it */
+	bp->b_dend = bp->b_bcount;
 	return bwrite_run(&bp, 1);
 }
 
@@ -637,18 +742,45 @@ bawrite(struct buf *bp)
 	bwrite(bp);
 }
 
-void
-bdwrite(struct buf *bp)
+static void
+bdirty(struct buf *bp, size_t off, size_t len, int lazy)
 {
 	if (!(bp->b_flags & B_DELWRI)) {
+		bp->b_doff = off;
+		bp->b_dend = off + len;
 		mtx_enter(&bcache_mtx);
-		BUF_SET(bp, B_DELWRI);
+		BUF_SET(bp, B_DELWRI | lazy);
 		RB_INSERT(dirtytree, &dirtyrb, bp);
 		CNT_ADD(ndirty, 1);
 		mtx_leave(&bcache_mtx);
+	} else {
+		bp->b_doff = MIN(bp->b_doff, off);
+		bp->b_dend = MAX(bp->b_dend, off + len);
+		if (!lazy)
+			BUF_CLR(bp, B_LAZY);
 	}
 	BUF_SET(bp, B_DONE);
 	brelse(bp);
+}
+
+void
+bdwrite(struct buf *bp)
+{
+	bdirty(bp, 0, bp->b_bcount, 0);
+}
+
+/* Only len bytes at off differ from what bread() gave (or the last write). */
+void
+bdwrite_part(struct buf *bp, size_t off, size_t len)
+{
+	bdirty(bp, off, len, 0);
+}
+
+/* What fsck works out again anyway: fsync() leaves it for the syncer. */
+void
+bdwrite_lazy(struct buf *bp)
+{
+	bdirty(bp, 0, bp->b_bcount, B_LAZY);
 }
 
 /* Give a busy buffer back (any context: biodone calls it for B_ASYNC). */
@@ -702,8 +834,8 @@ dirty_from(dev_t dev, daddr_t blkno)
  * a busy one is waited for.  Its holder can't be waiting for us: fsync
  * holds the mount lock exclusively, and the others hold no lock.
  */
-int
-bflush(dev_t dev)
+static int
+bflush1(dev_t dev, int lazytoo)
 {
 	struct buf *run[MAXRUNBUFS], *bp;
 	dev_t cdev = dev;
@@ -719,6 +851,10 @@ bflush(dev_t dev)
 		first = 0;
 		cdev = bp->b_dev;
 		cblk = bp->b_blkno;
+		if (!lazytoo && (bp->b_flags & B_LAZY)) {
+			cblk++;
+			continue;
+		}
 		if (bp->b_flags & B_BUSY) {
 			BUF_SET(bp, B_WANTED);
 			msleep(bp, &bcache_mtx, 0, "bflush", 0);
@@ -737,6 +873,18 @@ bflush(dev_t dev)
 	if ((e = bdev_flush(dev)) != 0)
 		err = e;
 	return err;
+}
+
+int
+bflush(dev_t dev)
+{
+	return bflush1(dev, 1);
+}
+
+int
+bflush_fsync(dev_t dev)
+{
+	return bflush1(dev, 0);
 }
 
 /*
@@ -765,6 +913,7 @@ binval(dev_t dev)
 {
 	struct buf *bp, *nbp;
 
+	readahead_drain();
 	mtx_enter(&bcache_mtx);
 	TAILQ_FOREACH_SAFE(bp, &freelist, b_lru, nbp)
 		if (bp->b_dev == dev && !(bp->b_flags & (B_DELWRI | B_INVAL)))
@@ -793,12 +942,13 @@ again:
 		daddr_t bend = bp->b_blkno + (daddr_t)(bp->b_bcount / DEV_BSIZE);
 		if (bend <= blkno || (bp->b_flags & B_INVAL))
 			continue;
-		if ((bp->b_flags & (B_BUSY | B_DELWRI)) ==
-		    (B_BUSY | B_DELWRI)) {
+		if ((bp->b_flags & B_BUSY) &&
+		    (bp->b_flags & (B_DELWRI | B_ASYNC))) {
 			/*
 			 * Being written (the syncer).  Wait: once the block
 			 * is someone else's, that write could land on top
-			 * of the new owner's.
+			 * of the new owner's.  Or being read ahead: it would
+			 * stay in the cache with what the block was.
 			 */
 			BUF_SET(bp, B_WANTED);
 			msleep(bp, &bcache_mtx, 0, "bdisc", 0);
@@ -833,6 +983,7 @@ void
 syncer_start(void)
 {
 	kthread_create(syncer, NULL, "syncer");
+	kthread_create(readahead_thread, NULL, "readahead");
 }
 
 /*

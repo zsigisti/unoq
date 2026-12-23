@@ -128,7 +128,8 @@ ffs_iupdate(struct inode *ip)
 	((struct ufs2_dinode *)bp->b_data)[ino_to_fsbo(fs, ip->i_number)] =
 	    ip->i_din;
 	ip->i_flag &= ~IN_MODIFIED;
-	bdwrite(bp);
+	bdwrite_part(bp, ino_to_fsbo(fs, ip->i_number) *
+	    sizeof(struct ufs2_dinode), sizeof(struct ufs2_dinode));
 	return 0;
 }
 
@@ -249,7 +250,8 @@ bmap_ind(struct inode *ip, daddr_t lbn, int alloc, daddr_t *bnp, int *runp)
 			BUF_SET(nbp, B_DONE);
 			bdwrite(nbp);
 			ent[idx[l]] = nb;
-			bdwrite(bp);
+			bdwrite_part(bp, idx[l] * sizeof(ent[0]),
+			    sizeof(ent[0]));
 		} else {
 			if (runp != NULL && nb != 0 && l == levels - 1)
 				*runp = adjacent(fs, &ent[idx[l]],
@@ -522,6 +524,34 @@ ffs_readahead(struct inode *ip, daddr_t lbn, int adj, size_t want)
 	return n;
 }
 
+/*
+ * The reader is at lbn.  If it goes through the file in order and is half
+ * way through what was read last, start on the next piece now, so the disk
+ * is busy while this one is being used.
+ */
+static void
+ffs_readnext(struct inode *ip, daddr_t lbn, daddr_t last)
+{
+	struct fs *fs = ip->i_fs;
+	daddr_t next = __atomic_load_n(&ip->i_ranext, __ATOMIC_RELAXED), bn;
+	int run = __atomic_load_n(&ip->i_rarun, __ATOMIC_RELAXED), adj;
+
+	if (run < 4 || lbn >= next || next - lbn > (run + 1) / 2 ||
+	    next >= last)
+		return;
+	adj = run = MIN(2 * run, MAXRUN >> fs->fs_bshift);
+	if (ffs_bmap_run(ip, next, &bn, &adj) != 0 || bn == 0)
+		return;
+	adj = MIN(adj, (int)MIN(last - next, (daddr_t)run));
+	/* two readers of one file: one of them does it */
+	int was = (int)next;
+	if (!__atomic_compare_exchange_n(&ip->i_ranext, &was, (int)next + adj,
+	    0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+		return;
+	__atomic_store_n(&ip->i_rarun, run, __ATOMIC_RELAXED);
+	bread_ahead(ip->i_ump->um_dev, fsbtodb(fs, bn), fs->fs_bsize, adj);
+}
+
 int
 ffs_rdwr(struct inode *ip, struct uio *uio, int ioflag)
 {
@@ -572,6 +602,7 @@ ffs_rdwr(struct inode *ip, struct uio *uio, int ioflag)
 					brelse(bp);
 					break;
 				}
+				ffs_readnext(ip, lbn, last);
 				err = uiomove((char *)bp->b_data + off, n, uio);
 				brelse(bp);
 			}
@@ -617,7 +648,7 @@ ffs_rdwr(struct inode *ip, struct uio *uio, int ioflag)
 		if (ioflag & IO_SYNC)
 			bwrite(bp);
 		else
-			bdwrite(bp);
+			bdwrite_part(bp, off, n);
 	}
 	ffs_itimes(ip, 0, 1, 1);
 	if (ioflag & IO_SYNC)
@@ -649,6 +680,8 @@ ffs_getpages(struct vnode *vp, off_t off, int n, paddr_t *pa)
 			err = bread_more(bp, lbn < last ? ffs_readahead(ip, lbn,
 			    (int)MIN((daddr_t)adj, last - lbn) - 1,
 			    o + (size_t)(n - got) * PAGE_SIZE) : 0);
+		if (err == 0)
+			ffs_readnext(ip, lbn, last);
 		for (; err == 0 && got < n && o + (long)PAGE_SIZE <= bs;
 		    o += PAGE_SIZE, off += PAGE_SIZE)
 			pa[got++] = buf_page(bp, o);

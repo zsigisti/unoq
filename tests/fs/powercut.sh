@@ -1,7 +1,7 @@
 #!/bin/bash
 # Pull the plug on a disk-root system again and again while it writes, and
 # see that it always comes back by itself: root and /home read-write, no
-# file lost that nobody was touching.  Kills QEMU, so everything the guest
+# file lost that nobody was touching or that was fsync()ed.  Kills QEMU, so everything the guest
 # wrote before the cut is there in order; what a real eMMC loses from its
 # own cache is not covered.
 #
@@ -51,7 +51,10 @@ chk() { (cd / && find bin sbin usr/bin usr/libexec -type f | sort | xargs md5 -q
 [ -s /root/sum ] || { chk > /root/sum; sync; }
 [ "$(chk)" = "$(cat /root/sum)" ] && s=same || s=CHANGED
 for d in /root /home; do echo x > $d/probe 2>/dev/null && s="$s rw" || s="$s RO"; done
+# files a program fsync()ed before the cut
+for d in /root /home; do fsynctest check $d/fsy | tail -5 > /tmp/k; grep -q '^KEPT' /tmp/k || { cat /tmp/k; s="$s LOST"; }; done
 echo "UP: $s"
+for d in /root /home; do fsynctest write $d/fsy & done
 for w in 1 2 3; do for d in /root /home; do
 (while :; do
 	mkdir -p $d/w$w; i=0

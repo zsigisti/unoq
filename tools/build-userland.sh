@@ -253,6 +253,9 @@ extra_forktest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/forktest tests/mem/forktest.c -lpthread
 }
 # merged disk I/O against sync, delete and truncate (tests/fs)
+extra_fsynctest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/fsynctest tests/fs/fsynctest.c
+}
 extra_storetest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/storetest tests/fs/storetest.c
 }

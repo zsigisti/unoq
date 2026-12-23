@@ -392,45 +392,54 @@ dma_diag(struct sdhc *s)
 		s->diag(s);
 }
 
+struct seg {
+	uint8_t		*va;		/* in the direct map */
+	size_t		 len;
+};
+
 /*
- * One data command by ADMA2 between the card and the bounce buffer
- * region [off, off + nblk * 512).  No card recovery here: callers decide.
+ * One data command by ADMA2 between the card and the n pieces of memory
+ * in sg, each in whole cache lines.  No card recovery here: callers decide.
  */
 static int
-dma_cmd(struct sdhc *s, int cmd, uint32_t arg, size_t off, int nblk,
+dma_segs(struct sdhc *s, int cmd, uint32_t arg, const struct seg *sg, int n,
     int writing)
 {
-	size_t len = (size_t)nblk * 512;
-	uint8_t *va = s->bounce + off;
-	uint64_t pa = s->bounce_pa + off;
+	size_t len = 0;
 	uint16_t tm = TM_DMA_EN | (writing ? 0 : TM_READ);
 	uint8_t hc;
-	int nd = 0, err;
+	int nd = 0, err, nblk;
 
-	if (off + len > BOUNCE_SIZE || nblk == 0)
+	for (int i = 0; i < n; i++)
+		len += sg[i].len;
+	nblk = len / 512;
+	if (nblk == 0 || (len / SEG_MAX + n + 1) * s->desc_sz > PAGE_SIZE)
 		return EINVAL;
 	s->unflushed |= writing;
-	for (size_t o = 0; o < len; o += SEG_MAX) {
-		size_t l = MIN(SEG_MAX, len - o);
-		uint16_t attr = ADMA2_VALID | ADMA2_TRAN;
-		if (o + l == len)
-			attr |= ADMA2_END;
-		desc_put(s, nd++, attr, l, pa + o);
-	}
+	for (int i = 0; i < n; i++)
+		for (size_t o = 0; o < sg[i].len; o += SEG_MAX) {
+			size_t l = MIN(SEG_MAX, sg[i].len - o);
+			uint16_t attr = ADMA2_VALID | ADMA2_TRAN;
+			if (i == n - 1 && o + l == sg[i].len)
+				attr |= ADMA2_END;
+			desc_put(s, nd++, attr, l, DMAP_TO_PHYS(sg[i].va) + o);
+		}
 	desc_put(s, nd, 0, 0, 0);		/* never reached: END above */
 	if (s->inject) {
 		/* test hook: an invalid first descriptor is an ADMA error */
 		s->inject = 0;
-		desc_put(s, 0, ADMA2_TRAN, SEG_MAX, pa);
+		desc_put(s, 0, ADMA2_TRAN, SEG_MAX, DMAP_TO_PHYS(sg[0].va));
 		printf("%s: injecting a DMA error\n", s->name);
 	}
 	/* descriptors and outgoing data to memory; no dirty lines left over
 	 * the incoming buffer that could be evicted onto DMA'd data */
 	dcache_wb_poc((vaddr_t)s->desc, (nd + 1) * s->desc_sz);
-	if (writing)
-		dcache_wb_poc((vaddr_t)va, len);
-	else
-		dcache_wbinv_poc((vaddr_t)va, len);
+	for (int i = 0; i < n; i++) {
+		if (writing)
+			dcache_wb_poc((vaddr_t)sg[i].va, sg[i].len);
+		else
+			dcache_wbinv_poc((vaddr_t)sg[i].va, sg[i].len);
+	}
 
 	hc = rd1(s, SDHC_HOST_CTL) & ~HC_DMA_MASK;
 	wr1(s, SDHC_HOST_CTL, hc | (s->dma64 && !s->v4 ? HC_DMA_ADMA64 :
@@ -453,12 +462,39 @@ dma_cmd(struct sdhc *s, int cmd, uint32_t arg, size_t off, int nblk,
 	/* back to "SDMA" selection: some hosts do PIO badly with ADMA set */
 	wr1(s, SDHC_HOST_CTL, rd1(s, SDHC_HOST_CTL) & ~HC_DMA_MASK);
 	/* drop lines the CPU may have speculatively fetched meanwhile */
-	if (!writing)
-		dcache_inv_poc((vaddr_t)va, len);
+	for (int i = 0; i < n && !writing; i++)
+		dcache_inv_poc((vaddr_t)sg[i].va, sg[i].len);
 	s->st.dma_cmds[writing]++;
 	if (err == 0)
 		s->st.dma_bytes[writing] += len;
 	return err;
+}
+
+/* The same with nblk blocks at off in the bounce buffer. */
+static int
+dma_cmd(struct sdhc *s, int cmd, uint32_t arg, size_t off, int nblk,
+    int writing)
+{
+	struct seg sg = { s->bounce + off, (size_t)nblk * 512 };
+
+	if (off + sg.len > BOUNCE_SIZE)
+		return EINVAL;
+	return dma_segs(s, cmd, arg, &sg, 1, writing);
+}
+
+/*
+ * Can the card reach bp's data itself?  The stream sees physical memory
+ * (see sdhc_msm.c).  A partly covered cache line could hold somebody
+ * else's data, which invalidating would lose.
+ */
+static int
+dma_direct(struct sdhc *s, struct buf *bp)
+{
+	vaddr_t va = (vaddr_t)bp->b_data;
+
+	return va >= DMAP_BASE && va - DMAP_BASE < DMAP_SIZE &&
+	    va % 64 == 0 && bp->b_bcount % 512 == 0 &&
+	    (s->dma64 || DMAP_TO_PHYS(va) + bp->b_bcount <= 1ULL << 32);
 }
 
 static void
@@ -771,9 +807,9 @@ sdhc_ioctl(struct disk *dk, u_long cmd, void *data, int fflag,
 	return ENOTTY;
 }
 /*
- * Adjacent buffers as one command.  Only the plain path is here: without
- * DMA, with writes still being read back, or for a run that does not
- * fit, the buffers go one by one.
+ * Adjacent buffers as one command, straight from or to their memory.  Only
+ * the plain path is here: without DMA, with writes still being read back,
+ * or for a run that does not fit, the buffers go one by one.
  */
 static void
 sdhc_strategyv(struct disk *dk, struct buf **bufs, int n)
@@ -782,26 +818,37 @@ sdhc_strategyv(struct disk *dk, struct buf **bufs, int n)
 	int writing = !(bufs[0]->b_flags & B_READ), err;
 	uint32_t sec = (uint32_t)bufs[0]->b_rawblkno;
 	size_t len = 0;
+	struct seg sg[MAXRUNBUFS];
 
+	if (n > MAXRUNBUFS)
+		goto single;
 	for (int i = 0; i < n; i++) {
-		if (bufs[i]->b_bcount % 512 ||
+		if (!dma_direct(s, bufs[i]) ||
 		    bufs[i]->b_rawblkno != (daddr_t)(sec + len / 512))
 			goto single;
+		sg[i].va = bufs[i]->b_data;
+		sg[i].len = bufs[i]->b_bcount;
 		len += bufs[i]->b_bcount;
 	}
-	if (n == 1 || !s->dma || len > BOUNCE_SIZE ||
+	if (writing) {
+		/* what did not change at either end stays out */
+		size_t off, l;
+
+		buf_dirty(bufs[n - 1], &off, &l);
+		len -= sg[n - 1].len - (off + l);
+		sg[n - 1].len = off + l;
+		buf_dirty(bufs[0], &off, &l);
+		sg[0].va += off;
+		sg[0].len -= off;
+		len -= off;
+		sec += off / 512;
+	}
+	if (!s->dma || len > MAXRUN ||
 	    (writing && (!s->writable || s->verify_left != 0)))
 		goto single;
 
 	s->sleepok = disk_io_can_sleep();
-	if (writing) {
-		size_t o = 0;
-		for (int i = 0; i < n; o += bufs[i++]->b_bcount)
-			memcpy(s->bounce + o, bufs[i]->b_data,
-			    bufs[i]->b_bcount);
-	}
-	err = dma_cmd(s, rw_cmd(writing, len / 512), sec, 0, len / 512,
-	    writing);
+	err = dma_segs(s, rw_cmd(writing, len / 512), sec, sg, n, writing);
 	if (err == 0 && s->iommu_fault && s->iommu_fault(s, 1)) {
 		printf("%s: IOMMU fault during DMA\n", s->name);
 		err = EIO;
@@ -816,14 +863,9 @@ sdhc_strategyv(struct disk *dk, struct buf **bufs, int n)
 		goto single;
 	}
 	s->sleepok = 0;
-	for (size_t i = 0, o = 0; i < (size_t)n; i++) {
-		struct buf *bp = bufs[i];
-
-		if (!writing)
-			memcpy(bp->b_data, s->bounce + o, bp->b_bcount);
-		o += bp->b_bcount;
-		bp->b_resid = 0;
-		biodone(bp);
+	for (int i = 0; i < n; i++) {
+		bufs[i]->b_resid = 0;
+		biodone(bufs[i]);
 	}
 	return;
 single:

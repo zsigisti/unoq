@@ -101,8 +101,10 @@ vioblk_strategy(struct disk *dk, struct buf *bp)
 {
 	struct vioblk *sc = dk->dk_softc;
 	int writing = !(bp->b_flags & B_READ);
-	size_t len = bp->b_bcount;
+	size_t len = bp->b_bcount, off = 0;
 
+	if (writing)
+		buf_dirty(bp, &off, &len);	/* only what changed */
 	if (writing && sc->ro) {
 		bp->b_error = EROFS;
 		BUF_SET(bp, B_ERROR);
@@ -117,10 +119,10 @@ vioblk_strategy(struct disk *dk, struct buf *bp)
 	}
 	sc->req->type = writing ? 1 : 0;
 	sc->req->reserved = 0;
-	sc->req->sector = bp->b_rawblkno;
+	sc->req->sector = bp->b_rawblkno + off / 512;
 	*sc->status = 0xff;
 	if (writing) {
-		memcpy(sc->bounce, bp->b_data, len);
+		memcpy(sc->bounce, (char *)bp->b_data + off, len);
 		dcache_wb_poc((vaddr_t)sc->bounce, len);
 	}
 

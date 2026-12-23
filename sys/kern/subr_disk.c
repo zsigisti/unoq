@@ -84,12 +84,23 @@ disk_busy_exit(struct disk *dk)
 	mtx_leave(&disk_busy_mtx);
 }
 
+/* Requests to the driver: n adjacent buffers, all reads or all writes. */
+static void
+disk_dostrategyv(struct disk *dk, struct buf **bufs, int n)
+{
+	disk_busy_enter(dk);
+	if (dk->dk_strategyv != NULL)
+		dk->dk_strategyv(dk, bufs, n);
+	else
+		for (int i = 0; i < n; i++)
+			dk->dk_strategy(dk, bufs[i]);
+	disk_busy_exit(dk);
+}
+
 static void
 disk_dostrategy(struct disk *dk, struct buf *bp)
 {
-	disk_busy_enter(dk);
-	dk->dk_strategy(dk, bp);
-	disk_busy_exit(dk);
+	disk_dostrategyv(dk, &bp, 1);
 }
 
 /* May a driver sleep here?  (A process context, not an interrupt.) */
@@ -428,8 +439,9 @@ disk_strategy(struct buf *bp)
 		biodone(bp);
 		return;
 	}
-	if (disk_bounds(dk, part, bp))
-		disk_dostrategy(dk, bp);
+	if (!disk_bounds(dk, part, bp))
+		return;
+	disk_dostrategy(dk, bp);
 }
 
 /* Adjacent buffers of one partition, all reads or all writes. */
@@ -439,7 +451,7 @@ disk_strategyv(struct buf **bufs, int n)
 	int part, k = 0;
 	struct disk *dk = disk_lookup(bufs[0]->b_dev, &part);
 
-	if (dk == NULL || dk->dk_strategyv == NULL) {
+	if (dk == NULL) {
 		for (int i = 0; i < n; i++)
 			disk_strategy(bufs[i]);
 		return;
@@ -452,9 +464,7 @@ disk_strategyv(struct buf **bufs, int n)
 		disk_strategy(bufs[i]);
 	if (k == 0)
 		return;
-	disk_busy_enter(dk);
-	dk->dk_strategyv(dk, bufs, k);
-	disk_busy_exit(dk);
+	disk_dostrategyv(dk, bufs, k);
 }
 
 /* What was written so far survives a power cut once this returns 0. */
@@ -581,6 +591,84 @@ disk_size(dev_t dev)
 	return disk_psize(dk, part);
 }
 
+/*
+ * The large part of a raw transfer: 64 KiB buffers, up to four to a
+ * command.  More memory than that in one piece may be hard to find.
+ * Reads have a second command under way while the first is copied out.
+ */
+#define RAWCHUNK	(64 * 1024)
+#define RAWRUN		(MAXRUN / RAWCHUNK)
+
+static void
+raw_setup(struct buf **run, int n, dev_t dev, uint64_t blk, int rw)
+{
+	for (int i = 0; i < n; i++) {
+		struct buf *bp = run[i];
+
+		bp->b_flags = B_BUSY | B_RAW | (rw == UIO_READ ? B_READ : 0);
+		/* the block device: bstrategy_async() finds the driver by it */
+		bp->b_dev = makedev(BDEV_DISK, minor(dev));
+		bp->b_blkno = blk + i * btodb(RAWCHUNK);
+		bp->b_bcount = bp->b_resid = RAWCHUNK;
+		bp->b_error = 0;
+	}
+}
+
+static int
+disk_rawrun(dev_t dev, struct uio *uio, int rw, uint64_t psize)
+{
+	struct buf *run[2][RAWRUN];
+	int nb[2] = { 0, 0 }, n[2] = { 0, 0 }, cur = 0, err = 0, e;
+	uint64_t blk = (uint64_t)(uio->uio_offset / DEV_BSIZE);
+	size_t left = uio->uio_resid;		/* not yet asked for */
+
+	for (;;) {
+		/* reads: ask for the next piece as well; writes: one by one */
+		for (int k = 0; k < (rw == UIO_READ ? 2 : 1); k++) {
+			int w = (cur + k) % 2, m;
+
+			if (n[w] != 0 || err != 0)
+				continue;
+			m = MIN(left / RAWCHUNK, RAWRUN);
+			/* the end of the partition is for the caller */
+			while (m > 0 && blk + m * btodb(RAWCHUNK) > psize)
+				m--;
+			if (m < 2)
+				break;
+			for (; nb[w] < m; nb[w]++)
+				run[w][nb[w]] = geteblk(RAWCHUNK);
+			raw_setup(run[w], m, dev, blk, rw);
+			for (int i = 0; i < m && rw == UIO_WRITE; i++)
+				if ((err = uiomove(run[w][i]->b_data, RAWCHUNK,
+				    uio)) != 0)
+					goto out;
+			n[w] = m;
+			blk += m * btodb(RAWCHUNK);
+			left -= m * RAWCHUNK;
+			if (rw == UIO_WRITE || !bstrategy_async(run[w], m))
+				disk_strategyv(run[w], m);
+		}
+		if (n[cur] == 0)
+			break;
+		for (int i = 0; i < n[cur]; i++)	/* all, always */
+			if ((e = biowait(run[cur][i])) != 0 && err == 0)
+				err = e;
+		if (rw == UIO_WRITE)
+			binval(makedev(BDEV_DISK, minor(dev)));
+		for (int i = 0; i < n[cur] && err == 0 && rw == UIO_READ; i++)
+			err = uiomove(run[cur][i]->b_data, RAWCHUNK, uio);
+		n[cur] = 0;
+		cur = rw == UIO_READ ? !cur : cur;
+	}
+out:
+	for (int w = 0; w < 2; w++)
+		while (nb[w] > 0) {
+			BUF_SET(run[w][--nb[w]], B_INVAL);
+			brelse(run[w][nb[w]]);
+		}
+	return err;
+}
+
 /* Raw access: chunked, uncached transfers straight to the driver. */
 static int
 disk_rawio(dev_t dev, struct uio *uio, int rw)
@@ -596,6 +684,9 @@ disk_rawio(dev_t dev, struct uio *uio, int rw)
 	if ((dk = disk_lookup(dev, &part)) == NULL || part >= MAXPARTITIONS)
 		return ENXIO;
 	psize = disk_psize(dk, part);
+	if ((err = disk_rawrun(dev, uio, rw, psize)) != 0 ||
+	    uio->uio_resid == 0)
+		return err;
 	/* small transfers (swap pages) must not need 64 KiB contiguous */
 	if ((size_t)uio->uio_resid < chunk)
 		chunk = roundup((size_t)uio->uio_resid, DEV_BSIZE);

@@ -16,7 +16,7 @@ for p in $P; do
 	echo "== $p"
 	# the console echoes each command, sometimes before the prompt: keep only
 	# what the tests printed
-	tr -d '\r' < $W/$p.log | grep -a -v ':~#\|BdsDxe\|checking on\|^cmdline:\|echo ["'\'']*\(PASS\|FAIL\)' |
+	tr -d '\r' < $W/$p.log | grep -a -v 'unoq:[^ ]*#\|BdsDxe\|checking on\|^cmdline:\|echo ["'\'']*\(PASS\|FAIL\)' |
 	    grep -a -E '^PASS|FAIL|PASS|passed|failed|panic|KASSERT|witness|lock order|stall|UNREF|INCORRECT|files,|^ALLDONE|not found' |
 	    tee $W/$p.sum | grep -a -v '^PASS '
 	grep -q '^ALLDONE' $W/$p.sum || { echo "BAD $p: did not finish"; rc=1; }
