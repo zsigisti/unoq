@@ -210,6 +210,14 @@ exit1(struct proc *p, int xstat, int flags)
 	else if (flags == EXIT_NORMAL && single_thread_set(p, SINGLE_EXIT))
 		flags = EXIT_THREAD;	/* another thread is exiting or execing */
 
+	/*
+	 * Let go of the address space before we are counted out: from then
+	 * on the last thread may free it, and so may an execve() by another
+	 * thread, long before the main thread wakes up from "thrdeath".
+	 */
+	p->p_vmspace = NULL;
+	cpu_user_detach();
+
 	PROCTREE_LOCK();	/* PPWAIT's wakeup goes to the parent */
 	mtx_enter(&pr->ps_mtx);
 	if (flags == EXIT_NORMAL && !(pr->ps_flags & PS_EXITING)) {
@@ -241,6 +249,7 @@ exit1(struct proc *p, int xstat, int flags)
 		PSFLAG_SET(pr, PS_EXITING);
 		pr->ps_xstat = xstat;
 	}
+	p->p_vmspace = pr->ps_vmspace;	/* today's, not the one we had */
 	mtx_leave(&pr->ps_mtx);
 	process_teardown(p);
 	thread_die(p);

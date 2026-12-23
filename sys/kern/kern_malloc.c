@@ -9,6 +9,14 @@
  * the header holds the site's index so free() can uncharge it.  Bucket
  * pages are never given back to the page allocator, so "carved" is a
  * high-water mark, not a leak.
+ *
+ * Guards: the unused bytes behind an object (up to 8) hold a pattern that
+ * free() checks, so writing past the end panics at the free, with the
+ * place the object came from.  A second free() is told apart from a wild
+ * pointer.  The boot option "mcheck" also fills freed bucket objects and
+ * checks them when they are handed out again (use after free); that costs
+ * time, so it is for testing.  "mcheck=overflow", "=uaf" and "=double"
+ * commit the bug once, to see it caught.
  */
 #include <sys/systm.h>
 #include <sys/malloc.h>
@@ -30,6 +38,12 @@ struct hdr {
 };
 
 struct freeobj { struct freeobj *next; };
+
+#define GUARD		8		/* bytes behind the object, at most */
+#define GUARD_BYTE	0xa5
+#define FREED_BYTE	0xdf
+#define FREED_SIZE	0x6672656564206f62ULL	/* hdr.size of a freed object */
+static int		 mcheck;
 
 static struct freeobj	*bucket[MAXSHIFT + 1];
 static struct spinlock	 mlock;
@@ -117,7 +131,75 @@ order_for(size_t n)
 	return o;
 }
 
+/* the bytes h really has, header included */
+static size_t
+real_size(struct hdr *h)
+{
+	return h->shift >= 0x100 ? (size_t)PAGE_SIZE << (h->shift - 0x100) :
+	    (size_t)1 << h->shift;
+}
+
+static size_t
+guard_len(struct hdr *h)
+{
+	return MIN(GUARD, real_size(h) - HDR - h->size);
+}
+
+static void
+guard_check(struct hdr *h)
+{
+	uint8_t *g = (uint8_t *)(h + 1) + h->size;
+
+	for (size_t i = 0, n = guard_len(h); i < n; i++)
+		if (g[i] != GUARD_BYTE)
+			panic("free: %zu bytes at %p from %#lx: written %zu "
+			    "past the end (%#x)", (size_t)h->size, h + 1,
+			    (unsigned long)sites[h->site < NSITES ?
+			    h->site : 0].ms_ra, i + 1, g[i]);
+}
+
+/* mcheck: a free bucket object still holds what free() put there */
+static void
+freed_check(struct hdr *h, size_t size)
+{
+	uint8_t *b = (uint8_t *)(h + 1);
+
+	for (size_t i = 0; i < size - HDR; i++)
+		if (b[i] != FREED_BYTE)
+			panic("malloc: free %zu-byte object %p was written "
+			    "at %zu (%#x)", size, b, i, b[i]);
+}
+
 static void *malloc_site(size_t, int, uintptr_t);
+
+/* boot option mcheck[=overflow|uaf|double] */
+void
+malloc_debug_init(void)
+{
+	const char *o = cmdline_get("mcheck");
+	volatile uint8_t *p;
+
+	if (o == NULL)
+		return;
+	mcheck = 1;
+	printf("malloc: mcheck on, freed memory is checked\n");
+	if (strcmp(o, "overflow") == 0) {
+		p = malloc(100, M_TEMP, M_WAITOK);
+		p[100] = 1;
+		free((void *)p, M_TEMP, 100);
+	} else if (strcmp(o, "uaf") == 0) {
+		p = malloc(100, M_TEMP, M_WAITOK);
+		free((void *)p, M_TEMP, 100);
+		p[10] = 1;
+		p = malloc(100, M_TEMP, M_WAITOK);
+	} else if (strcmp(o, "double") == 0) {
+		p = malloc(100, M_TEMP, M_WAITOK);
+		free((void *)p, M_TEMP, 100);
+		free((void *)p, M_TEMP, 100);
+	} else
+		return;
+	printf("malloc: mcheck=%s was NOT caught\n", o);
+}
 
 void *
 malloc(size_t size, int type, int flags)
@@ -158,6 +240,7 @@ malloc_site(size_t size, int flags, uintptr_t ra)
 			for (size_t o = 0; o < PAGE_SIZE; o += 1U << s) {
 				struct freeobj *f = (struct freeobj *)(pg + o);
 				f->next = bucket[s];
+				((struct hdr *)f)->size = 0;
 				bucket[s] = f;
 				nfreeobj[s]++;
 			}
@@ -170,6 +253,8 @@ malloc_site(size_t size, int flags, uintptr_t ra)
 		h->shift = (uint16_t)s;
 		site_charge(h, ra, 1U << s);
 		spin_unlock(&mlock);
+		if (mcheck && h->size == FREED_SIZE)
+			freed_check(h, 1U << s);
 	} else {
 		int o = order_for(need);
 		paddr_t pa = kmem_pages(o, flags);
@@ -188,6 +273,7 @@ malloc_site(size_t size, int flags, uintptr_t ra)
 	}
 	h->magic = MAGIC;
 	h->size = size;
+	memset((char *)(h + 1) + size, GUARD_BYTE, guard_len(h));
 	if (flags & M_ZERO)
 		memset(h + 1, 0, size);
 	return h + 1;
@@ -214,7 +300,9 @@ free(void *p, int type, size_t size)
 		return;
 	h = (struct hdr *)p - 1;
 	if (h->magic != MAGIC)
-		panic("free: bad pointer %p", p);
+		panic(h->size == FREED_SIZE ? "free: %p is free already" :
+		    "free: bad pointer %p", p);
+	guard_check(h);
 	h->magic = 0;
 	if (h->shift >= 0x100) {
 		int o = h->shift - 0x100;
@@ -229,6 +317,9 @@ free(void *p, int type, size_t size)
 	}
 	spin_lock(&mlock);
 	int s = h->shift;
+	h->size = FREED_SIZE;
+	if (mcheck)
+		memset(h + 1, FREED_BYTE, (1U << s) - HDR);
 	inuse -= 1U << s;
 	site_uncharge(h, 1U << s);
 	struct freeobj *f = (struct freeobj *)h;

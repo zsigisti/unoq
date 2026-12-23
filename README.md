@@ -28,7 +28,7 @@ tools/qemu-run.sh 40 input.txt # boot it in QEMU and type input.txt into the she
 - **Networking:** OpenBSD's TCP/IP stack, with optional pf and WireGuard.
 - **Testable without hardware:** almost everything boots in QEMU, and the tests check
   themselves (`PASS` / `FAIL` lines, sha256 on every transfer).
-- **Hosts an MCU platform:** [`duo`](https://github.com/zsigisti/duo-gadgets) builds and flashes apps for the board's STM32U585
+- **Hosts an MCU platform:** `duo` builds and flashes apps for the board's STM32U585
   from the CPU side, through this kernel's `gpio(4)` extension.
 
 This is a hobby kernel for one board. It is **not** a general-purpose OS (see
@@ -152,6 +152,7 @@ Makefiles run through a small bmake shim, against a sysroot generated from the v
 |---|---|
 | `selftest` boot option | kernel locks, timeouts, tasks, pools |
 | `tests/regress/run.sh` | memory, file system and IPC tests, three QEMU machines at once |
+| `tests/fs/powercut.sh` | the machine killed while it writes, again and again: it must come back by itself, nothing lost |
 | `tools/realapps/` | real programs, timed on unoq and on Linux, outputs checked |
 | `tests/net/qemu-net-test.sh` | ping, UDP and TCP both ways, 100 MiB checked by sha256 |
 | `tests/net/ncm-bench.sh` | board USB throughput, sha256 checked |

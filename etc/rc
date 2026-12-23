@@ -57,29 +57,41 @@ PATH=$PATH:/usr/local/bin
 set -- $(mount | grep ' on / ')
 case "$*" in
 *ffs*read-only*)
-	rootdev=$1
-	echo "rc: root $rootdev was not clean, checking"
-	if fsck_ffs -y "${rootdev%/*}/r${rootdev##*/}"; then
-		echo "rc: repaired, rebooting"
-		reboot
+	raw=${1%/*}/r${1##*/}
+	# clean says -p without checking; so does the last look, because only
+	# a repair that is on the disk is worth a reboot (no reboot loop)
+	is_clean() { fsck_ffs -p $raw 2>&1 | grep -q 'is clean'; }
+	if is_clean; then
+		echo "rc: root is read-only"
+	else
+		echo "rc: root $1 was not clean, checking"
+		for try in 1 2 3; do
+			fsck_ffs -y $raw
+			is_clean && echo "rc: repaired, rebooting" && reboot
+		done
+		echo "rc: root can't be repaired; continuing read-only"
 	fi
-	echo "rc: fsck failed; continuing read-only"
 	;;
 esac
 # The other file systems in /etc/fstab: repair unclean ones, then mount.
 # The root is already mounted read-write (checked above): fsck must never
 # touch it behind the kernel's back, and it can't be mounted twice.
 if [ -s /etc/fstab ]; then
-	check= auto=
+	check= auto= devs=
 	while read -r dev mnt type opts freq pass; do
 		case $dev in ""|\#*) continue;; esac
 		[ "$mnt" = / ] && continue
-		[ "${pass:-0}" -gt 0 ] && check="$check $mnt"
+		[ "${pass:-0}" -gt 0 ] &&
+		    check="$check $mnt" devs="$devs ${dev%/*}/r${dev##*/}"
 		case ",$opts," in *,noauto,*) ;; *) auto="$auto $mnt";; esac
 	done < /etc/fstab
 	if [ -n "$check" ]; then
-		fsck -p $check ||
-		    echo "rc: fsck -p failed, check the file systems by hand"
+		# -p stops at damage it can't repair without losing something.
+		# Nobody is there to answer, and an unclean one mounts read-only.
+		fsck -p $check || for d in $devs; do
+			echo "rc: fsck -p failed, repairing $d"
+			fsck_ffs -y $d || echo "rc: $d is still damaged"
+		done
 	fi
 	for m in $auto; do
 		mount $m || echo "rc: $m did not mount"

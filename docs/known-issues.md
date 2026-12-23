@@ -292,6 +292,15 @@ first within each section.
   for a better access point. Channels are the European ones, fixed in
   `sys/dev/qcom/qcwcn_if.c`.
 
+- The board reset itself once during an upgrade (2026-12-23, kernel of
+  a0e0b05), while about 80 MB went to the ESP; it repaired its root and came
+  back on the known-good kernel.  No message was kept.  Not reproduced: six
+  rounds of the same load on the next kernel, which also has the execve()
+  fix below, were clean.  Whether that was the cause is not known.
+- Fixed 2026-12-23: execve() from a thread that is not the main one freed the
+  address space the main thread still pointed to; when the process ended a
+  CPU could load the freed page table and panic (thrtest, 1 run in 4-10).
+
 ## Build
 - Userland build prints ~8 warnings (libcurses fallback.c pointer-sign,
   missing outline_atomic `.S` files in compiler_rt); harmless so far.

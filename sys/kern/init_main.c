@@ -312,6 +312,10 @@ main(void)
 	cdev_init();
 	disk_init();
 	sched_init();
+	{
+		void malloc_debug_init(void);
+		malloc_debug_init();	/* boot option mcheck */
+	}
 	witness_init();		/* boot option witness[=panic|selftest] */
 	witness_selftest();
 	/* pid 1; it waits for root_ready before touching the file system */

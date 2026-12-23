@@ -252,6 +252,8 @@ hardclock(struct trapframe *tf)
 		stall_tick(TRAPF_USERMODE(tf));
 	}
 	if (cpu_number() == 0) {
+		void sched_loadtick(void);
+		sched_loadtick();
 		rnd_tick();
 		dwc3_tick();
 		qcgeni_tick();

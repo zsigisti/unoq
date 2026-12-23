@@ -513,6 +513,27 @@ sched_userret(struct proc *p)
 }
 
 /*
+ * The load is sampled on every tick, by CPU 0, before the tick wakes
+ * anybody.  Looking once a second from schedcpu's own thread counted all
+ * the threads that a timeout had woken in the same tick for a few
+ * microseconds: a poll() per idle daemon, a load of 8 on an idle board.
+ */
+static volatile uint32_t load_sum, load_ticks;
+
+void
+sched_loadtick(void)
+{
+	uint32_t n = nrunq;
+
+	for (int i = 0; i < ncpus; i++)
+		if ((cpu_info[i].ci_flags & CPUF_RUNNING) &&
+		    cpu_info[i].ci_curproc != cpu_info[i].ci_idleproc)
+			n++;
+	__atomic_fetch_add(&load_sum, n, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&load_ticks, 1, __ATOMIC_RELAXED);
+}
+
+/*
  * Once a second: the load average and every thread's %cpu.  A thread so
  * it can sleep between passes.
  */
@@ -526,19 +547,13 @@ schedcpu_once(void)
 {
 	extern struct proclist allthreads;
 	struct proc *p;
-	uint32_t nrun;
+	uint32_t sum = __atomic_exchange_n(&load_sum, 0, __ATOMIC_RELAXED);
+	uint32_t n = __atomic_exchange_n(&load_ticks, 0, __ATOMIC_RELAXED);
+	uint64_t load = n ? (uint64_t)sum * FSCALE / n : 0;
 
-	spin_lock(&sched_lock);
-	nrun = nrunq;
-	for (int i = 0; i < ncpus; i++)
-		if ((cpu_info[i].ci_flags & CPUF_RUNNING) &&
-		    cpu_info[i].ci_curproc != cpu_info[i].ci_idleproc)
-			nrun++;
-	spin_unlock(&sched_lock);
-	nrun--;				/* not ourselves */
 	for (int i = 0; i < 3; i++)
-		sched_loadavg[i] = (cexp[i] * sched_loadavg[i] +
-		    nrun * FSCALE * (FSCALE - cexp[i])) >> FSHIFT;
+		sched_loadavg[i] = (cexp[i] * (uint64_t)sched_loadavg[i] +
+		    load * (FSCALE - cexp[i])) >> FSHIFT;
 
 	PROCTREE_LOCK();	/* allthreads */
 	LIST_FOREACH(p, &allthreads, p_list) {
