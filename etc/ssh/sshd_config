@@ -1,0 +1,8 @@
+# sshd_config(5) of unoq.  Keys only: nobody can guess a password here.
+# tools/ssh-key.sh puts the PC's public key into /root/.ssh/authorized_keys;
+# rc starts sshd only once that file exists.
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthorizedKeysFile .ssh/authorized_keys
+Subsystem sftp /usr/libexec/sftp-server
