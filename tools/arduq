@@ -1,10 +1,27 @@
 #!/usr/bin/env python3
-"""arduq: interactive shell on the UNO Q's USB console.
+"""arduq: get onto the UNO Q, over whatever way works.
 
-Ctrl-D leaves (it is not sent to the board).  If the board reboots, arduq
-waits for the console to come back and carries on.
+  arduq                  a shell on the board
+  arduq CMD [ARG ...]    run a command there; its exit status is arduq's
+  arduq put FILE [PATH]  copy a file to the board (default /root/)
+  arduq get PATH [FILE]  copy a file from the board (default .)
+  arduq status           which ways work, and how the board is doing
+  arduq host NAME        the board's address on the network (once per PC)
+
+It takes the first that answers: ssh over the USB cable, ssh over the
+network, the USB console.  To choose: -u (ssh, cable), -w (ssh, network),
+-c (console).  "arduq -- put" runs a command named like one of the above.
+
+On the console Ctrl-D leaves (it is not sent to the board), and arduq waits
+for the board when it reboots.  In ssh, exit or Ctrl-D ends the shell.
 """
-import glob, os, select, shutil, sys, termios, time, tty
+import glob, os, select, shutil, socket, subprocess, sys, termios, time, tty
+
+HOSTFILE = os.path.join(os.environ.get('XDG_CONFIG_HOME') or
+                        os.path.expanduser('~/.config'), 'arduq', 'host')
+# The cable's Ethernet has fixed addresses (sys/dev/usb), so the board's IPv6
+# link-local one is known without DHCP.
+PC_MAC, BOARD_LL = '02:00:00:55:4e:01', 'fe80::ff:fe55:4e02'
 
 PATTERN = '/dev/serial/by-id/usb-unoq_*-if00'	# by USB id, never by ttyACM order
 EXIT = b'\x04'
@@ -38,7 +55,7 @@ def setup(fd):
     os.write(fd, b'\x15stty rows %d columns %d; set -o emacs\r' % (rows, cols))
 
 
-def main():
+def console():
     fd = find_dev(wait=False)
     if fd is None:
         sys.exit('arduq: no UNO Q console (%s); is the board plugged in and booted?' % PATTERN)
@@ -84,5 +101,140 @@ def main():
         print('\n[arduq: disconnected]')
 
 
+def cable():
+    """The board's address on the USB cable, or None."""
+    for f in glob.glob('/sys/class/net/*/address'):
+        try:
+            if open(f).read().strip() == PC_MAC:
+                return '%s%%%s' % (BOARD_LL, f.split('/')[4])
+        except OSError:
+            pass
+
+
+def network():
+    """The board's address on the network, or None."""
+    if os.environ.get('ARDUQ_HOST'):
+        return os.environ['ARDUQ_HOST']
+    try:
+        return open(HOSTFILE).read().strip() or None
+    except FileNotFoundError:
+        return None
+
+
+def answers(host, timeout=2):
+    """Does an ssh server talk there?"""
+    try:
+        with socket.create_connection((host, 22), timeout) as c:
+            c.settimeout(timeout)
+            return c.recv(4) == b'SSH-'
+    except OSError:
+        return False
+
+
+def ssh_opts(host):
+    # one name for the host key, whichever address is used
+    return ['-o', 'HostName=' + host.replace('%', '%%'), '-o', 'HostKeyAlias=unoq',
+            '-o', 'User=root', '-o', 'ConnectTimeout=5',
+            '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3']
+
+
+def con(*args):
+    """tools/con.py: commands and files over the console."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    return subprocess.call([sys.executable, os.path.join(here, 'con.py'), *args])
+
+
+def has_console():
+    return bool(glob.glob(PATTERN))
+
+
+def pick(way):
+    """(way, address) of the first way that works."""
+    for w, addr in (('u', cable), ('w', network)):
+        if way in (None, w):
+            host = addr()
+            if host and answers(host):
+                return w, host
+    if way in (None, 'c') and has_console():
+        return 'c', None
+    why = {'u': 'no ssh over the USB cable',
+           'w': 'no ssh at %s' % (network() or 'any address; set it with "arduq host NAME"'),
+           'c': 'no USB console'}
+    # while the cable is in, the board may answer this PC through it
+    hint = ('Over the cable it works: leave out -w.' if way == 'w' and cable()
+            else 'After power-on the board needs about a minute.')
+    sys.exit('arduq: %s. %s' % (why[way] if way else ', '.join(why.values()), hint))
+
+
+def status():
+    c, n = cable(), network()
+    ok = {'u': bool(c and answers(c)), 'w': bool(n and answers(n)), 'c': has_console()}
+    print('ssh, USB cable   %s' % ('yes' if ok['u'] else 'no'))
+    print('ssh, network     %s (%s)' % ('yes' if ok['w'] else 'no', n or 'no address set'))
+    print('USB console      %s' % ('yes' if ok['c'] else 'no'))
+    cmd = ('uname -sr; date; uptime; for i in wcn0 ecm0; do ifconfig $i 2>/dev/null |'
+           ' sed -n "s/^.*inet \\([0-9.]*\\).*/$i \\1/p"; done; df -h / /home')
+    if ok['u'] or ok['w']:
+        print(flush=True)
+        return subprocess.call(['ssh', *ssh_opts(c if ok['u'] else n), 'unoq', cmd])
+    if ok['c']:
+        print(flush=True)
+        return con('sh', cmd)
+    return 1
+
+
+def main():
+    a, way = sys.argv[1:], None
+    while a and a[0] in ('-u', '-w', '-c'):
+        way = a.pop(0)[1]
+    if a and a[0] in ('-h', '--help', 'help'):
+        print(__doc__.strip())
+        return 0
+    word = a[0] if a else ''
+    if word == '--':
+        a, word = a[1:], ''
+    elif word.startswith('-'):
+        sys.exit('arduq: unknown option %s, see arduq -h' % word)
+    if word == 'status':
+        return status()
+    if word == 'host':
+        if len(a) == 2 and not a[1].startswith('-'):
+            os.makedirs(os.path.dirname(HOSTFILE), exist_ok=True)
+            with open(HOSTFILE, 'w') as f:
+                f.write(a[1] + '\n')
+        print(network() or 'no address set')
+        return 0
+    if word in ('put', 'get'):
+        if len(a) not in (2, 3):
+            sys.exit('usage: arduq put FILE [PATH] | arduq get PATH [FILE]')
+        src, dst = a[1], a[2] if len(a) == 3 else '/root/' if word == 'put' else '.'
+        if word == 'put' and not os.path.isfile(src):
+            sys.exit('arduq: %s is not a file' % src)
+        w, host = pick(way)
+        if w != 'c':
+            # absolute, so that a colon in the name isn't taken for a host
+            here = os.path.abspath(src if word == 'put' else dst)
+            there = 'unoq:' + (dst if word == 'put' else src)
+            pair = [here, there] if word == 'put' else [there, here]
+            return subprocess.call(['scp', '-p', *ssh_opts(host), '--', *pair])
+        # con.py wants file names on both sides
+        if word == 'put' and dst.endswith('/'):
+            dst += os.path.basename(src)
+        if word == 'get' and os.path.isdir(dst):
+            dst = os.path.join(dst, os.path.basename(src))
+        return con(word, src, dst)
+    w, host = pick(way)
+    if w != 'c':
+        # like ssh: the words go to the board's shell as one line
+        return subprocess.call(['ssh', *ssh_opts(host), *(['-t'] if a and sys.stdin.isatty()
+                                and sys.stdout.isatty() else []), 'unoq', *a])
+    if a:
+        return con('sh', ' '.join(a), '3600')
+    return console()
+
+
 if __name__ == '__main__':
-    main()
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
