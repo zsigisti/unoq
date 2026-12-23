@@ -151,7 +151,7 @@ netif() {
 			v6_ifs="$v6_ifs $if" ;;
 		!*)	eval "${line#!}" ;;
 		*)	eval "ifconfig $if $line" ||
-			    echo "rc: hostname.$if: '${line%% wgkey*}' failed" ;;
+			    echo "rc: hostname.$if: '${line%% w[gp]*key *}' failed" ;;
 		esac
 	done < $f
 	ifconfig $if up
@@ -195,11 +195,36 @@ if [ -n "$dhcp_ifs" ]; then
 		[ -n "$fb" ] && net_fallback $i $fb
 	done
 fi
+# Wi-Fi: modemd(8) starts the firmware, some seconds later there is a wcn0
+wifi_start() {
+	mkdir -p /var/db/modem
+	modemd >/dev/null 2>/var/log/modemd &
+	n=0
+	until ifconfig wcn0 >/dev/null 2>&1; do
+		[ $n -ge 60 ] && echo "rc: no wcn0, see /var/log/modemd" && return
+		sleep 0.5
+		n=$((n + 1))
+	done
+	dhcp_ifs= v6_ifs=
+	netif wcn0
+	[ -n "$dhcp_ifs" ] && ifconfig wcn0 inet autoconf
+	[ -n "$v6_ifs" ] && ifconfig wcn0 inet6 autoconf
+}
+if yes "$wifi" && [ -x /usr/sbin/modemd ] && [ -c /dev/mpss ] &&
+    [ -f /etc/firmware/wlan/modem.mbn ] && [ -f /etc/hostname.wcn0 ]; then
+	# it asks for a lease later, maybe as the only one
+	if [ -z "$dhcp_ifs" ]; then
+		mkdir -p /var/db/dhcpleased /var/empty
+		[ -x /sbin/resolvd ] && resolvd
+		[ -x /sbin/dhcpleased ] && dhcpleased
+	fi
+	wifi_start &
+fi
 # the rest (tunnels and other virtual interfaces) once the uplink is up
 for f in /etc/hostname.*; do
 	[ -f "$f" ] || continue
 	i=${f#/etc/hostname.}
-	case " $net_ifs " in *" $i "*) continue;; esac
+	case " $net_ifs wcn0 " in *" $i "*) continue;; esac
 	[ -n "$pf_failed" ] && continue
 	netif $i
 done

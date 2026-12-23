@@ -54,8 +54,17 @@ first within each section.
   About 30 ms per command, 33 kB/s to a Linux laptop; 10 of 10 reconnects.
   Tested over the radio against BlueZ only (as keyboard: tests/bt/blekbd.py,
   and as terminal), not yet with a phone or a bought keyboard. Limits: pairing
-  with a passkey and the pre-4.2 method are only tested on the host; no
-  classic Bluetooth and no audio yet; keys are only reported (`btctl input`).
+  with a passkey and the pre-4.2 method are only tested on the host; keys
+  are only reported (`btctl input`).
+- Bluetooth sound (2026-12-23): `btctl pair NAME` for a speaker, then
+  `btctl play < file` (44.1 kHz, stereo, 16 bit, no header). A2DP with SBC;
+  paired speakers are called every 15 s while away, or call us. Measured
+  against a Linux PC as the speaker (tests/bt/sink.py): 10 s, 0 packets
+  lost, 65 dB. Limits: not yet tested with a bought speaker, no
+  /dev/audio0, no volume control, one speaker at a time, no PIN pairing,
+  and a speaker must send its name in the inquiry answer (or pair by
+  address). Searching: LE scanning all the time starves the search for
+  classic devices, so it gets 30 of every 100 ms.
 - Bluetooth's 2 Mbit/s radio mode does not work on this board: links died
   within a second or crawled at 0.7 kB/s with nearly every long packet
   repeated. btd tells the chip to stay at 1 Mbit/s. Cause not found.
@@ -261,6 +270,13 @@ first within each section.
 - The hang detector reports "in the kernel without switching for 5 s" when one
   process flushes a file of several hundred MB in QEMU with the other CPUs
   idle. The flush finishes and nothing else waits for it.
+- Wi-Fi (`wcn0`): if the modem processor or its Wi-Fi firmware crashes, only
+  a reboot brings it back (`cat /dev/mpss` says "crashed"). A second
+  `modemd` cannot start either.
+- Wi-Fi uses one antenna and up to 80 MHz on 5 GHz, 20 MHz on 2.4 GHz.
+  Station mode only: no access point, no monitor mode, no background scan
+  for a better access point. Channels are the European ones, fixed in
+  `sys/dev/qcom/qcwcn_if.c`.
 
 ## Build
 - Userland build prints ~8 warnings (libcurses fallback.c pointer-sign,
