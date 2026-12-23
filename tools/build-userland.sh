@@ -93,7 +93,28 @@ extra_modemd() {
 		echo "no $f on this host (linux-firmware, on Arch linux-firmware-qcom; or set FIRMWARE): Wi-Fi needs it on the board" >&2
 	done
 	chmod 644 $R/etc/firmware/wlan/* 2>/dev/null
+	install -m 755 etc/wifiwatch.sh $R/usr/sbin/wifiwatch
 	return 0
+}
+extra_clocktest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/clocktest tests/time/clocktest.c -lpthread
+}
+# the clock: ntpd, and the CA certificates its constraints check
+extra_ntpd() {
+	$B prog usr.sbin/ntpd --out $R/usr/sbin/ntpd >/dev/null 2>&1 || return 1
+	ln -sf ntpd $R/usr/sbin/ntpctl
+	cp etc/ntpd.conf $R/etc/
+	mkdir -p $R/etc/ssl && cp etc/cert.pem $R/etc/ssl/
+}
+# OpenSSH: server and client
+extra_ssh() {
+	mkdir -p $R/usr/libexec $R/etc/ssh
+	for f in bin/ssh bin/scp bin/ssh-keygen sbin/sshd libexec/sshd-session \
+	    libexec/sshd-auth libexec/sftp-server; do
+		$B prog usr.bin/ssh/${f#*/} --out $R/usr/$f >/dev/null 2>&1 || return 1
+		llvm-strip $R/usr/$f
+	done
+	cp etc/ssh/sshd_config $R/etc/ssh/
 }
 # kernel leak soak (tests/leak, run by tests/leak/qemu-leak.sh)
 extra_leaksoak() {

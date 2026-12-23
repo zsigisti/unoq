@@ -59,8 +59,9 @@ upgrade() {
 	: > /tmp/try; mcopy -o -i $ESPDEV /tmp/try ::/EFI/unoq/try" 600
 	echo "board: trying $id"
 	con_reboot
-	now=$($CON sh 'uname -v' | tr -d '\r\n')
-	if [ "$now" != "$id" ]; then
+	# drivers still print to the console while it answers
+	now=$($CON sh 'uname -v' | tr -d '\r')
+	if ! printf '%s\n' "$now" | grep -qxF "$id"; then
 		echo "board: came back with '$now', not $id: known-good kept" >&2
 		return 1
 	fi

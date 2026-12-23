@@ -86,7 +86,8 @@ umask 077
 # accounts added after a disk root was installed (an upgrade from
 # base.tgz keeps the local master.passwd and group)
 for u in '_tcpdump:76:tcpdump privsep' '_dhcp:77:DHCP programs' \
-    '_slaacd:115:SLAAC daemon'; do
+    '_slaacd:115:SLAAC daemon' '_ntp:83:NTP Daemon' \
+    'sshd:27:sshd privsep'; do
 	n=${u%%:*}; id=${u#*:}; gecos=${id#*:}; id=${id%%:*}
 	grep -q "^$n:" /etc/master.passwd || echo \
 	    "$n:*:$id:$id::0:0:$gecos:/var/empty:/sbin/nologin" >> /etc/master.passwd
@@ -209,6 +210,7 @@ wifi_start() {
 	netif wcn0
 	[ -n "$dhcp_ifs" ] && ifconfig wcn0 inet autoconf
 	[ -n "$v6_ifs" ] && ifconfig wcn0 inet6 autoconf
+	yes "$wifi_reboot" && [ -x /usr/sbin/wifiwatch ] && exec wifiwatch
 }
 if yes "$wifi" && [ -x /usr/sbin/modemd ] && [ -c /dev/mpss ] &&
     [ -f /etc/firmware/wlan/modem.mbn ] && [ -f /etc/hostname.wcn0 ]; then
@@ -230,6 +232,29 @@ for f in /etc/hostname.*; do
 done
 [ "${ip_forwarding:-0}" != 0 ] && [ -z "$pf_failed" ] && [ -x /sbin/sysctl ] &&
     sysctl -q net.inet.ip.forwarding=$ip_forwarding
+
+# The time from the network.  ntpd sets the clock only in its first seconds,
+# so it waits for a way out; from then on it steers.  The RTC's offset is
+# saved now and then, because the power may go without a shutdown.
+clock_start() {
+	until route -n show -inet | grep -q '^default'; do sleep 1; done
+	ntpd
+	while :; do
+		sleep 60
+		[ -c /dev/rtc ] && cat /dev/rtc > /var/db/rtc.new &&
+		    [ -s /var/db/rtc.new ] && mv /var/db/rtc.new /var/db/rtc.offset
+		sleep 3540
+	done
+}
+yes "$ntpd" && [ -x /usr/sbin/ntpd ] && [ -f /etc/ntpd.conf ] &&
+    clock_start >/dev/null 2>&1 &
+
+# Remote login, with keys only: without a key in the file there is nobody
+# to let in.  The host keys are made at the first start.
+if yes "$sshd" && [ -x /usr/sbin/sshd ] && [ -s /root/.ssh/authorized_keys ]; then
+	mkdir -p /var/empty
+	(ssh-keygen -A >/dev/null; /usr/sbin/sshd) &
+fi
 
 # vi(1) crash recovery area, as OpenBSD's rc creates it
 mkdir -p /tmp/vi.recover && chmod 1777 /tmp/vi.recover

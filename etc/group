@@ -11,3 +11,5 @@ nobody:*:32767:
 _shadow:*:65:
 _tcpdump:*:76:
 _dhcp:*:77:
+sshd:*:27:
+_ntp:*:83:

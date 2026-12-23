@@ -203,7 +203,6 @@ first within each section.
 - Internet downloads on the board reach ~2-2.5 MB/s (HTTP, 45 ms path)
   while the PC gets 12.8 MB/s from the same server; the receive window
   does grow (~360 KB) and there are no long stalls. Not found yet.
-- No sshd yet (net phase 4 in `docs/netport.md`).
 - DHCP (2026-11-19, QEMU only so far): /etc/rc runs resolvd and
   dhcpleased and sets `inet autoconf` on ecm0/vio0. An interface without
   a lease after 5 s gets a fallback: ecm0 10.0.0.2/24 plus a default
@@ -271,8 +270,13 @@ first within each section.
   process flushes a file of several hundred MB in QEMU with the other CPUs
   idle. The flush finishes and nothing else waits for it.
 - Wi-Fi (`wcn0`): if the modem processor or its Wi-Fi firmware crashes, only
-  a reboot brings it back (`cat /dev/mpss` says "crashed"). A second
+  a reboot brings it back (`cat /dev/mpss` says "crashed"); `wifiwatch`
+  does that by itself. A second
   `modemd` cannot start either.
+- With USB and Wi-Fi on the same LAN at once, other machines may not reach
+  the Wi-Fi address: the PC answers ARP for the LAN on ecm0, so the board
+  holds every host at the USB side. Use ecm0's address then; without the PC
+  there is no such clash.
 - Wi-Fi uses one antenna and up to 80 MHz on 5 GHz, 20 MHz on 2.4 GHz.
   Station mode only: no access point, no monitor mode, no background scan
   for a better access point. Channels are the European ones, fixed in

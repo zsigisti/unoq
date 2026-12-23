@@ -78,7 +78,9 @@ Measured on the board unless it says QEMU.
 | USB NCM to Windows 11 | n/a | yes (VM with the board passed through; works, slow) |
 | `gpio(4)` and `GPIOPINBATCH` | n/a | yes (drives duo's SWD flasher) |
 | WireGuard + pf relay profile | yes, 6/6 checks | not run |
-| Bluetooth LE (WCN3988): pairing, terminal over the air, keyboards and mice | n/a | yes, tested against a Linux laptop; no classic Bluetooth or audio yet |
+| Bluetooth LE (WCN3988): pairing, terminal over the air, keyboards and mice | n/a | yes, tested against a Linux laptop; sound goes to a speaker (A2DP) |
+| Wi-Fi (WCN3990): WPA2, 2.4 and 5 GHz, station only | n/a | yes, about 20 MB/s; needs Qualcomm's firmware from linux-firmware |
+| sshd (keys only), ntpd | builds | yes |
 | SuperSpeed USB | n/a | no: the ANX7625 crossbar never loads its firmware |
 
 ## Where unoq beats Linux
@@ -117,8 +119,6 @@ on 4 threads, and unpacking files onto the eMMC. Every result, both ways, is in
 
 ## When to use something else
 
-- **A server you can log into.** There is no sshd yet; you manage the board over the USB
-  console. If you want a small ARM Linux or OpenBSD box, use those.
 - **The most speed from one long computation.** OpenBSD's hardened `malloc` costs programs that
   allocate a lot: Lua is about 1.3× slower than on Linux.
 - **Sandboxing.** `pledge` and `unveil` are stubs, and all 127 GPIO pins (including the eMMC
