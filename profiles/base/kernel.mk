@@ -6,4 +6,4 @@
 #   KOPTIONS    += wg pf          optional kernel parts (KOPT_ALL in Makefile)
 #   KSRCS_DROP  += sys/dev/...    sources left out of the kernel
 #   KCFLAGS_PROFILE += -D...      extra kernel defines
-KOPTIONS	+=
+KOPTIONS	+= wlan

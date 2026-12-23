@@ -361,6 +361,10 @@ main(void)
 		qctlmm_gpio_attach();	/* no TLMM (QEMU): no /dev/gpio0 */
 		gpio_mknodes();
 	}
+	{
+		extern void qcmpss_mknodes(void);
+		qcmpss_mknodes();
+	}
 	syncer_start();
 	vrele_init();
 	{

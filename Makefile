@@ -19,7 +19,7 @@ endif
 # Optional kernel parts.  A profile turns them on with KOPTIONS += name;
 # each gets a config(8)-style count header (obj/<p>/include/<name>.h,
 # shadowing the 0 default in sys/netcompat) and its sources are built.
-KOPT_ALL	 = wg pf
+KOPT_ALL	 = wg pf wlan
 KOPT_SRCS_wg	 = sys/net/if_wg.c sys/net/wg_noise.c sys/net/wg_cookie.c \
 		   sys/crypto/blake2s.c sys/crypto/chachapoly.c \
 		   sys/crypto/curve25519.c \
@@ -28,6 +28,12 @@ KOPT_SRCS_pf	 = $(wildcard sys/net/pf*.c) sys/net/hfsc.c sys/net/fq_codel.c \
 	   sys/netinet6/ip6_divert.c \
 		   sys/net/radix.c sys/net/toeplitz.c sys/netinet/ip_divert.c \
 		   sys/crypto/md5.c sys/kern/subr_tree.c sys/kern/kern_pfcompat.c
+KOPT_SRCS_wlan	 = $(wildcard sys/dev/qcom/qcwcn*.c sys/net80211/*.c) \
+		   sys/crypto/aes.c sys/crypto/arc4.c sys/crypto/cmac.c \
+		   sys/crypto/hmac.c sys/crypto/md5.c sys/crypto/sha1.c sys/crypto/michael.c \
+		   sys/crypto/key_wrap.c sys/crypto/ec_p256_m31.c \
+		   $(wildcard sys/crypto/i31_*.c) sys/net/if_media.c \
+		   sys/kern/subr_tree.c
 KOPTIONS	 =
 include profiles/$(PROFILE)/kernel.mk
 KOPTIONS	:= $(sort $(KOPTIONS))
@@ -43,7 +49,10 @@ KCFLAGS	 = --target=aarch64-none-elf -ffreestanding -fno-builtin -nostdinc \
 	   -D_KERNEL -DOSNAME=\"$(OSNAME)\" -DKPROFILE=\"$(KPROFILE)\" \
 	   $(KCFLAGS_PROFILE)
 
-KSRCS	 = $(filter-out $(foreach o,$(KOPT_OFF),$(KOPT_SRCS_$(o))) $(KSRCS_DROP), \
+# a file two options share stays if either is on
+KOPT_DROP = $(filter-out $(foreach o,$(KOPTIONS),$(KOPT_SRCS_$(o))), \
+		$(foreach o,$(KOPT_OFF),$(KOPT_SRCS_$(o))))
+KSRCS	 = $(filter-out $(KOPT_DROP) $(KSRCS_DROP), \
 	   $(shell find sys -name '*.c' -o -name '*.S' | grep -v '/userland/' | sort))
 KOBJS	 = $(patsubst %,$(OBJ)/%.o,$(KSRCS)) $(OBJ)/syscalls.c.o \
 	   $(OBJ)/linux_syscalls.c.o
@@ -66,10 +75,10 @@ $(OBJ)/include/machine:
 # profile's option set changes: the .d files then rebuild exactly the
 # files that test the option
 KOPT_GEN := $(shell mkdir -p $(OBJ)/include; \
-	echo '$(KOPTIONS)' | cmp -s - $(OBJ)/kopts 2>/dev/null || { \
+	echo '$(KOPTIONS) of $(KOPT_ALL)' | cmp -s - $(OBJ)/kopts 2>/dev/null || { \
 	for o in $(KOPT_ALL); do n=0; for e in $(KOPTIONS); do [ $$o = $$e ] && n=1; done; \
 	    printf '\043define N%s %s\t/* profile $(PROFILE) */\n' $$(echo $$o | tr a-z A-Z) $$n \
-	    > $(OBJ)/include/$$o.h; done; echo '$(KOPTIONS)' > $(OBJ)/kopts; })
+	    > $(OBJ)/include/$$o.h; done; echo '$(KOPTIONS) of $(KOPT_ALL)' > $(OBJ)/kopts; })
 
 # hassh.h wants <stdint.h>/<stddef.h>: map them to <sys/types.h>
 $(OBJ)/sys/kern/subr_hash.c.o: KCFLAGS += -Isys/lib/hassh
@@ -86,6 +95,7 @@ NETCFLAGS = -include sys/sys/net_compat.h -idirafter sys/netcompat -ferror-limit
 	   -Wno-pointer-sign -Wno-address-of-packed-member \
 	   -Wno-implicit-fallthrough -Wno-unused-label
 NETOBJS	 = $(filter $(OBJ)/sys/net/% $(OBJ)/sys/netinet/% $(OBJ)/sys/netinet6/% $(OBJ)/sys/crypto/% \
+	   $(OBJ)/sys/net80211/% $(OBJ)/sys/dev/qcom/qcwcn% \
 	   $(OBJ)/sys/kern/uipc_% $(OBJ)/sys/kern/sys_socket.c.o \
 	   $(OBJ)/sys/kern/kern_pfcompat.c.o $(OBJ)/sys/kern/subr_tree.c.o \
 	   $(OBJ)/sys/kern/kern_event.c.o $(OBJ)/sys/kern/kern_ktrace.c.o \

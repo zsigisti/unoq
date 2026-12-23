@@ -288,6 +288,50 @@ qcsmmu_dma_direct(int phandle, uint32_t sid, int *cbp)
 	return -1;
 }
 
+/*
+ * The same for a stream the firmware has not mapped: a free stream match
+ * register leads to a context bank nobody uses, with translation off.
+ * (The hypervisor turns "bypass" into "fault", hence the detour; Linux
+ * does the same on this chip.)
+ */
+int
+qcsmmu_dma_new(int phandle, uint32_t sid, uint32_t mask)
+{
+	uint32_t nsmr, ncb, used[8] = { 0 };
+	int s = -1, cb;
+	vaddr_t cr;
+
+	if (smmu_map(phandle) != 0)
+		return -1;
+	nsmr = mmio_read32(smmu + SMMU_IDR0) & 0xff;
+	ncb = mmio_read32(smmu + SMMU_IDR1) & 0xff;
+	for (uint32_t i = 0; i < nsmr; i++) {
+		uint32_t s2 = mmio_read32(smmu + SMMU_S2CR(i));
+
+		if (!(mmio_read32(smmu + SMMU_SMR(i)) & SMR_VALID)) {
+			if (s < 0)
+				s = (int)i;
+		} else if ((s2 & S2CR_TYPE_MASK) == 0)
+			used[(s2 & 0xff) / 32] |= 1U << (s2 & 31);
+	}
+	for (cb = (int)ncb - 1; cb >= 0; cb--)
+		if (!(used[cb / 32] & 1U << (cb & 31)))
+			break;
+	if (s < 0 || cb < 0 || (cr = cb_base((uint32_t)cb)) == 0)
+		return -1;
+	mmio_write32(cr + CB_SCTLR, 0);
+	mmio_write32(gr1_base() + GR1_CBAR(cb), 1U << 16); /* stage 1 only */
+	dsb_sy();
+	mmio_write32(smmu + SMMU_S2CR(s), (uint32_t)cb);
+	mmio_write32(smmu + SMMU_SMR(s), SMR_VALID | (mask & 0x7fff) << 16 |
+	    (sid & 0x7fff));
+	dsb_sy();
+	printf("smmu: sid %#x -> smr%d (%#x), s2cr %#x, cb%d sctlr %#x\n",
+	    sid, s, mmio_read32(smmu + SMMU_SMR(s)),
+	    mmio_read32(smmu + SMMU_S2CR(s)), cb, mmio_read32(cr + CB_SCTLR));
+	return 0;
+}
+
 /* Context fault status of bank cb (fault format bits masked); 0: none. */
 uint32_t
 qcsmmu_cb_fault(int cb, uint64_t *far, int clear)

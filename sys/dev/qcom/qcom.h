@@ -19,9 +19,14 @@ int	qcsmmu_bypass(int iommu_phandle, uint32_t sid);
 int	qusb2phy_init(int node);
 void	qcsmmu_report(void);
 int	qcsmmu_dma_direct(int iommu_phandle, uint32_t sid, int *cbp);
+int	qcsmmu_dma_new(int iommu_phandle, uint32_t sid, uint32_t mask);
 uint32_t qcsmmu_cb_fault(int cb, uint64_t *far, int clear);
 int	qcrpm_write(uint32_t type, uint32_t id, const uint32_t *kv, int nkv);
 int	qcrpm_supply_enable(int node, const char *name);
+int64_t	qcscm_pil(int cmd, int arginfo, uint64_t a0, uint64_t a1, uint64_t a2,
+	    uint64_t res[3]);
+int64_t	qcscm_assign_mem(paddr_t pa, size_t len, const uint32_t *from,
+	    int nfrom, const uint32_t *to, int nto);
 extern int	qci2c_ready;
 void	anxsweep_start(void);
 #endif
