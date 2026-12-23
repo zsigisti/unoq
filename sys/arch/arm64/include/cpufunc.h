@@ -84,6 +84,7 @@ cpu_number(void)
 
 void	panic_halt(void) __attribute__((noreturn));
 void	cpu_reset(void) __attribute__((noreturn));
+void	cpu_stop_others(void);
 void	cpu_poweroff(void) __attribute__((noreturn));
 
 /* MMIO */

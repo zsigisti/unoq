@@ -895,6 +895,23 @@ sdhc_flush(struct disk *dk)
 }
 
 /*
+ * A panic's log (crash_dump()): PIO and polling only.  A request may have
+ * been under way, its owner stopped for good: get the controller and the
+ * card back first.
+ */
+static int
+sdhc_dump(struct disk *dk, uint64_t sec, void *data, int n)
+{
+	struct sdhc *s = dk->dk_softc;
+
+	s->sleepok = 0;
+	if (n == 0)
+		return s->cache ? ext_write(s, EXT_FLUSH_CACHE, 1) : 0;
+	recover(s);
+	return rw_pio_all(s, 1, (uint32_t)sec, data, n);
+}
+
+/*
  * Common attach: polling setup, EXT_CSD capacity (PIO), DMA bring-up
  * and self-check, disk.  The front end has set base, name, the options
  * and its IOMMU hooks; a non-empty s->reason on entry means the front
@@ -960,6 +977,7 @@ sdhc_attach_common(struct sdhc *s)
 	s->dk.dk_strategyv = sdhc_strategyv;
 	s->dk.dk_flush = sdhc_flush;
 	s->dk.dk_ioctl = sdhc_ioctl;
+	s->dk.dk_dump = sdhc_dump;
 	s->dk.dk_softc = s;
 	s->dk.dk_readonly = !s->writable;
 	if (s->fdt_node > 0)

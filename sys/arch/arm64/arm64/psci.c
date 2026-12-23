@@ -72,6 +72,17 @@ void	(*cpu_reset_arm)(int secs);
 void	(*cpu_reset_hook)(void);
 void	led_rgb(int, int, int);
 
+/* Park the other CPUs the way Linux's smp_send_stop() does. */
+void
+cpu_stop_others(void)
+{
+	for (int i = 0; i < ncpus; i++)
+		if (i != curcpu()->ci_cpuid &&
+		    (cpu_info[i].ci_flags & CPUF_RUNNING))
+			intr_send_ipi(i, IPI_HALT);
+	delay(10000);
+}
+
 void
 cpu_reset(void)
 {
@@ -79,12 +90,7 @@ cpu_reset(void)
 
 	intr_disable();
 	led_rgb(1, 1, 1);	/* white: reset requested */
-	/* Park the other CPUs the way Linux's smp_send_stop() does. */
-	for (int i = 0; i < ncpus; i++)
-		if (i != curcpu()->ci_cpuid &&
-		    (cpu_info[i].ci_flags & CPUF_RUNNING))
-			intr_send_ipi(i, IPI_HALT);
-	delay(10000);
+	cpu_stop_others();
 	if (cpu_reset_prepare)
 		cpu_reset_prepare();
 	if (how && strcmp(how, "wdog") == 0 && cpu_reset_hook)

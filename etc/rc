@@ -24,6 +24,7 @@ clock_save() {
 if [ "$1" = shutdown ]; then
 	[ -x /etc/rc.shutdown ] && . /etc/rc.shutdown
 	clock_save
+	[ -d /var/crash ] && : > /var/crash/clean
 	exit 0
 fi
 
@@ -112,6 +113,38 @@ if [ -c /dev/rtc ] && [ -s /var/db/rtc.offset ]; then
 		echo "rc: the power was gone, the clock goes on from $(date)"
 	fi
 fi
+
+# What the last kernel had to say, when it did not shut down (rc shutdown
+# makes "clean"): the log a panic left in "panic", and the messages up to
+# about a minute before the end in "dmesg".  A power cut looks the same, but
+# leaves no panic.  Kept: the newest 20.
+crash_log() {
+	C=/var/crash
+	mkdir -p $C && chmod 700 $C || return
+	f=$C/$(date +%Y%m%d-%H%M%S)
+	if [ -n "$(tr -d '\0' < $C/panic 2>/dev/null)" ]; then
+		tr -d '\0' < $C/panic > $f.panic
+		echo "rc: THE LAST KERNEL PANICKED, see $f.panic"
+	elif [ ! -f $C/clean ] && [ -s $C/dmesg ]; then
+		mv $C/dmesg $f.dmesg
+		echo "rc: the last kernel did not shut down, see $f.dmesg"
+	fi
+	ls -t $C/*.panic $C/*.dmesg 2>/dev/null | sed 1,20d |
+	    while read -r o; do rm -f "$o"; done
+	rm -f $C/clean $C/dmesg $C/panic
+	dd if=/dev/zero of=$C/panic bs=65536 count=1 2>/dev/null
+	sync
+	echo $C/panic > /dev/crash || echo "rc: a panic will leave no log"
+	while :; do
+		dmesg > $C/new && ! cmp -s $C/new $C/dmesg && mv $C/new $C/dmesg &&
+		    sync
+		sleep 60
+	done &
+}
+case $(mount | grep ' on / ') in
+*ffs*read-only*) ;;
+*ffs*)	[ -c /dev/crash ] && crash_log 2>/dev/null ;;
+esac
 
 umask 077
 # accounts added after a disk root was installed (an upgrade from

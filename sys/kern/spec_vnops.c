@@ -13,6 +13,8 @@
 #include <sys/event.h>
 #include <sys/timeout.h>
 #include <sys/rwlock.h>
+#include <sys/kprof.h>
+#include <sys/crash.h>
 #include <machine/cpu.h>
 
 const struct cdevsw *cdevsw[NCDEV];
@@ -505,7 +507,7 @@ static const struct cdevsw ctty_sw = {
 	NULL, NULL
 };
 
-/* ---------------- /dev/null, /dev/zero ---------------- */
+/* ---------------- /dev/null, /dev/zero, /dev/crash, /dev/kprof ---------------- */
 
 static int
 mem_read(dev_t dev, struct uio *uio, int ioflag)
@@ -514,8 +516,14 @@ mem_read(dev_t dev, struct uio *uio, int ioflag)
 
 	int err = 0;
 
-	if (minor(dev) == 2)
+	switch (minor(dev)) {
+	case 2:
 		return 0;
+	case 3:
+		return 0;
+	case 4:
+		return kprof_read(uio);
+	}
 	while (uio->uio_resid > 0 && err == 0)
 		err = uiomove((void *)zeros, MIN(sizeof(zeros),
 		    uio->uio_resid), uio);
@@ -525,6 +533,10 @@ mem_read(dev_t dev, struct uio *uio, int ioflag)
 static int
 mem_write(dev_t dev, struct uio *uio, int ioflag)
 {
+	if (minor(dev) == 3)
+		return crash_write(uio);
+	if (minor(dev) == 4)
+		return kprof_write(uio);
 	uio->uio_offset += uio->uio_resid;
 	uio->uio_resid = 0;
 	return 0;

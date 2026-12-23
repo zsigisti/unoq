@@ -34,6 +34,8 @@ struct disk {
 	void		(*dk_strategyv)(struct disk *, struct buf **, int);
 	/* optional: empty the device's volatile write cache */
 	int		(*dk_flush)(struct disk *);
+	/* optional: write with interrupts off, for a panic; n = 0: flush */
+	int		(*dk_dump)(struct disk *, uint64_t sec, void *, int n);
 	void		*dk_softc;
 	struct disklabel dk_label;
 	int		 dk_native;	/* label read from disk (not spoofed) */

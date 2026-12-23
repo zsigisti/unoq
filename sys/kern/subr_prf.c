@@ -5,6 +5,8 @@
  */
 #include <sys/systm.h>
 #include <sys/msgbuf.h>
+#include <sys/crash.h>
+#include <machine/cpu.h>
 #include <machine/cpufunc.h>
 
 #define MAXCONS	4
@@ -249,6 +251,8 @@ snprintf(char *buf, size_t len, const char *fmt, ...)
 	return r;
 }
 
+static int panicking;
+
 void
 panic(const char *fmt, ...)
 {
@@ -264,5 +268,22 @@ panic(const char *fmt, ...)
 	vprintf(fmt, ap);
 	va_end(ap);
 	printf("\n");
+	if (panicking++ == 0) {
+		uint64_t *fp = __builtin_frame_address(0);
+		vaddr_t lo = (vaddr_t)fp;
+
+		/* return addresses, up this stack only (llvm-symbolizer -e kernel.elf names them) */
+		printf("trace:");
+		for (int i = 0; i < 24 && (vaddr_t)fp >= lo &&
+		    (vaddr_t)fp < lo + 16384 && ((vaddr_t)fp & 7) == 0; i++) {
+			printf(" %#llx", (unsigned long long)fp[1]);
+			if (fp[0] <= (vaddr_t)fp)
+				break;
+			fp = (uint64_t *)fp[0];
+		}
+		printf("\n");
+		cpu_stop_others();
+		crash_dump();
+	}
 	panic_halt();
 }

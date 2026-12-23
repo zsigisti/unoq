@@ -171,6 +171,8 @@ vfs_init_root(void)
 	make_node("/dev/tty", VCHR, 0666, makedev(CDEV_CTTY, 0));
 	make_node("/dev/null", VCHR, 0666, makedev(CDEV_MEM, 2));
 	make_node("/dev/zero", VCHR, 0666, makedev(CDEV_MEM, 12));
+	make_node("/dev/crash", VCHR, 0200, makedev(CDEV_MEM, 3));
+	make_node("/dev/kprof", VCHR, 0600, makedev(CDEV_MEM, 4));
 	make_node("/dev/random", VCHR, 0644, makedev(CDEV_RANDOM, 0));
 	make_node("/dev/urandom", VCHR, 0644, makedev(CDEV_RANDOM, 0));
 	make_node("/dev/arandom", VCHR, 0644, makedev(CDEV_RANDOM, 0));

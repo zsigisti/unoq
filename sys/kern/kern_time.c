@@ -1,5 +1,6 @@
 /* Clocks, sleeping, interval timers, the clock interrupt. */
 #include <sys/systm.h>
+#include <sys/kprof.h>
 #include <sys/timeout.h>
 #include <sys/proc.h>
 #include <sys/syslimits.h>
@@ -246,6 +247,7 @@ hardclock(struct trapframe *tf)
 			    __ATOMIC_RELAXED);
 		}
 	}
+	kprof_tick(tf);
 	sched_tick();
 	{
 		void stall_tick(int);
