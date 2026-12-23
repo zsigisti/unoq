@@ -26,5 +26,5 @@ struct sdhc_dmastat {
 
 #define SDHCIOCGSTAT	_IOR('E', 1, struct sdhc_dmastat)
 #define SDHCIOCSMODE	_IOW('E', 2, int)	/* SDHC_MODE_*, root only */
-#define SDHCIOCINJECT	_IOW('E', 3, int)	/* fail the next DMA command */
+#define SDHCIOCINJECT	_IOW('E', 3, int)	/* 1: fail the next DMA command, 2: the next queued read */
 #endif

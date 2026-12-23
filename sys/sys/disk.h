@@ -36,6 +36,13 @@ struct disk {
 	int		(*dk_flush)(struct disk *);
 	/* optional: write with interrupts off, for a panic; n = 0: flush */
 	int		(*dk_dump)(struct disk *, uint64_t sec, void *, int n);
+	/*
+	 * optional: reads that overlap.  qmode switches the device over and
+	 * back, alone as strategy is; between the two only qread is called,
+	 * by any number of threads.  It fails without completing anything.
+	 */
+	int		(*dk_qmode)(struct disk *, int on);
+	int		(*dk_qread)(struct disk *, struct buf **, int);
 	void		*dk_softc;
 	struct disklabel dk_label;
 	int		 dk_native;	/* label read from disk (not spoofed) */
@@ -47,6 +54,11 @@ struct disk {
 			    struct proc *);
 	int		 dk_busy;	/* a request is in the driver */
 	int		 dk_bwanted;	/* someone sleeps on dk_busy */
+	int		 dk_busyread;	/* ... and that request is a read */
+	int		 dk_xwait;	/* waiting to have the device alone */
+	int		 dk_qon;	/* overlapping reads are switched on */
+	int		 dk_nq;		/* that many are under way */
+	int		 dk_qwant;	/* reads that waited for reads */
 	struct mutex	 dk_mtx;	/* label + its flags (see above) */
 	struct rwlock	 dk_lblock;	/* one relabel at a time */
 };

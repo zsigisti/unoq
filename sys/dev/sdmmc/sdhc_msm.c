@@ -55,7 +55,7 @@ msm_diag(struct sdhc *s)
 static int
 sdhc_msm_attach(struct device *self, struct fdt_attach_args *fa)
 {
-	struct fdt_reg reg;
+	struct fdt_reg reg, reg1;
 	struct sdhc *s;
 	uint32_t iommu[3];
 
@@ -70,6 +70,9 @@ sdhc_msm_attach(struct device *self, struct fdt_attach_args *fa)
 	strlcpy(s->name, self->dv_xname, sizeof(s->name));
 	s->base = pmap_mapdev(reg.addr, reg.size);
 	s->smmu_cb = -1;
+	if (OF_getpropbool(fa->fa_node, "supports-cqe") &&
+	    fdt_get_reg(fdt_node(fa->fa_node), 1, &reg1) == 0)
+		s->cq_base = pmap_mapdev(reg1.addr, reg1.size);
 	s->diag = msm_diag;
 	s->fdt_node = fa->fa_node;	/* interrupt 0 = hc_irq */
 	s->bus_speed = sdhc_msm_bus_speed;

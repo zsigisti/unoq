@@ -211,7 +211,7 @@ find_rca(struct msm *m)
 	for (uint32_t rca = 1; rca <= 4; rca++)
 		if (sdhc_cmd(m->s, MMC_SEND_STATUS, rca << 16,
 		    CMD_RESP_48 | CMD_CRC | CMD_INDEX, r) == 0) {
-			m->rca = rca;
+			m->rca = m->s->rca = rca;
 			return;
 		}
 	m->rca = 0;

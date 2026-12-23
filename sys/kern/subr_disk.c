@@ -60,15 +60,92 @@ disk_lookup(dev_t dev, int *part)
  */
 static struct mutex disk_busy_mtx = MUTEX_INITIALIZER(IPL_BIO);
 
+#define QWANT	16	/* reads in a row that waited: overlap them */
+
+/* Have the device alone. */
 static void
 disk_busy_enter(struct disk *dk)
 {
+	int qoff;
+
 	mtx_enter(&disk_busy_mtx);
-	while (dk->dk_busy) {
+	dk->dk_xwait++;
+	while (dk->dk_busy || dk->dk_nq > 0) {
 		dk->dk_bwanted = 1;
 		msleep(&dk->dk_busy, &disk_busy_mtx, 0, "dkbusy", 0);
 	}
+	dk->dk_xwait--;
 	dk->dk_busy = 1;
+	dk->dk_busyread = 0;
+	dk->dk_qwant = 0;
+	qoff = dk->dk_qon;
+	dk->dk_qon = 0;
+	mtx_leave(&disk_busy_mtx);
+	if (qoff)
+		dk->dk_qmode(dk, 0);
+}
+
+static void	disk_busy_exit(struct disk *);
+
+/*
+ * For a read: alone (0), or together with others (1) while that is on.  It
+ * is switched on when reads keep having to wait for other reads.
+ */
+static int
+disk_read_enter(struct disk *dk)
+{
+	int counted = 0, want;
+
+	if (dk->dk_qread == NULL) {
+		disk_busy_enter(dk);
+		return 0;
+	}
+	mtx_enter(&disk_busy_mtx);
+	for (;;) {
+		if (!dk->dk_busy && dk->dk_xwait == 0) {
+			if (dk->dk_qon) {
+				dk->dk_nq++;
+				mtx_leave(&disk_busy_mtx);
+				return 1;
+			}
+			break;
+		}
+		if (dk->dk_busy && dk->dk_busyread && !counted) {
+			counted = 1;
+			dk->dk_qwant++;
+		}
+		dk->dk_bwanted = 1;
+		msleep(&dk->dk_busy, &disk_busy_mtx, 0, "dkread", 0);
+	}
+	dk->dk_busy = dk->dk_busyread = 1;
+	want = dk->dk_qwant >= QWANT;
+	mtx_leave(&disk_busy_mtx);
+	if (!want)
+		return 0;
+	if (dk->dk_qmode(dk, 1) != 0) {
+		dk->dk_qread = NULL;		/* never mind, then */
+		return 0;
+	}
+	mtx_enter(&disk_busy_mtx);
+	dk->dk_qon = 1;
+	dk->dk_nq++;
+	mtx_leave(&disk_busy_mtx);
+	disk_busy_exit(dk);
+	return 1;
+}
+
+static void
+disk_read_exit(struct disk *dk, int shared)
+{
+	if (!shared) {
+		disk_busy_exit(dk);
+		return;
+	}
+	mtx_enter(&disk_busy_mtx);
+	if (--dk->dk_nq == 0 && dk->dk_bwanted) {
+		dk->dk_bwanted = 0;
+		wakeup(&dk->dk_busy);
+	}
 	mtx_leave(&disk_busy_mtx);
 }
 
@@ -88,13 +165,30 @@ disk_busy_exit(struct disk *dk)
 static void
 disk_dostrategyv(struct disk *dk, struct buf **bufs, int n)
 {
-	disk_busy_enter(dk);
+	int rd = (bufs[0]->b_flags & B_READ) != 0;
+
+	if (rd) {
+		if (disk_read_enter(dk)) {
+			int err = dk->dk_qread(dk, bufs, n);
+
+			disk_read_exit(dk, 1);
+			if (err == 0)
+				return;
+			/* not that way: alone, which ends the queue */
+			disk_busy_enter(dk);
+			rd = 0;
+		}
+	} else
+		disk_busy_enter(dk);
 	if (dk->dk_strategyv != NULL)
 		dk->dk_strategyv(dk, bufs, n);
 	else
 		for (int i = 0; i < n; i++)
 			dk->dk_strategy(dk, bufs[i]);
-	disk_busy_exit(dk);
+	if (rd)
+		disk_read_exit(dk, 0);
+	else
+		disk_busy_exit(dk);
 }
 
 static void

@@ -16,6 +16,7 @@ struct sdhc {
 	int		opt_verify;	/* read back every DMA write */
 	int		opt_nocache;	/* leave the card's write cache off */
 	int		opt_failcheck;	/* test: make the self-check fail */
+	int		opt_nocq;	/* no command queue */
 	int		opt_speed;	/* fastest bus mode to try */
 #define	SPEED_KEEP	0	/* the firmware's (HS, 8-bit SDR) */
 #define	SPEED_DDR52	1
@@ -33,6 +34,9 @@ struct sdhc {
 	int		dma_ok;		/* self-check passed */
 	int		dma_dead;	/* runtime error: PIO for good */
 	int		dma64;
+	vaddr_t		cq_base;	/* CQHCI registers, 0: none */
+	uint32_t	rca;		/* the card's address, 0: unknown */
+	struct sdhc_cq	*cq;		/* sdhc_cq.c; NULL: not used */
 	int		v4;		/* host version 4 mode left on */
 	int		desc_sz;
 	uint8_t		*desc;		/* one page of ADMA2 descriptors */
@@ -70,5 +74,13 @@ int	sdhc_cmd(struct sdhc *, int idx, uint32_t arg, int flags,
 int	sdhc_read_block(struct sdhc *, int cmd, uint32_t arg, void *buf,
 	    int len);
 int	sdhc_attach_common(struct sdhc *);
+int	sdhc_ext_write(struct sdhc *, int index, int value);
+void	sdhc_recover(struct sdhc *);
+int	sdhc_dma_direct(struct sdhc *, struct buf *);
+int	sdhc_check_read(struct sdhc *, uint32_t sec, void *, int nblk);
+void	sdhc_cq_attach(struct sdhc *, const uint8_t *ext, uint32_t secs);
+int	sdhc_cq_mode(struct sdhc *, int on);
+int	sdhc_cq_read(struct disk *, struct buf **, int);
+int	sdhc_cq_intr(struct sdhc *);
 void	sdhc_msm_bus_speed(struct sdhc *, const uint8_t *ext);
 #endif

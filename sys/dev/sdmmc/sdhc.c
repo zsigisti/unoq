@@ -71,6 +71,7 @@ sdhc_parse_opts(struct sdhc *s)
 	s->opt_pio = opt_has(m, "pio");
 	s->opt_verify = opt_has(m, "verify");
 	s->opt_nocache = opt_has(m, "nocache");
+	s->opt_nocq = opt_has(m, "nocq");
 	s->opt_failcheck = opt_has(m, "failcheck");
 	/* bus speed: best the card and host manage (default), or a cap */
 	s->opt_speed = opt_has(m, "keep") ? SPEED_KEEP :
@@ -118,6 +119,11 @@ sdhc_intr(void *arg, struct trapframe *tf)
 	struct sdhc *s = arg;
 
 	mtx_enter(&s->imtx);
+	if (sdhc_cq_intr(s)) {
+		s->nintr++;
+		mtx_leave(&s->imtx);
+		return 1;
+	}
 	/* level-triggered: mask the line; the waiter reads and acks */
 	wr2(s, SDHC_NINTR_SIGNAL_EN, 0);
 	wr2(s, SDHC_EINTR_SIGNAL_EN, 0);
@@ -283,8 +289,8 @@ sdhc_cmd(struct sdhc *s, int idx, uint32_t arg, int flags, uint32_t *resp)
  * response), which only costs a command timeout.  Then wait for the
  * card to release DAT0 (end of programming).
  */
-static void
-recover(struct sdhc *s)
+void
+sdhc_recover(struct sdhc *s)
 {
 	reset_lines(s, RESET_CMD | RESET_DAT);
 	if (issue(s, MMC_STOP_TRANSMISSION, 0, CMD_RESP_48_BUSY | CMD_CRC |
@@ -345,7 +351,7 @@ rw_pio(struct sdhc *s, int writing, uint32_t sec, void *data, int n)
 	err = pio_cmd(s, rw_cmd(writing, n), sec, data, n, writing);
 
 	if (err)
-		recover(s);
+		sdhc_recover(s);
 	s->st.pio_cmds[writing]++;
 	s->st.pio_bytes[writing] += (uint64_t)n * 512;
 	return err;
@@ -425,7 +431,7 @@ dma_segs(struct sdhc *s, int cmd, uint32_t arg, const struct seg *sg, int n,
 			desc_put(s, nd++, attr, l, DMAP_TO_PHYS(sg[i].va) + o);
 		}
 	desc_put(s, nd, 0, 0, 0);		/* never reached: END above */
-	if (s->inject) {
+	if (s->inject == 1) {
 		/* test hook: an invalid first descriptor is an ADMA error */
 		s->inject = 0;
 		desc_put(s, 0, ADMA2_TRAN, SEG_MAX, DMAP_TO_PHYS(sg[0].va));
@@ -487,8 +493,8 @@ dma_cmd(struct sdhc *s, int cmd, uint32_t arg, size_t off, int nblk,
  * (see sdhc_msm.c).  A partly covered cache line could hold somebody
  * else's data, which invalidating would lose.
  */
-static int
-dma_direct(struct sdhc *s, struct buf *bp)
+int
+sdhc_dma_direct(struct sdhc *s, struct buf *bp)
 {
 	vaddr_t va = (vaddr_t)bp->b_data;
 
@@ -526,7 +532,7 @@ rw_dma(struct sdhc *s, int writing, uint32_t sec, char *data, int n)
 		printf("%s: DMA %s of %d blocks at %u failed (%d), "
 		    "retrying by PIO\n", s->name, writing ? "write" : "read",
 		    n, sec, err);
-		recover(s);
+		sdhc_recover(s);
 		dma_off(s, "runtime DMA error", 1);
 		return rw_pio_all(s, writing, sec, data, n);
 	}
@@ -674,7 +680,7 @@ check_one(struct sdhc *s, uint32_t sec, const uint8_t *ref, size_t off,
 		memset(s->bounce, fills[f], BOUNCE_SIZE);
 		int err = dma_cmd(s, rw_cmd(0, nblk), sec, off, nblk, 0);
 		if (err) {
-			recover(s);
+			sdhc_recover(s);
 			snprintf(s->reason, sizeof(s->reason),
 			    "self-check: DMA read error %d", err);
 			return -1;
@@ -717,6 +723,30 @@ check_one(struct sdhc *s, uint32_t sec, const uint8_t *ref, size_t off,
 			}
 		}
 	}
+	return 0;
+}
+
+/*
+ * An ordinary DMA read, for the command queue's self-test.  Once its queue
+ * was on, this host may want 16-byte descriptors (sdhci-msm.c says so).
+ */
+int
+sdhc_check_read(struct sdhc *s, uint32_t sec, void *to, int nblk)
+{
+	int err = dma_cmd(s, rw_cmd(0, nblk), sec, 0, nblk, 0);
+
+	if (err && s->desc_sz == 12) {
+		sdhc_recover(s);
+		s->desc_sz = 16;
+		if ((err = dma_cmd(s, rw_cmd(0, nblk), sec, 0, nblk, 0)) == 0)
+			printf("%s: 16-byte descriptors from now on\n",
+			    s->name);
+	}
+	if (err) {
+		sdhc_recover(s);
+		return err;
+	}
+	memcpy(to, s->bounce, (size_t)nblk * 512);
 	return 0;
 }
 
@@ -801,7 +831,7 @@ sdhc_ioctl(struct disk *dk, u_long cmd, void *data, int fflag,
 			return err;
 		if (!s->dma)
 			return ENXIO;
-		s->inject = 1;
+		s->inject = *(int *)data;
 		return 0;
 	}
 	return ENOTTY;
@@ -823,7 +853,7 @@ sdhc_strategyv(struct disk *dk, struct buf **bufs, int n)
 	if (n > MAXRUNBUFS)
 		goto single;
 	for (int i = 0; i < n; i++) {
-		if (!dma_direct(s, bufs[i]) ||
+		if (!sdhc_dma_direct(s, bufs[i]) ||
 		    bufs[i]->b_rawblkno != (daddr_t)(sec + len / 512))
 			goto single;
 		sg[i].va = bufs[i]->b_data;
@@ -858,7 +888,7 @@ sdhc_strategyv(struct disk *dk, struct buf **bufs, int n)
 		printf("%s: DMA %s of %d blocks at %u failed (%d), "
 		    "retrying by PIO\n", s->name, writing ? "write" : "read",
 		    (int)(len / 512), sec, err);
-		recover(s);
+		sdhc_recover(s);
 		dma_off(s, "runtime DMA error", 1);
 		goto single;
 	}
@@ -879,8 +909,8 @@ single:
 #define EXT_CACHE_SIZE		249	/* 4 bytes, KiB */
 
 /* CMD6 write-byte; busy on DAT0 until done. */
-static int
-ext_write(struct sdhc *s, int index, int value)
+int
+sdhc_ext_write(struct sdhc *s, int index, int value)
 {
 	return sdhc_cmd(s, MMC_SWITCH, (3U << 24) | ((uint32_t)index << 16) |
 	    ((uint32_t)value << 8) | 1, CMD_RESP_48_BUSY | CMD_CRC |
@@ -903,7 +933,7 @@ cache_on(struct sdhc *s, uint8_t *ext)
 		printf("%s: write cache %u KiB, off\n", s->name, kb);
 		return;
 	}
-	if (ext_write(s, EXT_CACHE_CTRL, 1) != 0 ||
+	if (sdhc_ext_write(s, EXT_CACHE_CTRL, 1) != 0 ||
 	    pio_cmd(s, MMC_SEND_EXT_CSD, 0, ext, 1, 0) != 0 ||
 	    (ext[EXT_CACHE_CTRL] & 1) == 0) {
 		printf("%s: write cache %u KiB, could not be enabled\n",
@@ -912,6 +942,18 @@ cache_on(struct sdhc *s, uint8_t *ext)
 	}
 	s->cache = 1;
 	printf("%s: write cache %u KiB, on\n", s->name, kb);
+}
+
+static int
+sdhc_qmode(struct disk *dk, int on)
+{
+	struct sdhc *s = dk->dk_softc;
+	int err;
+
+	s->sleepok = disk_io_can_sleep();
+	err = sdhc_cq_mode(s, on);
+	s->sleepok = 0;
+	return err;
 }
 
 static int
@@ -924,9 +966,9 @@ sdhc_flush(struct disk *dk)
 		return 0;
 	s->sleepok = disk_io_can_sleep();
 	for (int i = 0; i < 3; i++) {
-		if ((err = ext_write(s, EXT_FLUSH_CACHE, 1)) == 0)
+		if ((err = sdhc_ext_write(s, EXT_FLUSH_CACHE, 1)) == 0)
 			break;
-		recover(s);		/* waits for the card to be ready */
+		sdhc_recover(s);		/* waits for the card to be ready */
 	}
 	s->sleepok = 0;
 	if (err)
@@ -947,9 +989,10 @@ sdhc_dump(struct disk *dk, uint64_t sec, void *data, int n)
 	struct sdhc *s = dk->dk_softc;
 
 	s->sleepok = 0;
+	sdhc_cq_mode(s, 0);
 	if (n == 0)
-		return s->cache ? ext_write(s, EXT_FLUSH_CACHE, 1) : 0;
-	recover(s);
+		return s->cache ? sdhc_ext_write(s, EXT_FLUSH_CACHE, 1) : 0;
+	sdhc_recover(s);
 	return rw_pio_all(s, 1, (uint32_t)sec, data, n);
 }
 
@@ -996,7 +1039,6 @@ sdhc_attach_common(struct sdhc *s)
 	if (s->bus_speed && s->opt_speed != SPEED_KEEP)
 		s->bus_speed(s, ext);
 	cache_on(s, ext);
-	free(ext, M_TEMP, 512);
 
 	if (s->opt_pio)
 		strlcpy(s->reason, "emmc=pio", sizeof(s->reason));
@@ -1012,6 +1054,10 @@ sdhc_attach_common(struct sdhc *s)
 	else
 		printf("%s: PIO (%s)\n", s->name, s->reason);
 
+	if (!s->opt_nocq)
+		sdhc_cq_attach(s, ext, secs);
+	free(ext, M_TEMP, 512);
+
 	strlcpy(s->dk.dk_name, "sd", sizeof(s->dk.dk_name));
 	s->dk.dk_secsize = 512;
 	s->dk.dk_nsecs = secs;
@@ -1020,6 +1066,10 @@ sdhc_attach_common(struct sdhc *s)
 	s->dk.dk_flush = sdhc_flush;
 	s->dk.dk_ioctl = sdhc_ioctl;
 	s->dk.dk_dump = sdhc_dump;
+	if (s->cq != NULL) {
+		s->dk.dk_qmode = sdhc_qmode;
+		s->dk.dk_qread = sdhc_cq_read;
+	}
 	s->dk.dk_softc = s;
 	s->dk.dk_readonly = !s->writable;
 	if (s->fdt_node > 0)
