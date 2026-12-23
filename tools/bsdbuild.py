@@ -359,6 +359,8 @@ def main():
     ap.add_argument('-D', action='append', default=[],
                     help='bmake variable overrides')
     ap.add_argument('-l', action='append', default=[], dest='libs')
+    ap.add_argument('--hard', action='store_true',
+                    help='all of malloc\'s checks (patches/openbsd fmalloc.h)')
     a = ap.parse_args()
     PIC = a.kind == 'shlib'
     d = Path(a.dir)
@@ -366,7 +368,8 @@ def main():
         d = SRC / d
     build(a.kind, d, a.name, a.out, [f'-D{x}' if '=' not in x else x
                                      for x in a.D],
-          [f'-l{x}' for x in a.libs])
+          [f'-l{x}' for x in a.libs] +
+          ([str(ROOT / 'obj/build/hard.o')] if a.hard else []))
 
 
 if __name__ == '__main__':

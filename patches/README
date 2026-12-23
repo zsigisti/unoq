@@ -1,0 +1,3 @@
+Changes to contrib/openbsd, which itself stays as upstream has it.
+tools/mkmirror.sh copies the new files of openbsd/ into the mirror the build
+reads and applies openbsd/*.patch there (paths from the top of the tree).

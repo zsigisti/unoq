@@ -1,0 +1,201 @@
+--- a/lib/libc/include/thread_private.h
++++ b/lib/libc/include/thread_private.h
+@@ -444,7 +444,9 @@
+ 	/* cancel received in a delayed cancel block? */
+ 	int delayed_cancel;
+ 	struct gmonparam *gmonparam;
++	void *mcache;			/* unoq: fmalloc.h */
+ };
++void	_malloc_thread_exit(void);
+ /* flags in pthread->flags */
+ #define	THREAD_DONE		0x001
+ #define	THREAD_DETACHED		0x002
+--- a/lib/libc/stdlib/malloc.c
++++ b/lib/libc/stdlib/malloc.c
+@@ -244,6 +244,8 @@
+ 	u_int	def_maxcache;		/* free pages we cache */
+ 	u_int	junk_loc;		/* variation in location of junk */
+ 	size_t	malloc_guard;		/* use guard pages after allocations? */
++	struct fm *fast;		/* unoq: fmalloc.h, or NULL */
++	int	want_fast;
+ #ifdef MALLOC_STATS
+ 	int	malloc_stats;		/* save callers, dump leak report */
+ 	int	malloc_verbose;		/* dump verbose statistics at end */
+@@ -403,8 +405,8 @@
+ 	switch (opt) {
+ 	case '+':
+ 		mopts.malloc_mutexes <<= 1;
+-		if (mopts.malloc_mutexes > _MALLOC_MUTEXES)
+-			mopts.malloc_mutexes = _MALLOC_MUTEXES;
++		if (mopts.malloc_mutexes > _MALLOC_MUTEXES / 2)
++			mopts.malloc_mutexes = _MALLOC_MUTEXES / 2;
+ 		break;
+ 	case '-':
+ 		mopts.malloc_mutexes >>= 1;
+@@ -465,6 +467,12 @@
+ 		if (mopts.def_malloc_junk < 2)
+ 			mopts.def_malloc_junk++;
+ 		break;
++	case 'q':
++		mopts.want_fast = 0;
++		break;
++	case 'Q':
++		mopts.want_fast = 1;
++		break;
+ 	case 'r':
+ 		mopts.malloc_realloc = 0;
+ 		break;
+@@ -513,6 +521,7 @@
+ 	mopts.malloc_mutexes = 8;
+ 	mopts.def_malloc_junk = 1;
+ 	mopts.def_maxcache = MALLOC_DEFAULT_CACHE;
++	mopts.want_fast = 1;
+ 
+ 	for (i = 0; i < 3; i++) {
+ 		switch (i) {
+@@ -1143,6 +1152,8 @@
+ 	memset(ptr + sz, mopts.chunk_canaries, check_sz);
+ }
+ 
++#include "fmalloc.h"
++
+ /*
+  * Allocate a chunk
+  */
+@@ -1440,6 +1451,13 @@
+ 		for (i = 0; i < mopts.malloc_mutexes; i++)
+ 			mopts.malloc_pool[i] = &d[i];
+ 		mopts.internal_funcs = 1;
++		if (mopts.want_fast && !mopts.chunk_canaries &&
++		    !mopts.malloc_freecheck && !mopts.malloc_freeunmap &&
++		    !mopts.malloc_realloc && !mopts.malloc_guard &&
++		    mopts.def_malloc_junk < 2 && mopts.def_maxcache != 0 &&
++		    !DO_STATS && issetugid() == 0 &&
++		    (mopts.fast = fm_init()) != NULL)
++			mopts.def_malloc_junk = 0;
+ 		if (((uintptr_t)&malloc_readonly & MALLOC_PAGEMASK) == 0) {
+ 			if (mprotect(&malloc_readonly, sizeof(malloc_readonly),
+ 			    PROT_READ))
+@@ -1452,6 +1470,8 @@
+ 		}
+ 	}
+ 
++	if (from_rthreads && mopts.fast != NULL)
++		mopts.fast->mt = 1;
+ 	nmutexes = from_rthreads ? mopts.malloc_mutexes : 2;
+ 	for (i = 0; i < nmutexes; i++) {
+ 		d = mopts.malloc_pool[i];
+@@ -1525,8 +1545,11 @@
+ {
+ 	void *r;
+ 	struct dir_info *d;
+-	int saved_errno = errno;
++	int saved_errno;
+ 
++	if (size - 1 < FM_MAX && mopts.fast != NULL)
++		return fm_malloc(mopts.fast, size);
++	saved_errno = errno;
+ 	PROLOGUE(getpool(), "malloc")
+ 	SET_CALLER(d, caller(d));
+ 	r = omalloc(d, size, 0);
+@@ -1720,12 +1743,18 @@
+ free(void *ptr)
+ {
+ 	struct dir_info *d;
+-	int saved_errno = errno;
++	struct fm_slab *s;
++	int saved_errno;
+ 
+ 	/* This is legal. */
+ 	if (ptr == NULL)
+ 		return;
+ 
++	if (mopts.fast != NULL && (s = fm_find(mopts.fast, ptr)) != NULL) {
++		fm_free(mopts.fast, s, ptr, "free");
++		return;
++	}
++	saved_errno = errno;
+ 	d = getpool();
+ 	if (d == NULL)
+ 		wrterror(d, "free() called before allocation");
+@@ -1753,12 +1782,20 @@
+ freezero(void *ptr, size_t sz)
+ {
+ 	struct dir_info *d;
++	struct fm_slab *s;
+ 	int saved_errno = errno;
+ 
+ 	/* This is legal. */
+ 	if (ptr == NULL)
+ 		return;
+ 
++	if (mopts.fast != NULL && (s = fm_find(mopts.fast, ptr)) != NULL) {
++		fm_chunk(s, ptr, "freezero");
++		if (s->size < sz)
++			fm_error("freezero", "chunk smaller than told %p", ptr);
++		freezero_p(ptr, sz);
++		return;
++	}
+ 	if (!mopts.internal_funcs) {
+ 		freezero_p(ptr, sz);
+ 		return;
+@@ -1954,9 +1991,16 @@
+ realloc(void *ptr, size_t size)
+ {
+ 	struct dir_info *d;
++	struct fm_slab *s;
+ 	void *r;
+ 	int saved_errno = errno;
+ 
++	if (mopts.fast != NULL) {
++		if (ptr == NULL)
++			return malloc(size);
++		if ((s = fm_find(mopts.fast, ptr)) != NULL)
++			return fm_realloc(mopts.fast, s, ptr, size);
++	}
+ 	PROLOGUE(getpool(), "realloc")
+ 	SET_CALLER(d, caller(d));
+ 	r = orealloc(&d, ptr, size);
+@@ -1978,6 +2022,12 @@
+ 	void *r;
+ 	int saved_errno = errno;
+ 
++	if (mopts.fast != NULL && nmemb <= FM_MAX && size <= FM_MAX &&
++	    nmemb * size - 1 < FM_MAX) {
++		if ((r = fm_malloc(mopts.fast, nmemb * size)) != NULL)
++			memset(r, 0, nmemb * size);
++		return r;
++	}
+ 	PROLOGUE(getpool(), "calloc")
+ 	SET_CALLER(d, caller(d));
+ 	if ((nmemb >= MUL_NO_OVERFLOW || size >= MUL_NO_OVERFLOW) &&
+@@ -2147,6 +2197,19 @@
+ 	void *r;
+ 	int saved_errno = errno;
+ 
++	if (mopts.fast != NULL) {
++		struct fm_slab *s;
++
++		if (ptr == NULL)
++			return calloc(newnmemb, size);
++		if ((s = fm_find(mopts.fast, ptr)) != NULL) {
++			fm_chunk(s, ptr, "recallocarray");
++			if (size != 0 && oldnmemb > s->size / size)
++				fm_error("recallocarray",
++				    "chunk smaller than told %p", ptr);
++			return recallocarray_p(ptr, oldnmemb, newnmemb, size);
++		}
++	}
+ 	if (!mopts.internal_funcs)
+ 		return recallocarray_p(ptr, oldnmemb, newnmemb, size);
+ 
+--- a/lib/libc/thread/rthread.c
++++ b/lib/libc/thread/rthread.c
+@@ -374,6 +374,7 @@
+ 	if (_thread_cb.tc_thread_release != NULL)
+ 		_thread_cb.tc_thread_release(thread);
+ 
++	_malloc_thread_exit();
+ 	__threxit(&tib->tib_tid);
+ 	for(;;);
+ }

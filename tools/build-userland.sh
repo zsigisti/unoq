@@ -12,7 +12,10 @@ O=obj/$P
 R=$O/root
 
 # --- shared: sysroot and libraries -------------------------------------
-[ -d obj/mirror ] || tools/mkmirror.sh
+if [ ! -f obj/mirror/.stamp ] ||
+    [ -n "$(find patches tools/mkmirror.sh -newer obj/mirror/.stamp)" ]; then
+	tools/mkmirror.sh
+fi
 tools/mksysroot.sh
 $B lib lib/libc -D YP=no
 $B lib gnu/lib/libcompiler_rt -D BUILD_CLANG=yes
@@ -30,6 +33,11 @@ G=obj/build/libcurses/gen
 tools/xcc -O2 -D_XOPEN_SOURCE_EXTENDED -DNDEBUG -I obj/mirror/lib/libcurses \
     -I $G -c $G/fallback.c -o obj/build/libcurses/fallback.o
 llvm-ar rcs obj/sysroot/usr/lib/libcurses.a obj/build/libcurses/fallback.o
+# Programs that read what strangers send, or check passwords, keep every
+# check of OpenBSD's malloc; ssh's own say "S" themselves.
+HARD=" ping route dhcpleased resolvd slaacd tcpdump login su nc ntpd "
+echo 'const char *const malloc_options = "q";' |
+    tools/xcc -O2 -x c -c -o obj/build/hard.o -
 mkdir -p obj/host
 cc -O2 -o obj/host/hassh64 userland/hassh64/hassh64.c
 
@@ -63,7 +71,7 @@ extra_emmcctl() {
 # Bluetooth: the daemon, its control program and the chip's firmware, which
 # is not ours to put into the repository; linux-firmware has it
 extra_btd() {
-	tools/xcc -O2 -Wall -Wextra -o $R/usr/sbin/btd userland/btd/*.c -lcrypto -lutil -lm &&
+	tools/xcc -O2 -Wall -Wextra -o $R/usr/sbin/btd userland/btd/*.c obj/build/hard.o -lcrypto -lutil -lm &&
 	tools/xcc -O2 -Wall -Wextra -o $R/usr/bin/btctl userland/btctl/btctl.c || return 1
 	mkdir -p $R/etc/firmware/qca
 	for f in apbtfw11.tlv apnv11.bin; do
@@ -80,7 +88,7 @@ extra_btd() {
 # Wi-Fi: modemd starts the modem processor, which runs the Wi-Fi firmware.
 # That is Qualcomm's and not for the repository; linux-firmware has it
 extra_modemd() {
-	tools/xcc -O2 -Wall -Wextra -o $R/usr/sbin/modemd userland/modemd/*.c || return 1
+	tools/xcc -O2 -Wall -Wextra -o $R/usr/sbin/modemd userland/modemd/*.c obj/build/hard.o || return 1
 	mkdir -p $R/etc/firmware/wlan
 	for f in qcom/qcm2290/modem.mbn ath10k/WCN3990/hw1.0/qcm2290/wlanmdsp.mbn \
 	    ath10k/WCN3990/hw1.0/board-2.bin; do
@@ -101,7 +109,7 @@ extra_clocktest() {
 }
 # the clock: ntpd, and the CA certificates its constraints check
 extra_ntpd() {
-	$B prog usr.sbin/ntpd --out $R/usr/sbin/ntpd >/dev/null 2>&1 || return 1
+	$B prog usr.sbin/ntpd --hard --out $R/usr/sbin/ntpd >/dev/null 2>&1 || return 1
 	ln -sf ntpd $R/usr/sbin/ntpctl
 	cp etc/ntpd.conf $R/etc/
 	mkdir -p $R/etc/ssl && cp etc/cert.pem $R/etc/ssl/
@@ -143,6 +151,9 @@ extra_locale() { tools/build-locale.sh $R; }
 # kernel thread tests (tests/thr)
 extra_thrtest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/thrtest tests/thr/thrtest.c -lpthread
+}
+extra_malloctest() {
+	tools/xcc -O2 -Wall -Wno-free-nonheap-object -o $R/usr/bin/malloctest tests/malloc/malloctest.c -lpthread
 }
 extra_polltest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/polltest tests/poll/polltest.c -lpthread -lutil
@@ -232,6 +243,9 @@ extra_churntest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/churntest tests/fs/churntest.c
 }
 # parent and child stay apart after fork (tests/mem)
+extra_hugetest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/hugetest tests/mem/hugetest.c -lpthread
+}
 extra_thrmemtest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/thrmemtest tests/mem/thrmemtest.c -lpthread
 }
@@ -288,6 +302,7 @@ ln -sf ksh $R/bin/sh
 
 prog() {	# prog srcdir destdir name
 	eval "l=\$libs_$3"
+	case $HARD in *" $3 "*) l="$l --hard";; esac
 	$B prog $1/$3 $l --out $R/$2/$3 >/dev/null 2>&1 || fail="$fail $1/$3"
 }
 for p in $BIN; do prog bin bin $p; done

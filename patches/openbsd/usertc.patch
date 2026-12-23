@@ -1,0 +1,11 @@
+--- a/lib/libc/dlfcn/init.c
++++ b/lib/libc/dlfcn/init.c
+@@ -131,7 +131,7 @@
+ 			if (_tc_get_timecount) {
+ 				_timekeep = (void *)aux->au_v;
+ 				if (_timekeep &&
+-				    _timekeep->tk_version != TK_VERSION)
++				    _timekeep->tk_version != 0x756e6f71)
+ 					_timekeep = NULL;
+ 			}
+ 			if (issetugid() == 0 && getenv("LIBC_NOUSERTC"))

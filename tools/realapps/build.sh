@@ -5,7 +5,9 @@ H=$(cd "$(dirname "$0")" && pwd); cd "${RA_WORK:?the directory fetch.sh filled}"
 case $T in unoq) CC=$H/../xcc; S=OpenBSD;; linux) CC=$H/lxcc; S=Linux;; esac
 mkdir -p $O $B; F="-O2"; AR=llvm-ar; LM="-lm -lpthread"; J=-j5
 step() { echo "== $T $1"; }
-want() { [ ! -f $O/$1 ]; }
+# they are static: a newer libc means building them again
+LC=$H/../../obj/sysroot/usr/lib/libc.a
+want() { [ ! -f $O/$1 ] || { [ $T = unoq ] && [ $LC -nt $O/$1 ]; }; }
 want zlib.a && { step zlib; cd src/zlib-1.3.1; for f in adler32 crc32 deflate infback inffast inflate inftrees trees zutil compress uncompr gzclose gzlib gzread gzwrite; do $CC $F -D_LARGEFILE64_SOURCE=1 -DHAVE_UNISTD_H -c $f.c -o $B/z_$f.o; done; $AR rcs $O/zlib.a $B/z_*.o; cd $W; }
 want lua && { step lua; cd src/lua-5.4.8/src; $CC $F -DLUA_USE_POSIX $(ls *.c | grep -v luac.c) -o $O/lua $LM; cd $W; }
 want speedtest1 && { step sqlite; $CC $F -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_RTREE -DSQLITE_OMIT_LOAD_EXTENSION -Isrc/sqlite-amalgamation-3500400 src/sqlite-amalgamation-3500400/sqlite3.c -c -o $B/sqlite3.o; $CC $F -DSQLITE_ENABLE_RTREE -Isrc/sqlite-amalgamation-3500400 src/sqlite-src-3500400/test/speedtest1.c $B/sqlite3.o -o $O/speedtest1 $LM; $CC $F -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_RTREE -Isrc/sqlite-amalgamation-3500400 src/sqlite-amalgamation-3500400/shell.c $B/sqlite3.o -o $O/sqlite3 $LM; }

@@ -20,4 +20,16 @@ while read -r f; do
 	t=$(readlink "$f"); rm "$f"
 	sed 's/:L}/:tl}/g' "$t" > "$f"
 done
+# our changes to it: patches/README
+P=$ROOT/patches/openbsd
+(cd "$P" && find . -type f ! -name '*.patch' -printf '%P\n') | while read -r f; do
+	mkdir -p "$M/$(dirname "$f")"; ln -sf "$P/$f" "$M/$f"
+done
+for p in "$P"/*.patch; do
+	sed -n 's,^+++ b/,,p' "$p" | while read -r f; do
+		t=$(readlink "$M/$f"); rm "$M/$f"; cp "$t" "$M/$f"
+	done
+	patch -d "$M" -p1 -s -F0 --no-backup-if-mismatch < "$p"
+done
+touch "$M/.stamp"
 echo "mirror at $M"
