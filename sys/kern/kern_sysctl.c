@@ -178,8 +178,10 @@ do_sysctl(SYSARGS)
 			}
 			break;
 		}
-		if (mib[1] == KERN_SCHED_BORE) {
-			extern int sched_bore;
+		if (mib[1] == KERN_SCHED_BORE || mib[1] == KERN_HUGEFAULTS) {
+			extern int sched_bore, huge_faults_on;
+			int *on = mib[1] == KERN_SCHED_BORE ? &sched_bore :
+			    &huge_faults_on;
 			int v = 0;
 			if (unew != NULL && newlen > 0) {
 				if (newlen != sizeof(v)) {
@@ -194,10 +196,9 @@ do_sysctl(SYSARGS)
 					break;
 				}
 			}
-			err = out_int(uold, &oldlen, sched_bore);
+			err = out_int(uold, &oldlen, *on);
 			if (err == 0 && unew != NULL && newlen > 0)
-				__atomic_store_n(&sched_bore, v,
-				    __ATOMIC_RELAXED);
+				__atomic_store_n(on, v, __ATOMIC_RELAXED);
 			break;
 		}
 		if (mib[1] == 55 /* KERN_PROC_ARGS */) {

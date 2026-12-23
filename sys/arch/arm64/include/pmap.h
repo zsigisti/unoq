@@ -24,6 +24,14 @@ typedef struct pmap *pmap_t;
 
 #include <sys/mman.h>
 
+/* a user PTE without write access; one without any stays as it is */
+static inline uint64_t
+pte_readonly(uint64_t v)
+{
+	return (v & ATTR_AP_MASK) == ATTR_AP_KRO ? v :
+	    (v & ~ATTR_AP_MASK) | ATTR_AP_URO;
+}
+
 #define PMAP_CACHE_WB	0
 #define PMAP_CACHE_DEV	1
 #define PMAP_CACHE_NC	2
@@ -32,6 +40,8 @@ void	pmap_bootstrap(struct bootinfo *);
 uint64_t *pmap_l3_table(pmap_t, vaddr_t, int);
 void	pmap_prepare(pmap_t, vaddr_t);
 int	pmap_is_shared(pmap_t, vaddr_t);
+int	pmap_is_huge(pmap_t, vaddr_t);
+int	pmap_enter_huge(pmap_t, vaddr_t, paddr_t, int prot);
 int	pmap_share(pmap_t, pmap_t, vaddr_t);
 int	pmap_unshare(pmap_t, vaddr_t, int wait);
 void	pmap_drop_shared(pmap_t, vaddr_t);

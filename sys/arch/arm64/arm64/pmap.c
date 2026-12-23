@@ -59,11 +59,34 @@ pmap_bootstrap(struct bootinfo *bi)
 	__asm volatile("tlbi vmalle1is; dsb ish; isb" ::: "memory");
 }
 
+/*
+ * Large mappings: 2 MiB of private anonymous memory in one L2 block entry,
+ * which is one TLB entry where pages take 512.
+ *
+ * Every block has an L3 table in reserve, filled in with the same frames as
+ * pages (the first frame's vm_page remembers it).  Whoever only looks a PTE
+ * up is shown that table; whoever wants to change one calls pmap_unshare()
+ * first, as for a table shared since fork, and that puts the table in the
+ * block's place.  So going back to pages needs no memory and cannot fail,
+ * and nothing outside this file has to know about blocks.
+ */
+static inline int
+is_huge(uint64_t e)
+{
+	return (e & (ATTR_DESCR_MASK | ATTR_nG)) == (L2_BLOCK | ATTR_nG);
+}
+
+static inline paddr_t
+huge_table(uint64_t e)
+{
+	return (paddr_t)PHYS_TO_VM_PAGE(e & ATTR_ADDR_MASK)->next << PAGE_SHIFT;
+}
+
 /* Walk (and optionally build) to the L3 entry for va. */
 static uint64_t *
 pte_walk(uint64_t *l1, vaddr_t va, int create)
 {
-	uint64_t *l2, *l3;
+	uint64_t *l2, *l3, e2;
 	unsigned i1 = (va >> L1_SHIFT) & Ln_ADDR_MASK;
 	unsigned i2 = (va >> L2_SHIFT) & Ln_ADDR_MASK;
 	unsigned i3 = (va >> L3_SHIFT) & Ln_ADDR_MASK;
@@ -75,6 +98,9 @@ pte_walk(uint64_t *l1, vaddr_t va, int create)
 		dsb_ish();
 	}
 	l2 = pa2va(l1[i1] & ATTR_ADDR_MASK);
+	e2 = __atomic_load_n(&l2[i2], __ATOMIC_ACQUIRE);
+	if (is_huge(e2))
+		return (uint64_t *)pa2va(huge_table(e2)) + i3;
 	if ((l2[i2] & ATTR_DESCR_MASK) != L2_TABLE) {
 		if ((l2[i2] & ATTR_DESCR_MASK) == L2_BLOCK) {
 			/* split a 2M block into pages (kernel image) */
@@ -117,7 +143,9 @@ pte_attr(int prot, int cache, int user)
 	}
 	if (user) {
 		a |= ATTR_nG | ATTR_PXN;
-		a |= (prot & PROT_WRITE) ? ATTR_AP_URW : ATTR_AP_URO;
+		/* PROT_NONE: the page stays, the program can't get at it */
+		a |= (prot & PROT_WRITE) ? ATTR_AP_URW :
+		    (prot & (PROT_READ | PROT_EXEC)) ? ATTR_AP_URO : ATTR_AP_KRO;
 		if (!(prot & PROT_EXEC))
 			a |= ATTR_UXN;
 	} else {
@@ -305,6 +333,9 @@ pmap_prepare(pmap_t pm, vaddr_t va)
 				return;
 			}
 			slot = &l2[i2];
+			/* another fault got there first: nothing is empty */
+			if (is_huge(__atomic_load_n(slot, __ATOMIC_ACQUIRE)))
+				return;
 		}
 		paddr_t npa = pmap_steal_page();	/* may sleep */
 		int used = 0;
@@ -362,13 +393,105 @@ l2_slot(pmap_t pm, vaddr_t va)
 	    ((va >> L2_SHIFT) & Ln_ADDR_MASK);
 }
 
+/* Does changing a PTE around va take a pmap_unshare() first? */
 int
 pmap_is_shared(pmap_t pm, vaddr_t va)
 {
+	uint64_t *slot = l2_slot(pm, va), e;
+
+	if (slot == NULL)
+		return 0;
+	e = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+	return (e & L2_TBL_SHARED) != 0 || is_huge(e);
+}
+
+int
+pmap_is_huge(pmap_t pm, vaddr_t va)
+{
 	uint64_t *slot = l2_slot(pm, va);
 
-	return slot != NULL && (__atomic_load_n(slot, __ATOMIC_ACQUIRE) &
-	    L2_TBL_SHARED) != 0;
+	return slot != NULL && is_huge(__atomic_load_n(slot, __ATOMIC_ACQUIRE));
+}
+
+/*
+ * Map the 2 MiB at va (aligned) to the 512 frames at pa, if nothing is
+ * mapped there.  The address space is locked shared; may sleep.
+ * Returns 0 if something is there, or no memory for a table was left.
+ */
+int
+pmap_enter_huge(pmap_t pm, vaddr_t va, paddr_t pa, int prot)
+{
+	uint64_t *slot, *l3, e, a = pte_attr(prot, PMAP_CACHE_WB, 1);
+	paddr_t t = 0, npa;
+
+	while ((slot = l2_slot(pm, va)) == NULL) {
+		uint64_t *s1 = &pm->pm_l1[(va >> L1_SHIFT) & Ln_ADDR_MASK];
+
+		npa = pmap_steal_page();
+		spin_lock(&pm->pm_lock);
+		if (*s1 == 0) {
+			dsb_ish();
+			__atomic_store_n(s1, npa | L1_TABLE, __ATOMIC_RELEASE);
+			npa = 0;
+		}
+		spin_unlock(&pm->pm_lock);
+		if (npa != 0)
+			uvm_page_free_pa(npa);
+	}
+	if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) == 0 &&
+	    (t = uvm_pages_alloc(0, 0)) == 0)
+		return 0;
+	spin_lock(&pm->pm_lock);
+	e = *slot;
+	if (e != 0) {
+		/* a table left from an earlier mapping will do, if empty */
+		npa = e & ATTR_ADDR_MASK;
+		l3 = pa2va(npa);
+		if ((e & ATTR_DESCR_MASK) != L2_TABLE || (e & L2_TBL_SHARED))
+			goto no;
+		for (int i = 0; i < Ln_ENTRIES; i++)
+			if (l3[i] != 0)
+				goto no;
+		__atomic_store_n(slot, 0, __ATOMIC_RELEASE);
+		pmap_tlb_flush_asid(pm);
+	} else {
+		if ((npa = t) == 0)
+			goto no;	/* it was there a moment ago */
+		t = 0;
+		l3 = pa2va(npa);
+	}
+	for (int i = 0; i < Ln_ENTRIES; i++)
+		l3[i] = (pa + ((paddr_t)i << L3_SHIFT)) | a;
+	PHYS_TO_VM_PAGE(pa)->next = npa >> PAGE_SHIFT;
+	dsb_ish();
+	__atomic_store_n(slot, pa | (a & ~ATTR_DESCR_MASK) | L2_BLOCK,
+	    __ATOMIC_RELEASE);
+	dsb_ish();
+	__asm volatile("isb");
+	pm->pm_resident += Ln_ENTRIES;
+	spin_unlock(&pm->pm_lock);
+	if (t != 0)
+		uvm_page_free_pa(t);
+	return 1;
+no:
+	spin_unlock(&pm->pm_lock);
+	if (t != 0)
+		uvm_page_free_pa(t);
+	return 0;
+}
+
+/* A block back to pages.  pm_lock held, or the address space exclusively. */
+static void
+huge_split(pmap_t pm, uint64_t *slot, vaddr_t va)
+{
+	paddr_t t = huge_table(*slot);
+
+	/* break before make: who faults meanwhile waits for pm_lock */
+	__atomic_store_n(slot, 0, __ATOMIC_RELEASE);
+	dsb_ish();
+	pmap_tlb_flush_va(pm, va);
+	__atomic_store_n(slot, t | L2_TABLE, __ATOMIC_RELEASE);
+	dsb_ish();
 }
 
 /*
@@ -383,6 +506,8 @@ pmap_share(pmap_t opm, pmap_t npm, vaddr_t va)
 	unsigned i1 = (va >> L1_SHIFT) & Ln_ADDR_MASK;
 	int changed = 0;
 
+	if (os != NULL && is_huge(*os))
+		huge_split(opm, os, va);
 	if (os == NULL || (*os & ATTR_DESCR_MASK) != L2_TABLE)
 		return 0;
 	if (l1[i1] == 0) {
@@ -419,8 +544,7 @@ table_copy(uint64_t *t, uint64_t *n)
 			uvm_page_ref(v & ATTR_ADDR_MASK);
 			/* read-only pages too: mprotect may come later */
 			if (!(v & ATTR_SW_COW)) {
-				v = (v & ~ATTR_AP_MASK) | ATTR_AP_URO |
-				    ATTR_SW_COW;
+				v = pte_readonly(v) | ATTR_SW_COW;
 				t[i] = v;
 			}
 		}
@@ -429,7 +553,8 @@ table_copy(uint64_t *t, uint64_t *n)
 }
 
 /*
- * Make the table around va pm's own, if it is shared.  The address space
+ * Make the table around va pm's own, if it is shared, and make it a table,
+ * if it is a large mapping.  The address space
  * is locked, shared or exclusive.  Without `wait' it does not sleep for
  * memory: returns 0 if there was none and the table is still shared.
  */
@@ -440,6 +565,13 @@ pmap_unshare(pmap_t pm, vaddr_t va, int wait)
 	paddr_t npa = 0, t;
 	struct spinlock *pl;
 
+	if (slot != NULL && is_huge(__atomic_load_n(slot, __ATOMIC_ACQUIRE))) {
+		spin_lock(&pm->pm_lock);
+		if (is_huge(*slot))
+			huge_split(pm, slot, va);
+		spin_unlock(&pm->pm_lock);
+		return 1;
+	}
 	while (slot != NULL && (__atomic_load_n(slot, __ATOMIC_ACQUIRE) &
 	    L2_TBL_SHARED)) {
 		spin_lock(&pm->pm_lock);
@@ -510,13 +642,25 @@ table_drop(paddr_t t)
 	uvm_page_free_pa(t);
 }
 
-/* munmap of the whole 2 MiB around va, whose table is shared. */
+/* munmap of the whole 2 MiB around va, whose table is shared or which are
+ * one large mapping. */
 void
 pmap_drop_shared(pmap_t pm, vaddr_t va)
 {
 	uint64_t *slot = l2_slot(pm, va), e = *slot;
 	uint64_t *l3 = pa2va(e & ATTR_ADDR_MASK);
 
+	if (is_huge(e)) {
+		paddr_t t = huge_table(e);
+
+		__atomic_store_n(slot, 0, __ATOMIC_RELEASE);
+		dsb_ish();
+		pmap_tlb_flush_va(pm, va);
+		pm->pm_resident -= Ln_ENTRIES;
+		uvm_pages_unref(e & ATTR_ADDR_MASK, L2_SHIFT - PAGE_SHIFT);
+		uvm_page_free_pa(t);
+		return;
+	}
 	for (int i = 0; i < Ln_ENTRIES; i++)
 		if (l3[i] & 1)
 			pm->pm_resident--;
@@ -572,9 +716,10 @@ pmap_enter_new(pmap_t pm, vaddr_t va, const paddr_t *pa, int n, int prot, int fl
 	uint64_t a = pte_attr(prot, PMAP_CACHE_WB, 1);
 	int done = 0;
 
-	KASSERT(!pmap_is_shared(pm, va));
+	/* a large one is full, which the loop below finds */
+	KASSERT(!pmap_is_shared(pm, va) || pmap_is_huge(pm, va));
 	if (flags & (PMAP_COW | PMAP_FCLEAN))
-		a = (a & ~ATTR_AP_MASK) | ATTR_AP_URO |
+		a = pte_readonly(a) |
 		    (flags & PMAP_COW ? ATTR_SW_COW : 0) |
 		    (flags & PMAP_FCLEAN ? ATTR_SW_FCLEAN : 0);
 	if (prot & PROT_EXEC) {
@@ -615,9 +760,9 @@ pmap_enter(pmap_t pm, vaddr_t va, paddr_t pa, int prot, int flags)
 
 	KASSERT(!pmap_is_shared(pm, va));	/* pmap_prepare/unshare first */
 	if (flags & PMAP_COW)
-		e = (e & ~ATTR_AP_MASK) | ATTR_AP_URO | ATTR_SW_COW;
+		e = pte_readonly(e) | ATTR_SW_COW;
 	if (flags & PMAP_FCLEAN)
-		e = (e & ~ATTR_AP_MASK) | ATTR_AP_URO | ATTR_SW_FCLEAN;
+		e = pte_readonly(e) | ATTR_SW_FCLEAN;
 	if (!(old & 1))
 		pm->pm_resident++;
 	else if ((old & ATTR_ADDR_MASK) != (e & ATTR_ADDR_MASK)) {

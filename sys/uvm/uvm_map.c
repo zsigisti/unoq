@@ -310,6 +310,7 @@ uvm_init(void)
 	memcpy((void *)PHYS_TO_DMAP(sigcode_pa), sigcode, esigcode - sigcode);
 	dcache_wb_poc(PHYS_TO_DMAP(sigcode_pa), PAGE_SIZE);
 	icache_sync();
+	tk_init((char *)PHYS_TO_DMAP(sigcode_pa) + SIGCODE_TK);
 }
 
 struct vmspace *
@@ -557,6 +558,10 @@ uvm_map_locked(struct vmspace *vm, vaddr_t *vap, size_t len, int prot, int flags
 	vaddr_t va;
 	int err;
 
+	const int nomerge = ME_SHARED | ME_STACK | ME_SIGCODE | ME_GUARD |
+	    ME_IMMUTABLE;
+	struct vm_map_entry *prev;
+
 	len = round_page(len);
 	if (len == 0)
 		return EINVAL;
@@ -569,9 +574,40 @@ uvm_map_locked(struct vmspace *vm, vaddr_t *vap, size_t len, int prot, int flags
 		    (err = uvm_unmap_locked(vm, va, va + len)) != 0)
 			return err;
 	} else {
-		va = find_space(vm, *vap, len);
+		va = 0;
+		/* big anonymous memory where huge_fault() can work */
+		if (len >= L2_SIZE && vp == NULL && *vap == 0 &&
+		    !(flags & nomerge) &&
+		    (va = find_space(vm, 0, len + L2_SIZE)) != 0)
+			va = (va + L2_OFFSET) & ~(vaddr_t)L2_OFFSET;
+		if (va == 0)
+			va = find_space(vm, *vap, len);
 		if (va == 0)
 			return ENOMEM;
+	}
+	/*
+	 * Anonymous memory next to more of the same is one mapping: heaps
+	 * grow in small steps, and huge_fault() wants 2 MiB in one entry.
+	 */
+	if (vp == NULL && !(flags & nomerge)) {
+		TAILQ_FOREACH(ent, &vm->vm_entries, e_list)
+			if (ent->e_start >= va + len)
+				break;
+		prev = ent != NULL ? TAILQ_PREV(ent, entrylist, e_list) :
+		    TAILQ_LAST(&vm->vm_entries, entrylist);
+		if (prev != NULL && prev->e_end == va && prev->e_vp == NULL &&
+		    prev->e_prot == prot && prev->e_flags == flags) {
+			prev->e_end = va + len;
+			*vap = va;
+			return 0;
+		}
+		if (ent != NULL && ent->e_start == va + len &&
+		    ent->e_vp == NULL && ent->e_prot == prot &&
+		    ent->e_flags == flags) {
+			ent->e_start = va;
+			*vap = va;
+			return 0;
+		}
 	}
 	n = entry_alloc();
 	n->e_start = va;
@@ -937,6 +973,44 @@ zero_around(struct vmspace *vm, struct vm_map_entry *e, vaddr_t va)
 	return 0;
 }
 
+/*
+ * The first touch of 2 MiB (aligned) of plain anonymous memory gets all of
+ * it, as one mapping, while memory is plentiful.  The A53's TLB reaches 2 MiB
+ * with pages: programs that walk more than that at random spent 15-20% of
+ * their time in table walks.  Returns 0 when va got mapped.
+ */
+int huge_faults_on = 1;		/* kern.1004 */
+
+static int
+huge_fault(struct vmspace *vm, struct vm_map_entry *e, vaddr_t va)
+{
+	const int order = L2_SHIFT - PAGE_SHIFT;
+	vaddr_t base = va & ~(vaddr_t)L2_OFFSET;
+	size_t total, nfree;
+	uint64_t *pte;
+	paddr_t blk;
+
+	if (!huge_faults_on || e->e_vp != NULL ||
+	    e->e_prot != (PROT_READ | PROT_WRITE) ||
+	    (e->e_flags & (ME_SHARED | ME_STACK | ME_SIGCODE | ME_GUARD)) ||
+	    base < e->e_start || base + L2_SIZE > e->e_end)
+		return -1;
+	/* a cheap look before the real one: pages come from the start mostly */
+	if ((pte = pmap_pte_raw(vm->vm_pmap, base)) != NULL && (*pte != 0 ||
+	    (va > base && pmap_pte_raw(vm->vm_pmap, va - PAGE_SIZE)[0] != 0)))
+		return -1;
+	uvm_page_stats(&total, &nfree);
+	if (nfree < total / 4 || (blk = uvm_pages_alloc(order, UVM_ZERO)) == 0)
+		return -1;
+	uvm_pages_split(blk, order);
+	if (!pmap_enter_huge(vm->vm_pmap, base, blk, e->e_prot)) {
+		uvm_pages_unref(blk, order);
+		return -1;
+	}
+	__atomic_add_fetch(&vm->vm_rss, Ln_ENTRIES, __ATOMIC_RELAXED);
+	return 0;
+}
+
 static int
 fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
 {
@@ -964,6 +1038,8 @@ fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
 	 * the process its own table right now, and a pointer into the old
 	 * one would lead to entries, and pages, that are no longer ours.
 	 */
+	if (pmap_is_huge(vm->vm_pmap, va))
+		return 0;	/* another thread's fault just mapped it */
 	if (pmap_is_shared(vm->vm_pmap, va)) {
 		/*
 		 * The page table is another process's too, since fork.  It
@@ -1063,7 +1139,7 @@ fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
 	if (e->e_vp && va - e->e_start < (vaddr_t)e->e_filesz &&
 	    fault_around(vm, e, va) == 0)
 		return 0;
-	if (zero_around(vm, e, va) == 0)
+	if (huge_fault(vm, e, va) == 0 || zero_around(vm, e, va) == 0)
 		return 0;
 	u_int gen = vm->vm_gen;
 	if (t0)
@@ -1220,9 +1296,8 @@ fork_private(pmap_t opm, pmap_t npm, struct vm_map_entry *e)
 				    (v & ATTR_SW_FCLEAN))
 					continue;
 				uvm_page_ref(v & ATTR_ADDR_MASK);
-				if ((v & ATTR_AP_MASK) != ATTR_AP_URO) {
-					v = (v & ~ATTR_AP_MASK) | ATTR_AP_URO |
-					    ATTR_SW_COW;
+				if (v != pte_readonly(v)) {
+					v = pte_readonly(v) | ATTR_SW_COW;
 					ot[i] = v;
 					changed = 1;
 				} else if (!(v & ATTR_SW_COW)) {

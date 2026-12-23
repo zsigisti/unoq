@@ -15,6 +15,8 @@ struct proc;
 #define USRSTACK		0x0000007ffff00000UL
 #define MAXSSIZ			(8UL << 20)
 #define SIGCODE_VA		(USRSTACK + 0x10000)	/* above the stack */
+#define SIGCODE_TK		2048	/* in that page: the clock (kern_time.c) */
+void	tk_init(void *);
 /*
  * struct ps_strings at the very top of the stack, as OpenBSD has it:
  * libc's setproctitle() writes it and pthread_stackseg_np() takes its

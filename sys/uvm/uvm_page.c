@@ -299,6 +299,29 @@ uvm_page_unref(paddr_t pa)
 	return r;
 }
 
+/* One reference less on each page of a block that was split (it may still
+ * be in one piece: then it goes back as that). */
+void
+uvm_pages_unref(paddr_t pa, int order)
+{
+	struct vm_page *pg = PHYS_TO_VM_PAGE(pa);
+	int n = 1 << order, i;
+
+	for (i = 0; i < n; i++)
+		if (__atomic_load_n(&pg[i].refs, __ATOMIC_ACQUIRE) != 1)
+			break;
+	if (i == n) {
+		for (i = 0; i < n; i++) {
+			pg[i].refs = 0;
+			pg[i].flags = 0;
+		}
+		uvm_pages_free(pa, order);
+		return;
+	}
+	for (i = 0; i < n; i++)
+		uvm_page_unref(pa + ((paddr_t)i << PAGE_SHIFT));
+}
+
 void
 uvm_page_stats(size_t *total, size_t *free)
 {

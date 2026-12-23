@@ -8,6 +8,7 @@
 #include <sys/types.h>
 
 #define KERN_SCHED_BORE		1002	/* int: 1 BORE burst penalty on, 0 off */
+#define KERN_HUGEFAULTS		1004	/* int: 1 back big anonymous memory with 2 MiB pages */
 #define KERN_FAULTPROF		1003	/* struct faultprof; write 1/0 to turn on/off (resets) */
 
 /* page-fault phase profile (kern.1003), counter ticks summed over faults */

@@ -25,6 +25,7 @@ void	uvm_pages_free(paddr_t, int order);
 struct vm_page *PHYS_TO_VM_PAGE(paddr_t);
 void	uvm_page_ref(paddr_t);
 int	uvm_page_unref(paddr_t);	/* frees on last ref, returns new count */
+void	uvm_pages_unref(paddr_t, int order);	/* a block split into pages */
 void	uvm_page_stats(size_t *total, size_t *free);
 size_t	uvm_page_nfree(void);
 paddr_t	uvm_page_alloc_wait(int flags);	/* sleeps for the pagedaemon; 0 = none */
