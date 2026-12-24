@@ -243,9 +243,11 @@ extra_nameracetest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/nameracetest tests/namerace/nameracetest.c
 	tools/xcc -O2 -Wall -o $R/usr/bin/unlinkrace tests/namerace/unlinkrace.c
 }
-# killing and reaping a group of hogs must not stall (tests/wait)
+# killing and reaping a group of hogs must not stall, SIGKILL ends a process
+# that is just being stopped (tests/wait)
 extra_reaptest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/reaptest tests/wait/reaptest.c
+	tools/xcc -O2 -Wall -o $R/usr/bin/stopkill tests/wait/stopkill.c -lpthread
 }
 # create/write/unlink cost must stay flat (tests/fs)
 extra_churntest() {

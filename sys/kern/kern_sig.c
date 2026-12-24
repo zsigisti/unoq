@@ -160,6 +160,10 @@ process_continue(struct process *pr)
 			PFLAG_CLR(q, P_SUSPSIG);
 			if (q->p_stat == SSTOP)
 				setrunnable_locked(q);
+			/* asleep again: signals that came while stopped */
+			if (q->p_stat == SSLEEP && (q->p_flag & P_SINTR) &&
+			    (sigpending_of(q) & ~q->p_sigmask))
+				unsleep(q);
 		}
 	spin_unlock(&sched_lock);
 }
@@ -316,15 +320,21 @@ thread_stop_self(struct proc *p)
 	PFLAG_CLR(p, P_SUSPSIG);
 }
 
-/* Job-control stop of the whole process, by thread p taking signal sig. */
+/*
+ * Job-control stop of the whole process, by thread p taking signal sig.
+ * Called with proctree_mtx and ps_mtx held since sig was taken off the
+ * pending ones, returns without them.  In between the process would look
+ * neither about to stop nor stopped: a SIGCONT or SIGKILL then found
+ * nothing to continue, and the process stopped for good, SIGKILL pending.
+ */
 static void
 proc_stop(struct proc *p, int sig)
 {
 	struct process *pr = p->p_p;
 	struct proc *q;
 
-	PROCTREE_LOCK();
-	mtx_enter(&pr->ps_mtx);
+	MUTEX_ASSERT_LOCKED(&proctree_mtx);
+	MUTEX_ASSERT_LOCKED(&pr->ps_mtx);
 	pr->ps_xstat = sig;
 	PSFLAG_SET(pr, PS_STOPPED);
 	PSFLAG_CLR(pr, (PS_WAITED | PS_CONTINUED));
@@ -402,9 +412,7 @@ cursig(struct proc *p)
 				siginfo_t si;
 				sigtake(p, sig, &si);
 				pr->ps_ptsig = sig;
-				mtx_leave(&pr->ps_mtx);
-				PROCTREE_UNLOCK();
-				proc_stop(p, sig);
+				proc_stop(p, sig);	/* unlocks both */
 				mtx_enter(&pr->ps_mtx);
 				if (!(pr->ps_flags & PS_TRACED) &&
 				    pr->ps_ptsig == 0) {
@@ -448,10 +456,12 @@ cursig(struct proc *p)
 				pr->ps_siglist &= ~sigmask(sig);
 				orphan = (prop & SA_TTYSTOP) && pr->ps_pgrp &&
 				    pr->ps_pgrp->pg_jobc == 0;
+				if (!orphan) {
+					proc_stop(p, sig);	/* unlocks both */
+					continue;
+				}
 				mtx_leave(&pr->ps_mtx);
 				PROCTREE_UNLOCK();
-				if (!orphan)
-					proc_stop(p, sig);
 				continue;
 			}
 			if (prop & SA_IGNORE) {
@@ -472,6 +482,24 @@ int
 issignal(struct proc *p)
 {
 	return cursig(p);
+}
+
+/*
+ * With sched_lock held, on the way into an interruptible sleep: is there
+ * anything for sleep_signal_check(), or a signal that sigwait diverted?
+ * As cursig(), it leaves a vfork child's stops alone, or a sleep that
+ * looks until there is nothing left would never begin.
+ */
+int
+sleep_interrupted(struct proc *p)
+{
+	struct process *pr = p->p_p;
+	sigset_t pend = sigpending_of(p) & (~p->p_sigmask | p->p_sigdivert);
+
+	if (pr->ps_flags & PS_PPWAIT)
+		pend &= ~STOPSIGMASK;
+	return pend != 0 || (pr->ps_flags & PS_STOPPED) ||
+	    (pr->ps_single != NULL && pr->ps_single != p);
 }
 
 /*

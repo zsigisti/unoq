@@ -813,7 +813,7 @@ sleep_common(const volatile void *chan, int pri, const char *wmesg,
 	 */
 	if ((pri & PCATCH) && unlock == NULL) {
 		if ((err = sleep_signal_check(p)) != 0)
-			goto signalled_unlock;
+			return err;
 	}
 	/*
 	 * Get on the sleep queue before letting go of the interlock: the
@@ -825,13 +825,11 @@ sleep_common(const volatile void *chan, int pri, const char *wmesg,
 	/*
 	 * A signal, stop or single-threading posted since the check: the
 	 * poster changed it before taking sched_lock, so it is visible here,
-	 * and anything later finds us asleep and wakes us.  sigwait's
-	 * diverted (blocked) signals count too.
+	 * and anything later finds us asleep and wakes us.  Look again after
+	 * each check, until there is nothing: a SIGCONT can take back the
+	 * stop we saw, and a SIGKILL come right after.
 	 */
-	if ((pri & PCATCH) && (((p->p_siglist | p->p_p->ps_siglist) &
-	    (~p->p_sigmask | p->p_sigdivert)) ||
-	    (p->p_p->ps_flags & PS_STOPPED) ||
-	    (p->p_p->ps_single != NULL && p->p_p->ps_single != p))) {
+	while ((pri & PCATCH) && sleep_interrupted(p)) {
 		spin_unlock(&sched_lock);
 		if (unlock != NULL) {
 			/* the interlock goes first; the caller rechecks */
@@ -841,7 +839,9 @@ sleep_common(const volatile void *chan, int pri, const char *wmesg,
 			return sleep_signal_check(p);
 		}
 		if ((err = sleep_signal_check(p)) != 0)
-			goto signalled_unlock;
+			return err;
+		if ((p->p_siglist | p->p_p->ps_siglist) & p->p_sigdivert)
+			return 0;	/* what sigwait waits for is here */
 		spin_lock(&sched_lock);
 	}
 	if (done != NULL && done(darg)) {	/* never with an interlock */
@@ -892,15 +892,6 @@ sleep_common(const volatile void *chan, int pri, const char *wmesg,
 	if ((pri & PCATCH) && (err = sleep_signal_check(p)) != 0)
 		return err;
 	return 0;
-
-signalled_unlock:
-	/* a signal arrived before we slept: still give up the interlock */
-	if (unlock) {
-		daif = unlock(arg);
-		if (daif != INTR_KEEP)
-			intr_restore(daif);
-	}
-	return err;
 }
 
 static void wake(struct proc *);

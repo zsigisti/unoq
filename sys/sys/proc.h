@@ -432,6 +432,7 @@ void	 execsigs(struct proc *);
 void	 sigexit(struct proc *, int) __dead;
 void	 sigabort(struct proc *);
 int	 cursig(struct proc *);
+int	 sleep_interrupted(struct proc *);
 int	 sleep_signal_check(struct proc *);
 void	 child_stopped(struct proc *);
 void	 proc_stop_check(struct proc *);
