@@ -37,6 +37,7 @@ rm -rf $W/root && mkdir -p $W/root
 (cd $W/root && zstd -dc ../initrd.debian | cpio -idm --quiet)
 cp "$script" $W/root/bench.sh
 for f in "$@"; do cp "$f" $W/root/; done
+date +%s > $W/root/now
 [ -z "$LXB_OVERLAY" ] || cp -a "$LXB_OVERLAY/." $W/root/
 cat > $W/root/bench-init <<'EOF'
 #!/bin/sh
@@ -49,13 +50,16 @@ mount -t devtmpfs devtmpfs /dev
 # unoq arms the Qualcomm watchdog (30 s bite) and it can survive the reboot into
 # Linux; qcom-wdt sees it running and the watchdog core keeps petting it
 modprobe qcom-wdt 2>/dev/null || modprobe qcom_wdt 2>/dev/null
+# no battery behind the clock: left at 1970, git finds every file newer than
+# its index and reads them all again at each status and commit
+date -s @$(cat /now) >/dev/null
 mkdir -p /esp /tmp
 i=0
 while [ ! -b /dev/mmcblk0p67 ] && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done
 mount -t vfat /dev/mmcblk0p67 /esp && {
 	export OUT=/esp/EFI/lxbench/out
 	rm -rf $OUT; mkdir -p $OUT
-	{ uname -a; nproc; cat /proc/cmdline; head -20 /proc/cpuinfo
+	{ uname -a; date; nproc; cat /proc/cmdline; head -20 /proc/cpuinfo
 	  cat /proc/meminfo | head -3; } > $OUT/system.txt 2>&1
 	cd / && sh /bench.sh > $OUT/bench.log 2>&1
 	dmesg > $OUT/dmesg.txt
