@@ -376,6 +376,30 @@ tcp_input_mlist(struct mbuf_list *ml, int af)
 }
 
 /*
+ * unoq: does our own interface still have a lot to send?  Then a bigger
+ * window sends nothing sooner; it only fills the queue until packets are
+ * dropped, and one dropped here costs a slow start (about 50 ms on the USB
+ * link).  Small windows may grow all the same, so that a new connection
+ * gets its share next to a busy one.
+ */
+static int
+tcp_sendq_deep(struct tcpcb *tp)
+{
+	struct rtentry *rt = tp->t_inpcb->inp_route.ro_rt;
+	struct ifnet *ifp;
+	int deep = 0;
+
+	if (rt == NULL || tp->snd_cwnd < 32 * tp->t_maxseg)
+		return (0);
+	smr_read_enter();
+	ifp = if_get_smr(rt->rt_ifidx);
+	if (ifp != NULL)
+		deep = ifq_len(&ifp->if_snd) >= ifp->if_snd.ifq_maxlen / 4;
+	smr_read_leave();
+	return (deep);
+}
+
+/*
  * TCP input routine, follows pages 65-76 of the
  * protocol specification dated September, 1981 very closely.
  */
@@ -1734,7 +1758,8 @@ trimthenstep6:
 
 		if (cw > tp->snd_ssthresh)
 			incr = max(incr * incr / cw, 1);
-		if (tp->t_dupacks < tcprexmtthresh)
+		if (tp->t_dupacks < tcprexmtthresh &&
+		    !tcp_sendq_deep(tp))
 			tp->snd_cwnd = ulmin(cw + incr,
 			    TCP_MAXWIN << tp->snd_scale);
 		}

@@ -143,7 +143,7 @@ ecm_attach(void)
 	ifp->if_qstart = ecm_start;
 	ifp->if_ioctl = ecm_ioctl;
 	ifp->if_hardmtu = ETHERMTU;
-	ifq_init_maxlen(&ifp->if_snd, 64);
+	ifq_init_maxlen(&ifp->if_snd, IFQ_MAXLEN);
 
 	srw_enter(&ifnet_lock);		/* interface configuration */
 	if_attach(ifp);
