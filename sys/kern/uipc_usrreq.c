@@ -371,6 +371,7 @@ uipc_bind(struct socket *so, struct mbuf *nam, struct proc *p)
 
 	/* unoq: its own namei()/VOP interface, no vnode locks */
 	ndinit(&nd, CREATE, 0, p, AT_FDCWD, soun->sun_path);
+	nd.ni_pledge = PLEDGE_UNIX;
 
 	rw_enter_write(&unp_vnlock);
 	error = namei(&nd);
@@ -856,6 +857,8 @@ unp_connect(struct socket *so, struct mbuf *nam, struct proc *p)
 		return (error);
 
 	ndinit(&nd, LOOKUP, FOLLOW, p, AT_FDCWD, soun->sun_path);
+	nd.ni_pledge = PLEDGE_UNIX;
+	nd.ni_unveil = UNVEIL_WRITE;
 
 	unp->unp_flags |= UNP_CONNECTING;
 

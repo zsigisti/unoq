@@ -142,7 +142,15 @@ struct process {
 
 	/* kbind(2): ld.so's lazy binding (sys_process.c) */
 	u_long			ps_kbind_addr;	/* the one PC allowed to call it */
+#define	BOGO_PC		((u_long)-1)	/* or nobody any more */
 	uint64_t		ps_kbind_cookie;
+
+	/* pledge(2), unveil(2): kern_pledge.c, kern_unveil.c; ps_mtx */
+	uint64_t		ps_pledge;	/* promises, with PS_PLEDGE */
+	uint64_t		ps_execpledge;	/* the next program's */
+	struct unveil		*ps_unveil;	/* what it sees; NULL: all */
+	u_int			ps_nunveil;
+	int			ps_uvdone;	/* unveil(NULL, NULL) */
 };
 
 struct proc {
@@ -211,6 +219,9 @@ struct proc {
 	siginfo_t		p_si[NSIG];	/* info for p_siglist */
 	int			p_sigwait;	/* signal diverted to us */
 
+	uint64_t		p_pledge;	/* ps_pledge at the system call */
+	int			p_pledge_syscall;
+
 	uint64_t		p_uticks, p_sticks;
 	uint64_t		p_tcb;		/* tpidr_el0 */
 	char			p_name[MAXCOMLEN + 1];	/* setthrname */
@@ -249,6 +260,8 @@ struct proc {
 #define PS_ZOMBIE	0x00040000	/* dead, waiting for wait4 */
 #define PS_CONTINUED	0x20000000	/* continued, not yet waited for */
 #define PS_STOPPED	0x40000000	/* stopped by a signal */
+#define PS_PLEDGE	0x00100000	/* called pledge(2) */
+#define PS_EXECPLEDGE	0x00400000	/* so will the next program */
 #define PS_LINUX	0x00000080	/* Linux binary: linux_sysent ABI */
 
 /* single_thread_set() modes */
@@ -417,6 +430,7 @@ void	 postsig(struct proc *, int);
 void	 siginit(struct sigacts *);
 void	 execsigs(struct proc *);
 void	 sigexit(struct proc *, int) __dead;
+void	 sigabort(struct proc *);
 int	 cursig(struct proc *);
 int	 sleep_signal_check(struct proc *);
 void	 child_stopped(struct proc *);

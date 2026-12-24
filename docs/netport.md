@@ -46,7 +46,7 @@ Set these feature switches to off: `NPF`, `NBPFILTER` (until phase 5), `NCARP`, 
 | percpu/counters | none | Use OpenBSD's own non-MULTIPROCESSOR `percpu.h` branch. |
 | ifq/ifiq | none | Port `net/ifq.c` as is. It only needs mutex and task. |
 | kstat | none | Off (`NKSTAT`=0). |
-| pledge/unveil/ktrace | `kern_misc.c:sys_pledge` returns 0 | Stubs: `pledge_socket`, `pledge_sendit`, `pledge_sockopt`, `pledge_fail`, `pledge_sendfd`/`pledge_recvfd` return 0; `KTRPOINT` is 0. |
+| pledge/unveil/ktrace | `kern_misc.c:sys_pledge` returned 0 | Stubs at first; since 2026-12-24 the real `kern_pledge.c` and an own `kern_unveil.c`. |
 | sysctl | `kern_sysctl.c:sys_sysctl` handles kern/hw/vm only | Add a `CTL_NET` case that calls OpenBSD's `net_sysctl`. Port the `sysctl_int_bounded`, `sysctl_bounded_arr`, `sysctl_rdstruct` and `sysctl_struct` helpers. Add `KERN_FILE` (73): netstat finds sockets with `kvm_getfiles(KERN_FILE_BYFILE, DTYPE_SOCKET)` (`usr.bin/netstat/inet.c:150`). |
 | file layer | `sys/file.h` has its own `fileops` with `fo_poll`; `kern_descrip.c` has `falloc(void)`/`fd_install` | Thin adaptation layer, `uipc_compat.c`. Add `falloc(p,&fp,&fd)`, `fdinsert`, `fdplock`, `FREF`/`FRELE`. Add to `struct file`: `f_cred`, `f_mtx`, `f_rxfer`/`f_rbytes`/`f_wxfer`/`f_wbytes`. Give `fileops` a `fo_kqfilter` slot. For AF_UNIX file passing (`unp_gc`), add a global list of open files and a socket-to-file lookup. |
 | poll | `sys_generic.c:pollscan`; any `wakeup` also wakes `&selchan` | Write `soo_poll` (~40 lines, built on `soreadable`/`sowriteable`). Make `knote_locked` call `wakeup(&selchan)`. Without that, pollers only notice changes on their 100 ms re-check. |

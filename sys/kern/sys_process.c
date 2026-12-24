@@ -543,7 +543,6 @@ ptrace_copying(struct proc *p, struct process *tr, int req, caddr_t addr,
  * another cookie, kills the process with SIGILL (OpenBSD's rules).  A
  * NULL param disables kbind for the process (lazy binding off).
  */
-#define BOGO_PC	((u_long)-1)
 
 int
 sys_kbind(struct proc *p, uint64_t *args, register_t *retval)

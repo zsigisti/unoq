@@ -59,8 +59,6 @@ sys_sched_yield(SYSARGS)
 }
 
 /* Security hooks that would only restrict: accepted, not enforced yet. */
-int sys_pledge(SYSARGS) { return 0; }
-int sys_unveil(SYSARGS) { return 0; }
 int sys_pinsyscalls(SYSARGS) { return 0; }
 /* utrace(2): kern_ktrace.c */
 

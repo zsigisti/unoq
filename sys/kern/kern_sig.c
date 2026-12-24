@@ -5,6 +5,7 @@
 #include <sys/systm.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
+#include <sys/pledge.h>
 #include <sys/uio.h>
 #include <sys/ktrace.h>
 #include <sys/signal.h>
@@ -551,6 +552,21 @@ postsig(struct proc *p, int sig)
 	mtx_leave(&pr->ps_mtx);
 }
 
+/* SIGABRT that nothing catches or blocks, for pledge(2) */
+void
+sigabort(struct proc *p)
+{
+	struct sigacts *ps = p->p_p->ps_sigacts;
+
+	mtx_enter(&p->p_p->ps_mtx);
+	ps->ps_sigact[SIGABRT].sa_handler = SIG_DFL;
+	ps->ps_sigcatch &= ~sigmask(SIGABRT);
+	ps->ps_sigignore &= ~sigmask(SIGABRT);
+	p->p_sigmask &= ~sigmask(SIGABRT);
+	mtx_leave(&p->p_p->ps_mtx);
+	ptsignal_info(p->p_p, p, SIGABRT, NULL, STHREAD);
+}
+
 void
 sigexit(struct proc *p, int sig)
 {
@@ -889,6 +905,8 @@ sys_kill(struct proc *cp, uint64_t *args, register_t *retval)
 
 	if (sig < 0 || sig >= NSIG)
 		return EINVAL;
+	if ((err = pledge_kill(cp, pid)) != 0)
+		return err;
 	PROCTREE_LOCK();
 	if (pid > 0) {
 		if ((pr = prfind(pid)) == NULL)

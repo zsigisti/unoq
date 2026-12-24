@@ -33,6 +33,7 @@
 #include <sys/buf.h>
 #include <machine/bootinfo.h>
 #include <sys/proc.h>
+#include <sys/pledge.h>
 #include <sys/malloc.h>
 #include <sys/vnode.h>
 #include <sys/uio.h>
@@ -946,6 +947,8 @@ sys_swapctl(struct proc *p, uint64_t *args, register_t *retval)
 	void *arg = (void *)args[1];
 	int err;
 
+	if ((err = pledge_swapctl(p, cmd)) != 0)
+		return err;
 	switch (cmd) {
 	case SWAP_NSWAP:
 		retval[0] = swap_vp != NULL;

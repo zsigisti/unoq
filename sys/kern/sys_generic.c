@@ -2,6 +2,7 @@
 #include <sys/systm.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
+#include <sys/pledge.h>
 #include <sys/uio.h>
 #include <sys/ktrace.h>
 #include <sys/file.h>
@@ -244,6 +245,10 @@ sys_ioctl(SYSARGS)
 		FRELE(fp, p);
 		return ENOTTY;
 	}
+	if ((err = pledge_ioctl(p, (long)cmd, fp)) != 0) {
+		FRELE(fp, p);
+		return err;
+	}
 	if (size > sizeof(stkbuf))
 		data = malloc(size, M_TEMP, M_WAITOK);
 	memset(data, 0, MIN(size, sizeof(stkbuf)));
@@ -311,6 +316,8 @@ fcntl_file(struct proc *p, struct file *fp, int fd, int cmd, long arg,
 	struct filedesc *fdp = p->p_fd;
 	int nfd, err;
 
+	if ((err = pledge_fcntl(p, cmd)) != 0)
+		return err;
 	switch (cmd) {
 	case F_DUPFD:
 	case F_DUPFD_CLOEXEC:
@@ -364,6 +371,8 @@ fcntl_file(struct proc *p, struct file *fp, int fd, int cmd, long arg,
 
 		if (fp->f_type != DTYPE_VNODE)
 			return ENOTSUP;
+		if ((err = pledge_flock(p)) != 0)
+			return err;
 		if ((err = copyin((void *)arg, &fl, sizeof(fl))) != 0)
 			return err;
 		if (cmd == F_GETLK) {
@@ -391,10 +400,12 @@ fcntl_file(struct proc *p, struct file *fp, int fd, int cmd, long arg,
 int
 sys_flock(SYSARGS)
 {
-	struct file *fp = fd_getfile_ref(p->p_fd, (int)args[0]);
+	struct file *fp;
 	int err;
 
-	if (fp == NULL)
+	if ((err = pledge_flock(p)) != 0)
+		return err;
+	if ((fp = fd_getfile_ref(p->p_fd, (int)args[0])) == NULL)
 		return EBADF;
 	/* the reference keeps fp alive while a blocking flock sleeps */
 	err = flock_lock(fp, (int)args[1]);

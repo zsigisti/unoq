@@ -1,6 +1,7 @@
 /* KERN_PROC / KERN_PROC_ARGS for ps(1), top(1), pgrep(1). */
 #include <sys/systm.h>
 #include <sys/malloc.h>
+#include <sys/pledge.h>
 #include <sys/proc.h>
 #include <sys/tty.h>
 #include <sys/conf.h>
@@ -52,6 +53,12 @@ fill_kproc(struct process *pr, struct proc *t, struct kinfo_proc *kp)
 		kp->p_eflag |= EPROC_CTTY;
 	if (s && s->s_leader == pr)
 		kp->p_eflag |= EPROC_SLEADER;
+	kp->p_pledge = pr->ps_pledge & PLEDGE_USERSET;
+	if (pr->ps_nunveil != 0)
+		kp->p_eflag |= EPROC_UNVEIL;
+	if (pr->ps_uvdone || ((pr->ps_flags & PS_PLEDGE) &&
+	    (pr->ps_pledge & PLEDGE_UNVEIL) == 0))
+		kp->p_eflag |= EPROC_LKUNVEIL;
 	if (cr) {
 		kp->p_uid = cr->cr_uid;
 		kp->p_ruid = cr->cr_ruid;

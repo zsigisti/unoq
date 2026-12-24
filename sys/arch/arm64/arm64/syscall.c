@@ -8,6 +8,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/ktrace.h>
+#include <sys/pledge.h>
 #include <machine/cpu.h>
 #include <machine/frame.h>
 
@@ -92,7 +93,11 @@ syscall(struct trapframe *tf)
 	if (code < (uint64_t)nsysent && KTRPOINT(p, KTR_SYSCALL))
 		ktrsyscall(p, code, sysent_nargs[code] * sizeof(register_t),
 		    (register_t *)args);
-	if (code < (uint64_t)nsysent) {
+	uint64_t promise;
+	if ((p->p_p->ps_flags & PS_PLEDGE) &&
+	    (err = pledge_syscall(p, (int)MIN(code, 0xffff), &promise)) != 0)
+		err = pledge_fail(p, err, promise);
+	else if (code < (uint64_t)nsysent) {
 		do	/* ERELOOKUP: see vfs_vops.c */
 			err = sysent[code](p, args, rval);
 		while (err == ERELOOKUP);

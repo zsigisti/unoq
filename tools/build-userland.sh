@@ -185,9 +185,14 @@ extra_dynlink() {
 	clang --target=aarch64-unknown-openbsd -nostdinc \
 	    -isystem obj/sysroot/usr/include -idirafter $RES/include -O2 -fPIC \
 	    -mno-outline-atomics -c tests/dyn/dyntest.c -o obj/build/dyntest.o &&
-	ld.lld -dynamic-linker /usr/libexec/ld.so -z max-page-size=4096 -pie \
-	    -L $L -o $R/usr/bin/dyntest $L/crt0.o $L/crtbegin.o \
-	    obj/build/dyntest.o -lc -lcompiler_rt $L/crtend.o
+	clang --target=aarch64-unknown-openbsd -nostdinc -DNOTHREADS \
+	    -isystem obj/sysroot/usr/include -idirafter $RES/include -O2 -fPIC \
+	    -mno-outline-atomics -c tests/sec/pledgetest.c -o obj/build/pledgetest-dyn.o || return 1
+	for i in dyntest pledgetest-dyn; do
+		ld.lld -dynamic-linker /usr/libexec/ld.so -z max-page-size=4096 -pie \
+		    -L $L -o $R/usr/bin/$i $L/crt0.o $L/crtbegin.o \
+		    obj/build/$i.o -lc -lcompiler_rt $L/crtend.o || return 1
+	done
 }
 # ptrace(2): exec/step/memory/signals/attach/breakpoints (tests/ptrace)
 extra_pttest() {
@@ -260,6 +265,10 @@ extra_parreadtest() {
 extra_play() {
 	tools/xcc -O2 -Wall -Wextra -o $R/usr/bin/play userland/play/play.c -lm &&
 	ln -sf play $R/usr/bin/volume
+}
+extra_pledgetest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/pledgetest tests/sec/pledgetest.c -lpthread &&
+	mkdir -p $R/usr/tests && cp tests/sec/smoke.sh $R/usr/tests/smoke.sh
 }
 extra_audiotest() {
 	tools/xcc -O2 -Wall -Wextra -o $R/usr/bin/audiotest tests/audio/audiotest.c -lpthread

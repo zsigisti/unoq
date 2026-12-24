@@ -2,6 +2,7 @@
 #include <sys/systm.h>
 #include <sys/rwlock.h>
 #include <sys/proc.h>
+#include <sys/pledge.h>
 #include <sys/msgbuf.h>
 #include <sys/malloc.h>
 #include <sys/time.h>
@@ -129,6 +130,8 @@ do_sysctl(SYSARGS)
 	if (namelen < 2 || namelen > nitems(mib))
 		return EINVAL;
 	if ((err = copyin((void *)args[0], mib, namelen * sizeof(int))) != 0)
+		return err;
+	if ((err = pledge_sysctl(p, (int)namelen, mib, unew)) != 0)
 		return err;
 	if (uoldlenp && (err = copyin(uoldlenp, &oldlen, sizeof(oldlen))))
 		return err;

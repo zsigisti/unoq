@@ -97,7 +97,7 @@ NETCFLAGS = -include sys/sys/net_compat.h -idirafter sys/netcompat -ferror-limit
 NETOBJS	 = $(filter $(OBJ)/sys/net/% $(OBJ)/sys/netinet/% $(OBJ)/sys/netinet6/% $(OBJ)/sys/crypto/% \
 	   $(OBJ)/sys/net80211/% $(OBJ)/sys/dev/qcom/qcwcn% \
 	   $(OBJ)/sys/kern/uipc_% $(OBJ)/sys/kern/sys_socket.c.o \
-	   $(OBJ)/sys/kern/kern_pfcompat.c.o $(OBJ)/sys/kern/subr_tree.c.o \
+	   $(OBJ)/sys/kern/kern_pfcompat.c.o $(OBJ)/sys/kern/kern_pledge.c.o $(OBJ)/sys/kern/subr_tree.c.o \
 	   $(OBJ)/sys/kern/kern_event.c.o $(OBJ)/sys/kern/kern_ktrace.c.o \
 	   $(OBJ)/sys/dev/virtio/vionet.c.o, $(KOBJS))
 $(NETOBJS): KCFLAGS += $(NETCFLAGS)

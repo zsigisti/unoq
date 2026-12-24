@@ -2,6 +2,7 @@
 #include <sys/systm.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
+#include <sys/pledge.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/vnode.h>
@@ -60,7 +61,7 @@ getvnode(struct proc *p, int fd, struct file **fpp)
 
 static int
 do_open(struct proc *p, int dirfd, const char *upath, int oflags, mode_t mode,
-    register_t *retval)
+    register_t *retval, int extra)
 {
 	char *path = pathbuf();
 	struct vnode *vp;
@@ -84,7 +85,7 @@ do_open(struct proc *p, int dirfd, const char *upath, int oflags, mode_t mode,
 	fdpunlock(p->p_fd);
 	if (err)
 		goto out;
-	if ((err = vn_open(p, dirfd, path, fflags, mode, &vp)) != 0) {
+	if ((err = vn_open(p, dirfd, path, fflags | extra, mode, &vp)) != 0) {
 		fdplock(p->p_fd);
 		fdremove(p->p_fd, fd);
 		fdpunlock(p->p_fd);
@@ -109,14 +110,14 @@ int
 sys_open(SYSARGS)
 {
 	return do_open(p, AT_FDCWD, (void *)args[0], (int)args[1],
-	    (mode_t)args[2], retval);
+	    (mode_t)args[2], retval, 0);
 }
 
 int
 sys_openat(SYSARGS)
 {
 	return do_open(p, (int)args[0], (void *)args[1], (int)args[2],
-	    (mode_t)args[3], retval);
+	    (mode_t)args[3], retval, 0);
 }
 
 int
@@ -320,6 +321,8 @@ do_mknod(struct proc *p, int dirfd, const char *upath, mode_t mode, dev_t dev,
 	if ((err = copyinstr(upath, path, MAXPATHLEN, NULL)) != 0)
 		goto out;
 	ndinit(&nd, CREATE, 0, p, dirfd, path);
+	if (!isdir)
+		nd.ni_pledge = PLEDGE_DPATH;
 	if ((err = namei(&nd)) != 0)
 		goto out;
 	if (nd.ni_vp) {
@@ -632,6 +635,8 @@ do_rename(struct proc *p, int fd1, const char *u1, int fd2, const char *u2)
 	    (err = copyinstr(u2, p2, MAXPATHLEN, NULL)))
 		goto out;
 	ndinit(&fnd, DELETE, 0, p, fd1, p1);
+	fnd.ni_pledge |= PLEDGE_RPATH;
+	fnd.ni_unveil |= UNVEIL_READ;
 	if ((err = namei(&fnd)) != 0)
 		goto out;
 	if (fnd.ni_vp == NULL) {
@@ -706,6 +711,9 @@ setattr_path(struct proc *p, int dirfd, const char *upath, int follow,
 	if ((err = copyinstr(upath, path, MAXPATHLEN, NULL)) != 0)
 		goto out;
 	ndinit(&nd, LOOKUP, follow ? FOLLOW : 0, p, dirfd, path);
+	nd.ni_pledge |= va->va_uid != (uid_t)-1 || va->va_gid != (gid_t)-1 ?
+	    PLEDGE_CHOWN : PLEDGE_FATTR;
+	nd.ni_unveil = UNVEIL_WRITE;
 	if ((err = namei(&nd)) != 0)
 		goto out;
 	if (needowner && p->p_ucred->cr_uid != 0) {
@@ -791,6 +799,10 @@ sys_fchmodat(SYSARGS)
 static int
 chown_check(struct proc *p, uid_t uid, gid_t gid)
 {
+	int err = pledge_chown(p, uid, gid);
+
+	if (err)
+		return err;
 	if (p->p_ucred->cr_uid == 0)
 		return 0;
 	if (uid != (uid_t)-1 && uid != p->p_ucred->cr_uid)
@@ -971,6 +983,8 @@ sys_truncate(SYSARGS)
 	}
 	if ((err = copyinstr((void *)args[0], path, MAXPATHLEN, NULL)) == 0) {
 		ndinit(&nd, LOOKUP, FOLLOW, p, AT_FDCWD, path);
+		nd.ni_pledge = PLEDGE_WPATH;
+		nd.ni_unveil = UNVEIL_WRITE;
 		if ((err = namei(&nd)) == 0) {
 			if (nd.ni_vp->v_type == VDIR)
 				err = EISDIR;
@@ -1396,12 +1410,12 @@ sys_getfsstat(SYSARGS)
 	return 0;
 }
 
-/* OpenBSD's open for pledge-whitelisted system files; no pledge here. */
+/* libc's own files, which some promises include: see pledge_namei() */
 int
 sys___pledge_open(SYSARGS)
 {
 	return do_open(p, AT_FDCWD, (void *)args[0], (int)args[1],
-	    (mode_t)args[2], retval);
+	    (mode_t)args[2], retval, FPLEDGEOPEN);
 }
 
 /* ---- file flags (chflags) ---- */

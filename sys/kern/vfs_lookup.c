@@ -9,6 +9,7 @@
 #include <sys/uio.h>
 #include <sys/fcntl.h>
 #include <sys/unistd.h>
+#include <sys/pledge.h>
 
 #define MAXSYMLINKS	32
 
@@ -23,6 +24,9 @@ ndinit(struct nameidata *ndp, int op, int flags, struct proc *p, int dirfd,
 	ndp->ni_dirfd = dirfd;
 	ndp->ni_dirp = kpath;
 	ndp->ni_loopcnt = 0;	/* lives after ni_buf: not covered above */
+	/* what pledge(2) and unveil(2) check; the caller may know better */
+	ndp->ni_pledge = op == LOOKUP ? PLEDGE_RPATH : PLEDGE_CPATH;
+	ndp->ni_unveil = op == LOOKUP ? UNVEIL_READ : UNVEIL_CREATE;
 }
 
 void
@@ -57,27 +61,45 @@ crossmounts(struct vnode *vp)
 }
 
 /*
+ * The directory above dp, through mount points, referenced; dp itself at
+ * the process's root.
+ */
+int
+vn_parent(struct proc *p, struct vnode *dp, struct vnode **vpp)
+{
+	struct vnode *root = p->p_p->ps_root ? p->p_p->ps_root : rootvnode;
+	struct componentname cn = { "..", 2 };
+	int err = 0;
+
+	vref(dp);
+	while (dp != root && (dp->v_flag & VROOT) &&
+	    dp->v_mount && dp->v_mount->mnt_vnodecovered) {
+		struct vnode *c = dp->v_mount->mnt_vnodecovered;
+		vref(c);
+		vrele(dp);
+		dp = c;
+	}
+	if (dp == root) {
+		*vpp = dp;
+		return 0;
+	}
+	err = VOP(dp, lookup)(dp, &cn, vpp);
+	vrele(dp);
+	return err;
+}
+
+/*
  * Walk ni_dirp.  On success ni_vp holds the target (NULL if it does not
  * exist and op is CREATE/RENAME), and ni_dvp the parent when WANTPARENT
  * or op != LOOKUP.  Both carry references; release with nddone().
  */
-int
-namei(struct nameidata *ndp)
+static int
+namei_walk(struct nameidata *ndp, int wantparent)
 {
 	struct proc *p = ndp->ni_proc;
 	struct vnode *dp, *vp, *root;
 	char *cp, *next;
-	size_t len = strlen(ndp->ni_dirp);
-	int err, wantparent = (ndp->ni_flags & WANTPARENT) ||
-	    ndp->ni_op != LOOKUP;
-
-	if (len == 0)
-		return ENOENT;
-	if (len >= sizeof(ndp->ni_buf))
-		return ENAMETOOLONG;
-	memcpy(ndp->ni_buf, ndp->ni_dirp, len + 1);
-	if (p && KTRPOINT(p, KTR_NAMEI))
-		ktrnamei(p, ndp->ni_buf);
+	int err;
 
 	root = p->p_p->ps_root ? p->p_p->ps_root : rootvnode;
 	if (ndp->ni_buf[0] == '/') {
@@ -245,4 +267,36 @@ namei(struct nameidata *ndp)
 		dp = vp;
 		cp = next;
 	}
+}
+
+int
+namei(struct nameidata *ndp)
+{
+	struct proc *p = ndp->ni_proc;
+	size_t len = strlen(ndp->ni_dirp);
+	int err, wantparent = (ndp->ni_flags & WANTPARENT) ||
+	    ndp->ni_op != LOOKUP;
+
+	if (len == 0)
+		return ENOENT;
+	if (len >= sizeof(ndp->ni_buf))
+		return ENAMETOOLONG;
+	memcpy(ndp->ni_buf, ndp->ni_dirp, len + 1);
+	if (p && KTRPOINT(p, KTR_NAMEI))
+		ktrnamei(p, ndp->ni_buf);
+	if ((p->p_p->ps_flags & PS_PLEDGE) &&
+	    (err = pledge_namei(p, ndp, ndp->ni_buf)) != 0)
+		return err;
+	if (p->p_p->ps_unveil == NULL || (ndp->ni_unveil & UNVEIL_BYPASS))
+		return namei_walk(ndp, wantparent);
+
+	if ((err = namei_walk(ndp, 1)) != 0)
+		return err;
+	if ((err = unveil_check(p, ndp)) != 0)
+		nddone(ndp);
+	else if (!wantparent) {
+		vrele(ndp->ni_dvp);
+		ndp->ni_dvp = NULL;
+	}
+	return err;
 }

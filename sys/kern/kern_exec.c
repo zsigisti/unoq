@@ -5,6 +5,7 @@
 #include <sys/systm.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
+#include <sys/pledge.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/vnode.h>
@@ -308,6 +309,7 @@ load_interp(struct proc *p, struct vmspace *vm, struct loadinfo *li)
 	int err;
 
 	ndinit(&nd, LOOKUP, FOLLOW, p, AT_FDCWD, li->interp);
+	nd.ni_unveil = UNVEIL_BYPASS;	/* the program may be started: its ld.so too */
 	if ((err = namei(&nd)) != 0)
 		return err;
 	vp = nd.ni_vp;
@@ -422,6 +424,8 @@ sys_execve(struct proc *p, uint64_t *args, register_t *retval)
 
 again:
 	ndinit(&nd, LOOKUP, FOLLOW, p, AT_FDCWD, path);
+	nd.ni_pledge = PLEDGE_EXEC;
+	nd.ni_unveil = UNVEIL_EXEC;
 	if ((err = namei(&nd)) != 0)
 		goto bad;
 	vp = nd.ni_vp;
@@ -497,6 +501,12 @@ again:
 	li.ldbase = li.ldentry = 0;
 	if (li.interp[0] && (err = load_interp(p, vm, &li)) != 0)
 		goto bad;
+	/* promises for the next program (pledge's second argument) bind it */
+	if ((p->p_p->ps_flags & PS_EXECPLEDGE) &&
+	    ((va.va_mode & (S_ISUID | S_ISGID)) || li.linux)) {
+		err = EACCES;
+		goto bad;
+	}
 	va_stack = USRSTACK - MAXSSIZ;
 	if ((err = uvm_map(vm, &va_stack, MAXSSIZ, PROT_READ | PROT_WRITE,
 	    ME_STACK, NULL, 0, 0, 1)) != 0)
@@ -581,12 +591,26 @@ again:
 	p->p_p->ps_textvp = vp;
 	vp = NULL;
 	PSFLAG_SET(p->p_p, PS_EXEC);
+	if (p->p_p->ps_flags & PS_EXECPLEDGE) {
+		p->p_p->ps_pledge = p->p_p->ps_execpledge;
+		PSFLAG_SET(p->p_p, PS_PLEDGE);
+	} else {
+		PSFLAG_CLR(p->p_p, PS_PLEDGE);
+		p->p_p->ps_pledge = 0;
+		unveil_destroy(p->p_p);
+		p->p_p->ps_uvdone = 0;
+	}
 	/* Linux binaries keep the linux_sysent ABI across exec(2) */
 	if (li.linux)
 		PSFLAG_SET(p->p_p, PS_LINUX);
 	else
 		PSFLAG_CLR(p->p_p, PS_LINUX);
-	p->p_p->ps_kbind_addr = 0;	/* the new ld.so registers again */
+	/*
+	 * The new ld.so registers again.  A static program has none, and
+	 * pledge lets it map no code from its first promise on.
+	 */
+	p->p_p->ps_kbind_addr = li.ldentry ? 0 : BOGO_PC;
+	p->p_p->ps_kbind_cookie = 0;
 	knote(&p->p_p->ps_klist, NOTE_EXEC);	/* EVFILT_PROC */
 	if (p->p_p->ps_flags & PS_TRACED)	/* the tracer sees the new image */
 		psignal(p, SIGTRAP);

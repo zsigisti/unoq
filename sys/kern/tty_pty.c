@@ -670,6 +670,7 @@ pty_chown(struct proc *p, struct pt_softc *pti)
 
 	p->p_p->ps_root = NULL;
 	ndinit(&nd, LOOKUP, 0, p, AT_FDCWD, pti->pt_sn);
+	nd.ni_unveil = UNVEIL_BYPASS;
 	if (namei(&nd) == 0) {
 		memset(&va, 0xff, sizeof(va));
 		va.va_uid = p->p_ucred->cr_ruid;

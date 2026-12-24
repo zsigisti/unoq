@@ -218,16 +218,7 @@ typedef struct { int32_t val[2]; char fid[16]; } fhandle_t;	/* opaque here */
 struct sigio_ref;
 void	pgsigio(struct sigio_ref *, int, int);
 
-/* ---- pledge(2), ktrace(2): not enforced / not traced ---- */
-#define pledge_socket(p, d, s)		0
-#define pledge_sendit(p, to)		0
-#define pledge_sockopt(p, s, l, o, n)	0
-#define pledge_ioctl(p, c, f)		0
-#define pledge_fail(p, e, c)		(e)
-#define pledge_recvfd(p, fp)		0
-#define pledge_sendfd(p, fp)		0
-#define pledge_namei(p, n, o)		0
-#define pledge_dns(p, a, b)		0
+/* ---- ktrace(2): not traced ---- */
 #define KTRPOINT(p, t)			0
 
 extern int physmem;		/* pages of RAM (uvm_page.c); pf sizes limits by it */

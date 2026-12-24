@@ -3,6 +3,7 @@
 #include <sys/kprof.h>
 #include <sys/timeout.h>
 #include <sys/proc.h>
+#include <sys/pledge.h>
 #include <sys/syslimits.h>
 #include <sys/time.h>
 #include <sys/resource.h>
@@ -204,6 +205,8 @@ sys_adjtime(SYSARGS)
 	int64_t left, delta = 0;
 	int err;
 
+	if ((err = pledge_adjtime(p, (void *)args[0])) != 0)
+		return err;
 	if (args[0]) {
 		if ((err = suser(p)) != 0)
 			return err;

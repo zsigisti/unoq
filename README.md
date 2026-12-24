@@ -121,8 +121,6 @@ on 4 threads, and unpacking files onto the eMMC. Every result, both ways, is in
 
 - **The most speed from one long computation.** OpenBSD's hardened `malloc` costs programs that
   allocate a lot: Lua is about 1.3× slower than on Linux.
-- **Sandboxing.** `pledge` and `unveil` are stubs, and all 127 GPIO pins (including the eMMC
-  and UART pins) are open to root with no per-pin protection.
 - **Fast USB.** It tops out at USB 2.0 until the ANX7625 problem is solved.
 
 ## Design

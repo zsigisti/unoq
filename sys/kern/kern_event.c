@@ -369,7 +369,9 @@ filt_procattach(struct knote *kn)
 	struct process *pr;
 	int error = 0, nolock;
 
-	/* unoq: pledge is not enforced (PS_PLEDGE is never set) */
+	if ((curproc->p_p->ps_flags & PS_PLEDGE) &&
+	    (curproc->p_pledge & PLEDGE_PROC) == 0)
+		return pledge_fail(curproc, EPERM, PLEDGE_PROC);
 
 	if (kn->kn_id > PID_MAX)
 		return ESRCH;

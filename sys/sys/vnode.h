@@ -204,6 +204,8 @@ struct nameidata {
 	struct vnode	*ni_dvp;	/* parent (if WANTPARENT) */
 	struct vnode	*ni_vp;		/* result, may be NULL on CREATE */
 	struct componentname ni_cnd;	/* last component */
+	uint64_t	 ni_pledge;	/* what for: PLEDGE_* it takes */
+	int		 ni_unveil;	/* ... and UNVEIL_* */
 	char		 ni_buf[MAXPATHLEN];
 	char		 ni_last[256];
 	int		 ni_loopcnt;
@@ -218,7 +220,21 @@ struct nameidata {
 #define TRAILINGSLASH	0x04	/* set by namei */
 #define STRIPSLASHES	0x08
 
+/* ni_unveil; ndinit() sets both for reading, or creating and removing */
+#define UNVEIL_READ	0x01
+#define UNVEIL_WRITE	0x02
+#define UNVEIL_CREATE	0x04
+#define UNVEIL_EXEC	0x08
+#define UNVEIL_MASK	0x0f
+#define UNVEIL_PLEDGEOPEN 0x20	/* __pledge_open(): libc's own files */
+#define UNVEIL_BYPASS	0x40	/* the kernel's own business */
+#define FPLEDGEOPEN	0x40000000	/* vn_open()'s fmode: the same */
+
 int	namei(struct nameidata *);
+int	vn_parent(struct proc *, struct vnode *, struct vnode **);
+int	unveil_check(struct proc *, struct nameidata *);
+void	unveil_copy(struct process *, struct process *);
+void	unveil_destroy(struct process *);
 void	ndinit(struct nameidata *, int op, int flags, struct proc *,
 	    int dirfd, const char *kpath);
 void	nddone(struct nameidata *);

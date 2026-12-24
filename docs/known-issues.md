@@ -242,8 +242,16 @@ first within each section.
 - bpf: `/dev/bpf` is a cloning device (spec_open_clone in
   spec_vnops.c, 255 units). There is no vdevgone(): when an interface
   detaches its bpf descriptors are detached and wake with EIO instead of
-  being revoked. pledge/unveil remain stubs, so dhcpleased and tcpdump
-  run without their sandboxes (privilege drop to _dhcp/_tcpdump works).
+  being revoked.
+- pledge(2) and unveil(2) are enforced since 2026-12-24 (`kern_pledge.c`,
+  OpenBSD's own; `kern_unveil.c`, written for this namei). A program that
+  breaks a promise dies of SIGABRT and the console says
+  `name[pid]: pledge "promise", syscall N`; N is the number in
+  `sys/sys/syscall.h`. After adding a program or a syscall, run
+  `sh /usr/tests/smoke.sh /home` (187 commands, in the regression too).
+  Differences from OpenBSD: at most 256 unveil rules per process; a file
+  whose parent directory was removed can't be opened under unveil; a
+  static program may map no code from its first promise on.
 - Throughput in QEMU: ~52-59 MB/s guest->host, ~39 MB/s host->guest.
 - Board over USB (ecm0, 2026-11-19): host->board 20 MB/s, board->host
   14-19 MB/s (100 MB nc). Fixed: board->host was 1.3 MB/s because

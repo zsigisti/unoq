@@ -55,7 +55,13 @@ fork1(struct proc *p1, int flags, pid_t *pidp)
 		return ENOMEM;
 	pr2 = process_alloc();
 
-	pr2->ps_flags = pr1->ps_flags & (PS_CONTROLT | PS_SUGID | PS_LINUX);
+	pr2->ps_flags = pr1->ps_flags & (PS_CONTROLT | PS_SUGID | PS_LINUX |
+	    PS_PLEDGE | PS_EXECPLEDGE);
+	pr2->ps_pledge = pr1->ps_pledge;
+	pr2->ps_execpledge = pr1->ps_execpledge;
+	unveil_copy(pr1, pr2);
+	pr2->ps_kbind_addr = pr1->ps_kbind_addr;	/* same ld.so, same place */
+	pr2->ps_kbind_cookie = pr1->ps_kbind_cookie;
 	pr2->ps_sigacts = malloc(sizeof(struct sigacts), M_DEVBUF, M_WAITOK);
 	mtx_enter(&pr1->ps_mtx);	/* setuid, sigaction of other threads */
 	pr2->ps_ucred = pr1->ps_ucred;

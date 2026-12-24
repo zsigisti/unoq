@@ -110,6 +110,7 @@ process_teardown(struct proc *p)
 		mtx_leave(&pr->ps_mtx);
 		fdrele(fdp);
 	}
+	unveil_destroy(pr);
 	if (pr->ps_cwd)
 		vrele(pr->ps_cwd);
 	if (pr->ps_root)

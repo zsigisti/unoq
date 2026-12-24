@@ -1,6 +1,7 @@
 /* Vnode-backed open files. */
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include <sys/pledge.h>
 #include <sys/file.h>
 #include <sys/vnode.h>
 #include <sys/conf.h>
@@ -286,12 +287,23 @@ vn_open(struct proc *p, int dirfd, const char *path, int fmode, mode_t cmode,
 	struct nameidata nd;
 	struct vnode *vp;
 	struct vattr va;
-	int err, wheld = 0;
+	int err, wheld = 0, want = 0;
+	uint64_t promise = 0;
 
+	if (fmode & FREAD)
+		promise |= PLEDGE_RPATH, want |= UNVEIL_READ;
+	if (fmode & (FWRITE | O_TRUNC))
+		promise |= PLEDGE_WPATH, want |= UNVEIL_WRITE;
+	if (fmode & O_CREAT)
+		promise |= PLEDGE_CPATH, want |= UNVEIL_CREATE;
+	if (fmode & FPLEDGEOPEN)
+		want |= UNVEIL_PLEDGEOPEN;
 	if (fmode & O_CREAT) {
 again:
 		ndinit(&nd, CREATE, (fmode & O_NOFOLLOW) ? 0 : FOLLOW, p, dirfd,
 		    path);
+		nd.ni_pledge = promise;
+		nd.ni_unveil = want;
 		if ((err = namei(&nd)) != 0)
 			return err;
 		if (nd.ni_vp == NULL) {
@@ -327,6 +339,8 @@ again:
 	} else {
 		ndinit(&nd, LOOKUP, (fmode & O_NOFOLLOW) ? 0 : FOLLOW, p, dirfd,
 		    path);
+		nd.ni_pledge = promise;
+		nd.ni_unveil = want;
 		if ((err = namei(&nd)) != 0)
 			return err;
 		vp = nd.ni_vp;

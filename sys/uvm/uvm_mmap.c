@@ -1,6 +1,7 @@
 /* mmap and friends. */
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include <sys/pledge.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/vnode.h>
@@ -38,6 +39,8 @@ sys_mmap(SYSARGS)
 	addr -= (flags & MAP_FIXED) ? pageoff : (addr & PAGE_MASK);
 	if ((prot & PROT_WRITE) && (prot & PROT_EXEC))
 		return ENOTSUP;		/* W^X, as on OpenBSD */
+	if ((err = pledge_protexec(p, prot)) != 0)
+		return err;
 	if (len > VM_MAXUSER_ADDRESS)
 		return ENOMEM;
 	if (flags & MAP_ANON) {
@@ -113,12 +116,14 @@ sys_mprotect(SYSARGS)
 {
 	vaddr_t addr = (vaddr_t)args[0];
 	size_t len = (size_t)args[1];
-	int prot = (int)args[2];
+	int prot = (int)args[2], err;
 
 	if (addr & PAGE_MASK)
 		return EINVAL;
 	if ((prot & PROT_WRITE) && (prot & PROT_EXEC))
 		return ENOTSUP;
+	if ((err = pledge_protexec(p, prot)) != 0)
+		return err;
 	if (addr + len < addr || addr + len > VM_MAXUSER_ADDRESS)
 		return EINVAL;
 	return uvm_protect(p->p_vmspace, addr, addr + len, prot);
