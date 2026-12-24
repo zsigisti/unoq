@@ -152,10 +152,12 @@ main(void)
 
 	f = (int64_t)6000000 << 32;
 	check(adjfreq(&f, NULL) == -1 && errno == EINVAL, "too much", 0);
+	/* a busy machine may stop us before the call: what that costs is fine */
+	m0 = rd(CLOCK_MONOTONIC);
 	gettimeofday(&o, NULL); d = o; d.tv_sec += 1000;
-	a = off(); settimeofday(&d, NULL); b = off();
-	check(llabs(b - a - 1000000000000LL) < 5000000, "settimeofday, s",
-	    (b - a) / 1e9);
+	a = off(); settimeofday(&d, NULL); m1 = rd(CLOCK_MONOTONIC); b = off();
+	check(b - a < 1000005000000LL && b - a > 999995000000LL - (m1 - m0),
+	    "settimeofday, s", (b - a) / 1e9);
 	gettimeofday(&d, NULL); d.tv_sec -= 1000; settimeofday(&d, NULL);
 	if (fork() == 0) {
 		setuid(32767); d.tv_sec = 0; f = 0;
