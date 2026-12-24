@@ -1,0 +1,15 @@
+Random 4 KiB reads of the raw eMMC, O_DIRECT, 2026-12-24, trimmed card
+== unoq
+first 4 GiB
+  empty    :  4792 reads, p50 53.3 us, p90 176.7
+  with data:  1208 reads, p50 176.8 us, p90 191.9
+firmware
+  empty    :  1454 reads, p50 177.2 us, p90 191.4
+  with data:  1546 reads, p50 177.2 us, p90 192.1
+== Linux
+first 4 GiB
+  empty    :  4782 reads, p50 211.0 us, p90 213.3
+  with data:  1218 reads, p50 211.1 us, p90 218.6
+firmware
+  empty    :  1505 reads, p50 216.0 us, p90 218.3
+  with data:  1495 reads, p50 212.4 us, p90 218.4

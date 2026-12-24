@@ -20,136 +20,144 @@ crux is a general benchmark; nothing in it knows about unoq except that its boar
 kernel's `hz` and the BORE switch to print them. Kernel changes are judged by the same tests
 run on Linux, and by small C programs that isolate one path (examples below).
 
-## unoq and Linux today: crux (2026-12-22)
+## unoq and Linux today: crux (2026-12-24)
 
-Same board, same day. unoq is `d780c60`, the default build, three full runs of
-`crux unoq --peer`. Linux is Arduino's own kernel (7.0.0-g122c2c22d838), booted once from a
-RAM-only root by `tools/linux-bench.sh`, two runs. The median comes first and the range in
-brackets. The last column compares medians (for Linux, the middle of its two runs); under
-3 % is a tie.
+Same board, same day, the same freshly trimmed eMMC. unoq is `62cb936`, the default build, three
+full runs of `crux unoq --peer` after the programs below. Linux is Arduino's own kernel
+(7.0.0-g122c2c22d838), booted once from a RAM-only root by `tools/linux-bench.sh`, two runs,
+also after the programs. The median comes first and the range in brackets. Under 3 % is a tie,
+and so is under 10 % when the two ranges overlap.
 
 | Measurement | unoq | Linux | Ahead |
 |---|---|---|---|
-| CPU score, 1 thread | 131 (130-131) | 131-132 | tie |
-| CPU score, 4 threads | 380 (377-432) | 428-430 | unclear, see below |
-| STREAM copy | 4.82 GB/s (4.74-4.83) | 4.62-4.86 GB/s | tie |
-| STREAM scale | 4.52 GB/s (4.51-4.63) | 4.39-4.90 GB/s | tie |
-| STREAM add | 3.22 GB/s (3.20-3.24) | 3.60-3.67 GB/s | Linux 1.13× |
-| STREAM triad | 3.05 GB/s (2.98-3.05) | 3.42-3.46 GB/s | Linux 1.13× |
-| system call (getppid) | 221 ns | 330-334 ns | **unoq 1.50×** |
-| pipe round trip | 6.8 us | 17.0 us | **unoq 2.5×** |
-| pipe round trip, 8 CPU hogs | 9.0 us (7.8-9.2) | 16.5 us | **unoq 1.8×** |
-| fork + wait | 176 us (172-177) | 242-244 us | **unoq 1.38×** |
-| fork + wait, 256 MiB touched | 213 us (204-214) | 646-657 us | **unoq 3.1×** |
-| fork + exec + wait | 318 us (310-318) | 1345-1351 us | **unoq 4.2×** |
-| page fault, anonymous | 424 ns | 430-431 ns | tie |
-| page fault, cached file | 449 ns (448-481) | 796-803 ns | **unoq 1.8×** |
-| 2 ms sleep wakes late, idle | 2.5 us (2.4-2.6) | 59.8 us | **unoq 24×** |
-| 2 ms sleep wakes late, 8 hogs | 3.2 us (2.9-3.3) | 58.9 us | **unoq 18×** |
-| UI frame (6 ms of work every 16 ms), 8 hogs | 6.0 ms, 0 of 300 missed | 14.1 ms, 69-102 missed | **unoq 2.3×** |
-| raw eMMC sequential read | 226 MB/s | 233 MB/s | Linux 1.03× |
-| same, 8 CPU hogs | 211 MB/s (211-213) | 208-213 MB/s | tie |
-| raw eMMC, 64 KiB requests | 251 MB/s | 136 MB/s | **unoq 1.8×** |
-| raw eMMC, random 4 KiB | 179 us | 214 us | **unoq 1.20×** |
-| cached file read, 64 KiB | 2283 MB/s (2245-2287) | 1869-1874 MB/s | **unoq 1.22×** |
-| TCP over USB, board to host | 38.8 MiB/s (37.8-40.3) | 43.5 MiB/s | Linux 1.12× |
-| TCP over USB, host to board | 33.0 MiB/s | 29.1-29.5 MiB/s | **unoq 1.13×** |
-| 4 processes: getppid | 5.83 M/s (5.78-7.13) | 4.6 M/s | **unoq 1.27×** |
-| 4 processes: 1 MiB of anonymous faults | 9497/s (9038-9504) | 2720/s | **unoq 3.5×** |
-| 4 threads: 1 MiB of anonymous faults | 6841/s (6836-6909) | 2136-2162/s | **unoq 3.2×** |
-| 4 processes: mmap + munmap | 773 k/s (768-975) | 337 k/s | **unoq 2.3×** |
-| 4 processes: fork + wait | 12556/s (12398-15463) | 9542-9871/s | **unoq 1.29×** |
+| CPU score, 1 thread | 131 | 132 | tie |
+| CPU score, 4 threads | 431 (430-431) | 431 | tie |
+| STREAM copy | 4.96 GB/s (4.88-5) | 4.68 GB/s | **unoq 1.06×** |
+| STREAM scale | 4.85 GB/s (4.75-4.9) | 4.82 GB/s (4.78-4.86) | tie |
+| STREAM add | 3.65 GB/s (3.59-3.67) | 3.625 GB/s (3.62-3.63) | tie |
+| STREAM triad | 3.48 GB/s (3.44-3.48) | 3.42 GB/s | tie |
+| system call (getppid) | 224 ns (223-224) | 333 ns | **unoq 1.49×** |
+| pipe round trip | 5.1 us | 16.9 us | **unoq 3.31×** |
+| pipe round trip, 8 CPU hogs | 6.2 us (6.2-6.6) | 16.2 us (16.1-16.3) | **unoq 2.61×** |
+| fork + wait | 134 us (130-134) | 234 us (233-234) | **unoq 1.74×** |
+| fork + wait, 256 MiB touched | 170 us (166-173) | 636 us (627-646) | **unoq 3.74×** |
+| fork + exec + wait | 273 us (271-273) | 1 363 us (1 358-1 368) | **unoq 4.99×** |
+| page fault, anonymous | 366 ns (366-367) | 430 ns (425-436) | **unoq 1.18×** |
+| page fault, cached file | 523 ns (517-524) | 794 ns (791-798) | **unoq 1.52×** |
+| mmap + munmap, 64 KiB | 2.3 us | 14.2 us | **unoq 6.17×** |
+| 2 ms sleep wakes late, idle | 2.6 us (2.6-2.7) | 59.25 us (59.2-59.3) | **unoq 22.8×** |
+| 2 ms sleep wakes late, 8 hogs | 3.1 us (3-3.1) | 58.85 us (58.8-58.9) | **unoq 19×** |
+| UI frame (6 ms of work every 16 ms), 8 hogs | 5 998 us (5 998-6 003) | 13 200 us (12 300-14 100) | **unoq 2.2×** |
+| UI frames missed, of 300 | 0 | 68 (66-70) | **unoq** |
+| raw eMMC sequential read | 202 MB/s (201-238) | 154 MB/s | **unoq 1.31×** |
+| same, 8 CPU hogs | 199 MB/s (199-200) | 169 MB/s (168-169) | **unoq 1.18×** |
+| raw eMMC, 64 KiB requests | 188 MB/s (182-188) | 128 MB/s | **unoq 1.47×** |
+| raw eMMC, random 4 KiB | 52.3 us (52.3-56.9) | 212 us | **unoq 4.05×** |
+| cached file read, 64 KiB | 2 277 MB/s (2 275-2 280) | 1 946 MB/s (1 940-1 951) | **unoq 1.17×** |
+| TCP over USB, board to host | 43.4 MiB/s (43.3-43.4) | 43.15 MiB/s (43.1-43.2) | tie |
+| TCP over USB, host to board | 35.9 MiB/s | 34.95 MiB/s (34.9-35) | tie |
+| 4 processes: getppid | 7 309 681/s (7 307 393-7 331 781) | 4 625 894/s (4 615 914-4 635 873) | **unoq 1.58×** |
+| 4 processes: 1 MiB of anonymous faults | 9 562/s (9 535-9 718) | 2 744/s (2 738-2 751) | **unoq 3.48×** |
+| 4 threads: 1 MiB of anonymous faults | 5 847/s (5 827-5 901) | 2 108/s (2 079-2 138) | **unoq 2.77×** |
+| 4 processes: mmap + munmap | 1 547 615/s (1 524 256-1 559 967) | 346 424/s (338 353-354 495) | **unoq 4.47×** |
+| 4 processes: fork + wait | 20 517/s (19 510-20 629) | 9 066/s (8 756-9 376) | **unoq 2.26×** |
 
-Two of the three runs came right after ten minutes of full load, and everything on 4 cores was
-12-20 % slower in them. The third, after a rest, gave the high ends of the ranges (432 for the
-CPU score; earlier runs gave 424-433). Heat is the likely reason, not confirmed: there is no
-temperature sensor driver. A reboot made no difference. The Linux runs did not show it.
+Read these with care:
+
+- **Raw eMMC, random 4 KiB** reads mostly free blocks here, and unoq's 52 us is the card
+  answering for those without reading its flash. For blocks with data it is 178 us on unoq and
+  211 us on Linux, **1.19×**. Linux takes 211 us for free ones, too: the limit is in its driver
+  (`docs/perf-data/rand4k.txt`).
+- **TCP over USB, board to host** is at the limit of the USB 2.0 link on both.
+- **The CPU score and STREAM** measure the processor and the memory. A kernel can only get in
+  the way there, and neither does.
 
 Not comparable, so left out: file create, write and `fsync` in crux ran on Linux's RAM root
 but on the eMMC under unoq. The disk table below covers files. The cached file read is on
 FFS under unoq and in RAM under Linux.
 
-## Real programs (2026-12-22)
+## Real programs (2026-12-24)
 
 The same program versions, compiled by the same clang with the same options, on the same data,
 run by the same script (`tools/realapps/`): zstd, Lua 5.4, tcc, git, SQLite, Redis and dash.
-Each is linked statically with its system's own libc: OpenBSD's on unoq, glibc on Linux. `tar`
+Each is linked statically with its system's own libc: unoq's (OpenBSD's with
+[our `malloc`](#the-second-round-against-linux-2026-12-23-and-24)), glibc on Linux. `tar`
 is each system's own program, OpenBSD's against GNU's, so that row does not compare kernels
-alone. unoq is `d780c60`. The outputs are checked (zstd's
-round trip, file counts, the cloned commit, SQLite's integrity check), and a run with a wrong
-result is dropped.
+alone. The outputs are checked (zstd's round trip, file counts, the cloned commit, SQLite's
+integrity check), and a run with a wrong result is dropped.
 
 Medians over two passes, usually of three runs each; the range is given when it is wider than
-10 %. Under 3 % is a tie, and so is under 10 % when the two ranges overlap. Where they
-overlap with a bigger gap it says "unclear" and who is likely ahead. The raw results are in `docs/perf-data/`.
+10 %. The raw results are in `docs/perf-data/`.
 
 **In RAM (tmpfs on both)**
 
 | Program | unoq | Linux | Ahead |
 |---|---|---|---|
-| zstd -3, 30 MB | 1.22 s | 1.25 s | tie |
-| zstd -10, 4 threads | 3.45 s | 3.00 s | Linux 1.15× |
-| zstd decompress | 250 ms | 267 ms | **unoq 1.07×** |
-| Lua: trees, sort, strings, floats | 3.74 s | 2.96 s | Linux 1.27× |
-| compile SQLite (tcc, one file) | 406 ms | 349 ms | Linux 1.16× |
-| compile Lua 3 times, 1 job | 832 ms | 918 ms | **unoq 1.10×** |
-| compile Lua 3 times, 4 jobs | 398 ms | 385 ms | tie |
-| shell script, 500 programs and 500 `$(...)` | 725 ms | 1.11 s | **unoq 1.53×** |
-| git add + commit, Redis source | 1.58 s | 1.73 s | **unoq 1.10×** |
-| git status | 342 ms | 336 ms | tie |
-| git clone | 2.74 s | 2.77 s | tie |
-| git gc | 2.43 s | 2.45 s | tie |
-| git grep | 70 ms (65 ms-76 ms) | 63 ms (59 ms-72 ms) | unclear, Linux likely |
-| SQLite speedtest1, size 20 | 5.93 s | 5.31 s | Linux 1.12× |
-| SQLite, 1000 inserts, a transaction each | 164 ms | 204 ms | **unoq 1.24×** |
-| untar 30 MB (system tar) | 76 ms | 170 ms | **unoq 2.23×** |
-| Redis SET | 40 157/s | 25 592/s | **unoq 1.57×** |
-| Redis GET | 40 211/s | 25 543/s | **unoq 1.57×** |
-| Redis LPUSH | 41 299/s | 25 559/s | **unoq 1.62×** |
-| Redis LRANGE 100 | 6 747/s | 10 855/s | Linux 1.61× |
-| Redis SET, 16 per request | 101 217/s | 169 924/s | Linux 1.68× |
-| Redis GET, 16 per request | 127 962/s | 200 200/s | Linux 1.56× |
-| Redis: pause when a save starts (150 MB+) | 1.0 ms | 11.0 ms (10.8 ms-12.1 ms) | **unoq 10.75×** |
+| zstd -3, 30 MB | 1.22 s | 1.26 s | tie |
+| zstd -10, 4 threads | 2.91 s | 3.05 s | **unoq 1.05×** |
+| zstd decompress | 250 ms | 271 ms | **unoq 1.08×** |
+| Lua: trees, sort, strings, floats | 2.86 s | 2.94 s | tie |
+| compile SQLite (tcc, one file) | 346 ms | 348 ms | tie |
+| compile Lua 3 times, 1 job | 756 ms | 914 ms | **unoq 1.21×** |
+| compile Lua 3 times, 4 jobs | 348 ms | 403 ms | **unoq 1.16×** |
+| shell script, 500 programs and 500 `$(...)` | 680 ms | 1.11 s | **unoq 1.63×** |
+| git add + commit, Redis source | 1.21 s | 1.55 s | **unoq 1.28×** |
+| git status | 14.3 ms (12.5 ms-14.9 ms) | 14.3 ms | tie |
+| git clone | 2.61 s | 2.82 s | **unoq 1.08×** |
+| git gc | 2.34 s | 2.49 s | **unoq 1.06×** |
+| git grep | 56 ms (55 ms-61 ms) | 70 ms | **unoq 1.25×** |
+| SQLite speedtest1, size 20 | 4.96 s | 5.31 s | **unoq 1.07×** |
+| SQLite, 1000 inserts, a transaction each | 128 ms | 204 ms | **unoq 1.60×** |
+| untar 30 MB (system tar) | 71 ms | 134 ms | **unoq 1.89×** |
+| Redis SET | 52 185/s | 25 381/s | **unoq 2.06×** |
+| Redis GET | 51 914/s | 25 381/s | **unoq 2.05×** |
+| Redis LPUSH | 51 847/s | 25 462/s | **unoq 2.04×** |
+| Redis LRANGE 100 | 12 674/s | 10 861/s | **unoq 1.17×** |
+| Redis SET, 16 per request | 192 678/s | 168 000/s | **unoq 1.15×** |
+| Redis GET, 16 per request | 239 808/s | 198 119/s | **unoq 1.21×** |
+| Redis: pause when a save starts (150 MB+) | 0.9 ms | 10.9 ms | **unoq 12.71×** |
 
 **On the eMMC (FFS on unoq, ext4 on Linux)**
 
 | Program | unoq | Linux | Ahead |
 |---|---|---|---|
-| compile Lua 3 times, 1 job | 852 ms | 965 ms (938 ms-1.41 s) | **unoq 1.13×** |
-| compile Lua 3 times, 4 jobs | 406 ms | 400 ms | tie |
-| shell script, 500 programs and 500 `$(...)` | 725 ms | 1.18 s (1.11 s-1.24 s) | **unoq 1.63×** |
-| git add + commit, Redis source | 2.65 s (2.46 s-4.93 s) | 2.30 s (2.09 s-3.52 s) | unclear, Linux likely |
-| git status | 355 ms | 351 ms (350 ms-1.04 s) | tie |
-| git clone | 5.11 s (4.74 s-6.25 s) | 3.31 s (2.87 s-5.48 s) | unclear, Linux likely |
-| git gc | 3.20 s | 3.09 s (2.91 s-3.26 s) | tie |
-| git grep | 72 ms (68 ms-78 ms) | 66 ms (63 ms-73 ms) | tie |
-| SQLite speedtest1, size 20 | 20.35 s | 15.39 s (13.97 s-17.76 s) | Linux 1.32× |
-| SQLite, 1000 inserts, a transaction each | 8.33 s (6.97 s-8.41 s) | 6.72 s (5.36 s-6.97 s) | unclear, Linux likely |
-| untar 30 MB (system tar) | 494 ms | 269 ms | Linux 1.83× |
-| untar 30 MB + sync | 874 ms (808 ms-894 ms) | 2.03 s (608 ms-2.15 s) | unclear, unoq likely |
-| remove the tree + sync | 60 ms (51 ms-70 ms) | 145 ms | **unoq 2.41×** |
-| git status, nothing cached | 710 ms | 802 ms | **unoq 1.13×** |
-| git grep, nothing cached | 432 ms | 223 ms | Linux 1.94× |
-| read 30 MB, not cached | 145 ms | 128 ms | Linux 1.13× |
+| compile Lua 3 times, 1 job | 764 ms | 959 ms | **unoq 1.25×** |
+| compile Lua 3 times, 4 jobs | 354 ms | 412 ms | **unoq 1.17×** |
+| shell script, 500 programs and 500 `$(...)` | 680 ms | 1.16 s (1.10 s-1.23 s) | **unoq 1.71×** |
+| git add + commit, Redis source | 1.32 s | 1.81 s | **unoq 1.37×** |
+| git status | 15.3 ms | 15.9 ms (15.0 ms-16.7 ms) | tie |
+| git clone | 2.76 s (2.69 s-2.99 s) | 3.00 s | tie |
+| git gc | 2.55 s (2.42 s-2.68 s) | 2.64 s | tie |
+| git grep | 60 ms | 69 ms | **unoq 1.16×** |
+| SQLite speedtest1, size 20 | 7.09 s | 7.91 s | **unoq 1.12×** |
+| SQLite, 1000 inserts, a transaction each | 3.16 s | 5.39 s | **unoq 1.71×** |
+| untar 30 MB (system tar) | 111 ms (105 ms-116 ms) | 223 ms | **unoq 2.01×** |
+| untar 30 MB + sync | 497 ms | 677 ms (566 ms-708 ms) | **unoq 1.36×** |
+| remove the tree + sync | 55 ms (46 ms-63 ms) | 137 ms | **unoq 2.51×** |
+| git status, nothing cached | 55 ms (50 ms-56 ms) | 56 ms | tie |
+| git grep, nothing cached | 209 ms | 221 ms | **unoq 1.06×** |
+| read 30 MB, not cached | 113 ms | 121 ms | **unoq 1.07×** |
 
-On the eMMC, the results vary a lot from run to run, on both systems. Linux used ext4 on the
-blocks of a file that unoq lent it, so both were on the same card.
+Linux used ext4 on the blocks of a file that unoq lent it, so both were on the same card. Its
+`mke2fs` trimmed them first, and the card then had a minute of rest, as on unoq.
 
-### Where Linux wins, and why
+### Where Linux wins
 
-- **zstd, before 2026-12-22:** a compiler default. clang's OpenBSD target reads unaligned words
-  one byte at a time. Building with `-munaligned-access` took zstd -3 from 1.64 to 1.22 s and
-  decompression from 466 to 250 ms, level with or ahead of Linux. With 4 threads at -10 Linux
-  is still ahead; not looked into yet.
-- **Lua:** OpenBSD's hardened `malloc`. With a plain test allocator the same program took
-  2.64 s, against 2.94-2.97 s on Linux and 3.8 s with OpenBSD's `malloc`. The hardening is a
-  security feature and stays on.
-- **Huge pages are not the reason.** Linux with transparent huge pages off gave the same Lua,
-  zstd and SQLite times.
-- **Pipelined Redis, `LRANGE`, SQLite, tcc:** not measured separately. They do much work
-  per system call, so `malloc` and the C library probably matter most.
-- **Unpacking files and SQLite on the eMMC, `git grep` with nothing cached:** not looked into yet.
-- **STREAM add and triad, TCP from board to host:** cause not confirmed.
+Nowhere in these tables. The rows without a clear winner are those where the kernel has little
+to do (compression, Lua, STREAM, `git status`, whose files are all in memory) or where the
+hardware is the limit (TCP over USB). `git clone` and `git gc` on the eMMC vary from run to run,
+and the ranges overlap.
+
+Things to know before quoting this:
+
+- unoq is made for this one board, and Linux for everything. The Linux here is what Arduino ships,
+  with its settings, not a tuned one.
+- unoq's FFS writes blocks in no particular order and relies on `fsck` after a power cut. ext4
+  has a journal, which likely costs it some of the time in the disk table. `fsync` waits for the card
+  on both.
+- unoq's `malloc` randomises less than OpenBSD's (see
+  [below](#the-second-round-against-linux-2026-12-23-and-24)).
+- Not measured: anything on Wi-Fi, programs that need a GPU, more than 4 threads, long uptimes.
 
 ### How to rerun
 
@@ -157,9 +165,11 @@ blocks of a file that unoq lent it, so both were on the same card.
 export RA_WORK=<empty directory>
 tools/realapps/fetch.sh                 # sources, a static glibc, test data
 tools/realapps/build.sh unoq            # and: build.sh linux
+/usr/sbin/fstrim -a; sleep 60            # on the board: a trimmed, rested card for both
 tools/realapps/unoq-run.sh              # on the board
 LXB_OVERLAY=<tree> tools/linux-bench.sh tools/realapps/lxapps.sh <outdir>
 tools/realapps/table.py <unoq results> -- <Linux results>
+tools/lxbench/crux-table.py <unoq results> -- <Linux results>
 ```
 
 The Linux boot leaves the installed system alone: its root is in RAM. For crux use

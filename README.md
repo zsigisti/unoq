@@ -1,7 +1,7 @@
 <h1 align="center">unoq</h1>
 
 <p align="center">
-  A BSD-style arm64 kernel for the Arduino UNO Q. OpenBSD's libc and base programs run on it unmodified.
+  A BSD-style arm64 kernel for the Arduino UNO Q. OpenBSD's libc and base programs run on it.
 </p>
 
 <p align="center">
@@ -21,8 +21,8 @@ tools/qemu-run.sh 40 input.txt # boot it in QEMU and type input.txt into the she
 ```
 
 - **OpenBSD ABI:** the kernel speaks OpenBSD's arm64 syscall interface, so libc, ksh, tmux,
-  tcpdump, dhcpleased and pfctl are built from OpenBSD's sources and run unchanged
-  ([details](#design)).
+  tcpdump, dhcpleased and pfctl are built from OpenBSD's sources ([details](#design)). The few
+  changes, a faster `malloc` above all, are in `patches/openbsd/`.
 - **Runs on the real board:** boots from the eMMC with an FFS root, on all 4 Cortex-A53 cores,
   with USB console and Ethernet-over-USB ([numbers and caveats](#results)).
 - **Networking:** OpenBSD's TCP/IP stack, with optional pf and WireGuard.
@@ -74,53 +74,56 @@ Measured on the board unless it says QEMU.
 | pty, FIFO, SysV IPC, fd passing, kqueue, tmux | yes | yes |
 | Swap (anonymous pages, `swapctl(2)` in OpenBSD's ABI) | yes | yes |
 | TCP/UDP, DHCP, resolvd, tcpdump | yes (`vio0`) | yes, over `ecm0` (USB CDC-NCM) |
-| USB NCM to Linux | n/a | yes, 33-40 MiB/s ([performance](docs/performance.md)) |
+| USB NCM to Linux | n/a | yes, 43 MiB/s up, 36 down ([performance](docs/performance.md)) |
 | USB NCM to Windows 11 | n/a | yes (VM with the board passed through; works, slow) |
 | `gpio(4)` and `GPIOPINBATCH` | n/a | yes (drives duo's SWD flasher) |
 | WireGuard + pf relay profile (sidelined, still builds) | yes, 6/6 checks | not run |
-| Bluetooth LE (WCN3988): pairing, terminal over the air, keyboards and mice | n/a | yes, tested against a Linux laptop; sound goes to a speaker (A2DP) |
-| Wi-Fi (WCN3990): WPA2, 2.4 and 5 GHz, station only | n/a | yes, about 20 MB/s; needs Qualcomm's firmware from linux-firmware |
+| Bluetooth LE (WCN3988): pairing, terminal over the air, keyboards and mice | n/a | yes, tested against a Linux laptop |
+| Sound: `/dev/audio0`, `play`, `volume`, mixed, to a Bluetooth speaker | mixer only | yes (Sony SRS-XB12); `/dev/audio0` not yet listened to on one |
+| Wi-Fi (WCN3990): WPA2, 2.4 and 5 GHz, station only | n/a | yes, about 20 MB/s, comes back by itself after a firmware crash; needs Qualcomm's firmware from linux-firmware |
 | sshd (keys only), ntpd | builds | yes |
 | SuperSpeed USB | n/a | no: the ANX7625 crossbar never loads its firmware |
 
-## Where unoq beats Linux
+## unoq and Linux
 
-Same board, same day, against the Linux that Arduino ships for it (kernel 7.0). This list
-has only wins. **Linux still wins elsewhere**: Lua, larger SQLite jobs, pipelined Redis, zstd
-on 4 threads, and unpacking files onto the eMMC. Every result, both ways, is in
+Same board, same day, the same freshly trimmed eMMC, against the Linux that Arduino ships for
+it (kernel 7.0). In 31 kernel measurements and 39 of real programs, unoq is ahead or level
+in every one. **Level** are 15 of the 70: the CPU score, memory bandwidth, zstd -3, Lua, tcc on
+one big file and `git status`, where the kernel has little to do, TCP over USB, and `git clone`
+and `gc` on the eMMC. These are the clear wins; every result and what to keep in mind is in
 **[docs/performance.md](docs/performance.md)**.
 
 | Real programs | unoq | Linux | |
 |---|---|---|---|
-| Redis, pause when a background save starts | 1.0 ms | 11.0 ms | **11×** |
-| Delete a source tree on the eMMC, and sync | 60 ms | 145 ms | **2.4×** |
-| Unpack a 30 MB tar in RAM (each system's own `tar`) | 76 ms | 170 ms | **2.2×** |
-| Redis SET / GET / LPUSH, one request at a time | 40 k/s | 25.6 k/s | **1.6×** |
-| Shell script that starts 500 programs | 725 ms | 1.11 s | **1.5×** |
-| SQLite in RAM, 1000 inserts, a transaction each | 164 ms | 204 ms | **1.24×** |
-| `git status` with nothing cached | 710 ms | 802 ms | **1.13×** |
-| Compile Lua three times, one file at a time | 832 ms | 918 ms | **1.10×** |
-| `git add` + `commit` of Redis, in RAM | 1.58 s | 1.73 s | **1.10×** |
-| Decompress 30 MB with zstd | 250 ms | 267 ms | **1.07×** |
+| Redis, pause when a background save starts | 0.9 ms | 10.9 ms | **13×** |
+| Delete a source tree on the eMMC, and sync | 55 ms | 137 ms | **2.5×** |
+| Redis SET / GET / LPUSH, one request at a time | 52 k/s | 25.4 k/s | **2.0×** |
+| Unpack a 30 MB tar on the eMMC (each system's own `tar`) | 111 ms | 223 ms | **2.0×** |
+| 1000 SQLite inserts on the eMMC, a transaction each | 3.16 s | 5.39 s | **1.7×** |
+| Shell script that starts 500 programs | 680 ms | 1.11 s | **1.6×** |
+| `git add` + `commit` of Redis on the eMMC | 1.32 s | 1.81 s | **1.37×** |
+| Compile Lua three times, one file at a time | 756 ms | 914 ms | **1.21×** |
+| SQLite's own speed test on the eMMC | 7.09 s | 7.91 s | **1.12×** |
+| Decompress 30 MB with zstd | 250 ms | 271 ms | **1.08×** |
 
 | Kernel | unoq | Linux | |
 |---|---|---|---|
-| Wake up from a 2 ms sleep, late by | 2.5 us | 60 us | **24×** |
-| Start a program (fork + exec + wait) | 318 us | 1.35 ms | **4.2×** |
-| 4 processes touching new memory | 9497/s | 2720/s | **3.5×** |
-| Fork a process with 256 MiB in use | 0.21 ms | 0.65 ms | **3.1×** |
-| Pipe round trip | 6.8 us | 17.0 us | **2.5×** |
-| 60 Hz UI frames missed on a fully loaded machine | 0 of 300 | 69-102 of 300 | |
-| Page fault on a cached file | 0.45 us | 0.80 us | **1.8×** |
-| Raw eMMC read in 64 KiB requests | 251 MB/s | 136 MB/s | **1.8×** |
-| System call | 221 ns | 332 ns | **1.5×** |
-| Random 4 KiB eMMC read | 179 us | 214 us | **1.2×** |
-| TCP over USB, host to board | 33.0 MiB/s | 29.3 MiB/s | **1.13×** |
+| Wake up from a 2 ms sleep, late by | 2.6 us | 59 us | **23×** |
+| Start a program (fork + exec + wait) | 273 us | 1.36 ms | **5.0×** |
+| Fork a process with 256 MiB in use | 0.17 ms | 0.64 ms | **3.7×** |
+| 4 processes touching new memory | 9562/s | 2744/s | **3.5×** |
+| Pipe round trip | 5.1 us | 16.9 us | **3.3×** |
+| 60 Hz UI frames missed on a fully loaded machine | 0 of 300 | 66-70 of 300 | |
+| Page fault on a cached file | 0.52 us | 0.79 us | **1.5×** |
+| System call | 224 ns | 333 ns | **1.5×** |
+| Raw eMMC read in 64 KiB requests | 188 MB/s | 128 MB/s | **1.5×** |
+| Random 4 KiB eMMC read, blocks with data | 178 us | 211 us | **1.2×** |
 
 ## When to use something else
 
-- **The most speed from one long computation.** OpenBSD's hardened `malloc` costs programs that
-  allocate a lot: Lua is about 1.3× slower than on Linux.
+- **Anything but this board.** There are drivers for the UNO Q and for QEMU, nothing else.
+- **Data you can't lose.** A power cut is repaired by `fsck`, there is no journal, and the
+  whole thing is weeks old. What was `fsync`ed has survived every power cut tried in QEMU.
 - **Fast USB.** It tops out at USB 2.0 until the ANX7625 problem is solved.
 
 ## Design
@@ -132,7 +135,7 @@ sys/            kernel (about 154k lines, most of it the imported OpenBSD networ
   dev/          qcom (clocks, regulators, GENI UART/I2C, eMMC), usb (dwc3), virtio
   net, netinet  OpenBSD's stack on unoq's shims in sys/netcompat
 stand/efiboot   the EFI loader that embeds the kernel
-contrib/        third-party sources built unmodified (OpenBSD base, mtools)
+contrib/        third-party sources, untouched (OpenBSD base, mtools); our changes are in patches/
 userland/       unoq's own programs (init, emmcctl, hassh64)
 profiles/       what goes into an image: base, relay (WireGuard + pf), infer
 tools/          build, QEMU, board and console scripts

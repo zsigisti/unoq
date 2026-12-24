@@ -1,0 +1,268 @@
+tar (GNU tar) 1.35
+ls (GNU coreutils) 9.7
+-- udev (up 2.51, 2026-12-24 19:24:10)
+Starting systemd-udevd version 257.13-1~deb13u1
+Thu Dec 24 19:24:18 UTC 2026
+after udev scaling_driver: 
+after udev scaling_governor: 
+after udev scaling_available_governors: 
+after udev scaling_available_frequencies: 
+after udev cpuinfo_min_freq: 
+after udev cpuinfo_max_freq: 
+after udev scaling_cur_freq: 
+4e00000.usb
+-- gadget (up 9.29, 2026-12-24 19:24:18)
+== usb gadget
+udc 4e00000.usb after 0 s
+if usb0
+-- ping (up 9.35, 2026-12-24 19:24:18)
+ping 10.0.0.1 after 4 tries; speed high-speed
+thp [always] madvise never
+-- apps-ram 1 (up 13.40, 2026-12-24 19:24:22)
+RT zstd-unpack            241.5
+RT untar                  134.4
+RT lua-cpu                2947.8 2950.1 2938.7
+RT zstd-3-1thread         1256.3 1267.2 1266.0
+RT zstd-10-4threads       2983.7 3057.9 2996.7
+RT zstd-decompress        263.4 274.2 270.2
+CK zstd ok
+RT script-500-programs    1109.6 1110.1 1113.3
+RT build-lua-x3-1job      914.8 916.2 915.8
+RT build-lua-x3-4jobs     402.7 404.1 404.0
+CK build ok
+RT compile-sqlite         347.6 349.4 348.4
+RT git-add-commit         1536.8 1552.8 1551.8
+RT git-status             14.3 14.3 14.2 14.4 14.2
+RT git-clone              2791.9 2821.7 2817.5
+RT git-gc                 2482.7
+CK git-clone ok
+CK git-status ok
+RT grep-tree              69.1 69.6 68.9
+RT sqlite-speedtest       5302.2 5310.0 5293.5
+CK sqlite ok
+RT sqlite-1000-inserts    204.3 204.0 204.8
+CK sqlite-ins ok
+RB plain "SET","26024.72","0.983","1.143"
+RB plain "GET","25673.94","0.999","1.151"
+RB plain "LPUSH","25673.94","1.007","1.175"
+RB plain "LPUSH (needed to benchmark LRANGE)","25591.81","1.007","1.175"
+RB plain "LRANGE_100 (first 100 elements)","10875.48","2.327","2.431"
+RB plain "SET","25624.60","0.999","1.159"
+RB plain "GET","25380.71","1.015","1.151"
+RB plain "LPUSH","25477.71","1.015","1.175"
+RB plain "LPUSH (needed to benchmark LRANGE)","25364.62","1.023","1.175"
+RB plain "LRANGE_100 (first 100 elements)","10863.66","2.335","2.423"
+RB plain "SET","25380.71","1.007","1.175"
+RB plain "GET","25300.44","1.015","1.159"
+RB plain "LPUSH","25300.44","1.023","1.175"
+RB plain "LPUSH (needed to benchmark LRANGE)","25252.53","1.023","1.183"
+RB plain "LRANGE_100 (first 100 elements)","10848.93","2.335","2.423"
+RB pipe16 "SET","167224.08","4.711","6.103"
+RB pipe16 "GET","197044.34","3.839","5.239"
+RB pipe16 "SET","167084.38","4.703","6.095"
+RB pipe16 "GET","197628.47","3.823","5.223"
+RB pipe16 "SET","166805.67","4.711","6.103"
+RB pipe16 "GET","196463.66","3.839","5.255"
+RV redis-fork-us 11835
+RV redis-fork-us 10862
+RV redis-fork-us 10824
+used_memory_rss_human:162.07M
+rdb_last_bgsave_status:ok
+BENCHDONE
+-- apps-ram 2 (up 132.92, 2026-12-24 19:26:21)
+RT zstd-unpack            245.3
+RT untar                  134.2
+RT lua-cpu                2940.1 2949.8 2941.9
+RT zstd-3-1thread         1248.2 1255.0 1249.8
+RT zstd-10-4threads       3034.9 3058.9 3083.9
+RT zstd-decompress        264.1 271.6 273.3
+CK zstd ok
+RT script-500-programs    1117.2 1095.8 1094.6
+RT build-lua-x3-1job      911.4 912.3 912.0
+RT build-lua-x3-4jobs     401.9 402.4 402.2
+CK build ok
+RT compile-sqlite         347.4 348.5 348.4
+RT git-add-commit         1520.3 1544.2 1548.3
+RT git-status             14.3 14.6 14.4 14.3 14.4
+RT git-clone              2794.5 2827.2 2841.5
+RT git-gc                 2495.6
+CK git-clone ok
+CK git-status ok
+RT grep-tree              69.6 69.6 69.7
+RT sqlite-speedtest       5293.1 5313.5 5316.9
+CK sqlite ok
+RT sqlite-1000-inserts    202.4 204.2 205.9
+CK sqlite-ins ok
+RB plain "SET","25380.71","1.007","1.159"
+RB plain "GET","25380.71","1.007","1.159"
+RB plain "LPUSH","25445.29","1.015","1.159"
+RB plain "LPUSH (needed to benchmark LRANGE)","25316.46","1.023","1.175"
+RB plain "LRANGE_100 (first 100 elements)","10857.76","2.335","2.431"
+RB plain "SET","25268.48","1.015","1.151"
+RB plain "GET","25396.82","1.007","1.159"
+RB plain "LPUSH","25429.12","1.015","1.175"
+RB plain "LPUSH (needed to benchmark LRANGE)","25429.12","1.015","1.167"
+RB plain "LRANGE_100 (first 100 elements)","10872.52","2.335","2.423"
+RB plain "SET","25332.49","1.015","1.159"
+RB plain "GET","25364.62","1.015","1.159"
+RB plain "LPUSH","25477.71","1.015","1.167"
+RB plain "LPUSH (needed to benchmark LRANGE)","25396.82","1.023","1.175"
+RB plain "LRANGE_100 (first 100 elements)","10840.11","2.335","2.439"
+RB pipe16 "SET","168776.38","4.647","6.039"
+RB pipe16 "GET","198807.16","3.791","5.199"
+RB pipe16 "SET","168918.92","4.639","6.039"
+RB pipe16 "GET","198609.73","3.791","5.199"
+RB pipe16 "SET","168776.38","4.639","6.039"
+RB pipe16 "GET","198807.16","3.783","5.191"
+RV redis-fork-us 11854
+RV redis-fork-us 10881
+RV redis-fork-us 10825
+used_memory_rss_human:162.12M
+rdb_last_bgsave_status:ok
+BENCHDONE
+-- without huge pages (up 252.55, 2026-12-24 19:28:21)
+RT nothp-lua-cpu          2949.9 2939.9 2938.5
+RT nothp-zstd-3-1thread   1286.0 1290.7 1295.2
+RT nothp-zstd-decompress  258.4 272.1 272.2
+RT nothp-compile-sqlite   346.0 347.4 347.1
+RT nothp-sqlite-speedtest 5295.8 5295.3
+== disk
+/dev/lend: 1024 MiB in 70 runs, all 65536 signatures right
+/dev/lend /d ext4 rw,relatime 0 0
+-- apps-disk 1 (up 345.20, 2026-12-24 19:29:53)
+RT zstd-unpack            238.2
+RT untar                  220.8
+RT script-500-programs    1101.0 1106.7 1100.6
+RT build-lua-x3-1job      924.9 946.2 926.9
+RT build-lua-x3-4jobs     403.6 403.7 405.5
+CK build ok
+RT compile-sqlite         346.3 346.5 346.3
+RT git-add-commit         1744.9 1873.4 1806.2
+RT git-status             15.6 15.0 15.3 15.2 15.2
+RT git-clone              2930.5 3000.4 2994.2
+RT git-gc                 2628.8
+CK git-clone ok
+CK git-status ok
+RT grep-tree              68.4 69.2 69.5
+RT sqlite-speedtest       7913.1 7915.0 7883.6
+CK sqlite ok
+RT sqlite-1000-inserts    5440.3 5351.0 5422.4
+CK sqlite-ins ok
+RT untar-sync             566.0 677.5 708.3
+RT remove-tree            136.7
+RT cold-git-status        56.4
+RT cold-grep-tree         221.7
+RT cold-read-30MB         123.6
+RT cold-git-status        56.8
+RT cold-grep-tree         218.1
+RT cold-read-30MB         122.0
+RT cold-git-status        56.4
+RT cold-grep-tree         218.4
+RT cold-read-30MB         122.0
+COLDDONE
+-- apps-disk 2 (up 415.69, 2026-12-24 19:31:04)
+RT zstd-unpack            240.3
+RT untar                  224.6
+RT script-500-programs    1233.3 1229.3 1217.8
+RT build-lua-x3-1job      975.5 973.2 971.5
+RT build-lua-x3-4jobs     418.7 419.4 420.1
+CK build ok
+RT compile-sqlite         346.4 349.7 347.4
+RT git-add-commit         1748.9 1815.2 1814.3
+RT git-status             16.7 16.4 16.3 16.6 16.4
+RT git-clone              2927.7 3010.4 2996.5
+RT git-gc                 2651.4
+CK git-clone ok
+CK git-status ok
+RT grep-tree              70.3 67.5 69.3
+RT sqlite-speedtest       8272.1 7935.7 7893.8
+CK sqlite ok
+RT sqlite-1000-inserts    5394.1 5353.5 5385.8
+CK sqlite-ins ok
+RT untar-sync             572.5 675.7 687.8
+RT remove-tree            137.4
+RT cold-git-status        55.8
+RT cold-grep-tree         219.7
+RT cold-read-30MB         119.4
+RT cold-git-status        56.7
+RT cold-grep-tree         221.7
+RT cold-read-30MB         119.3
+RT cold-git-status        55.6
+RT cold-grep-tree         222.5
+RT cold-read-30MB         119.3
+COLDDONE
+-- crux (up 487.03, 2026-12-24 19:32:15)
+=== crux unoq  (116 s) ===
+[CPU]  ST score 132  MT score 431  speedup 3.26x  (4 threads)
+       LZ4 ST 909 MB/s  SHA-256 ST 101.1 MB/s  sort ST 11.34 M/s
+[MEM]  STREAM copy 4.68  scale 4.86  add 3.63  triad 3.42 GB/s
+[OS]   syscall (getppid)        333 ns
+       pipe round trip          p50   16.9 us  p99   17.4 us  max   31.3 us  (n=5000)
+       fork + wait              p50    234 us  p99    397 us  max    835 us  (n=300)
+       fork + exec + wait       p50   1358 us  p99   1629 us  max   1853 us  (n=150)
+       page fault (anon)        425 ns
+       mmap + munmap 64 KiB     14.2 us
+       file create/4K/unlink    p50   36.3 us  p99   48.0 us  max    225 us  (n=500)
+[SCHED] 8 hogs; hz ?
+       wake late (2 ms), idle   p50   59.3 us  p99   61.2 us  max   63.0 us  (n=500)
+       wake late (2 ms), load   p50   58.8 us  p99   59.8 us  max   4966 us  (n=500)
+       pipe round trip, load    p50   16.3 us  p99   23.0 us  max   7591 us  (n=500)
+       UI frame 6 ms / 16 ms      p50   14.1 ms  p99   22.1 ms  max   22.1 ms  (n=300)  missed 70
+       fairness min/max         0.949
+       nice 10 vs 0 share       10%
+[I/O]  raw device               /dev/mmcblk0
+       raw seq read             153.5 MB/s
+       raw seq read, hogs       168.9 MB/s
+       raw random 4K read       p50    212 us  p99    219 us  max    545 us  (n=1000)
+       file write + fsync       774.2 MB/s  (/tmp)
+       TCP to 10.0.0.1:5201     board->peer 43.1 MiB/s  peer->board 34.9 MiB/s
+[SMP]  1 vs 4 processes          ops/s 1 -> N      speedup
+       syscall getppid            1168182 -> 4635873   3.97x
+       anon faults 1 MiB              902 -> 2751      3.05x
+       anon faults, threads           902 -> 2138      2.37x
+       mmap+munmap 64K              82680 -> 338353    4.09x
+       fork+wait                     3864 -> 8756      2.27x
+[OS+]  fork + wait, 256 MiB      p50    627 us  p99    888 us  max    913 us  (n=30)
+       page fault (file, cached) 791 ns
+[I/O+] 4K write + fsync         p50    5.9 us  p99   18.6 us  max   33.2 us  (n=200)
+       file read, cached, 64K   1951 MB/s
+       raw seq read, 64K reqs   128.5 MB/s
+===================================================
+-- crux 1 done (up 602.85, 2026-12-24 19:34:11)
+=== crux unoq  (116 s) ===
+[CPU]  ST score 132  MT score 431  speedup 3.26x  (4 threads)
+       LZ4 ST 906 MB/s  SHA-256 ST 101.0 MB/s  sort ST 11.34 M/s
+[MEM]  STREAM copy 4.68  scale 4.78  add 3.62  triad 3.42 GB/s
+[OS]   syscall (getppid)        333 ns
+       pipe round trip          p50   16.9 us  p99   17.6 us  max   42.6 us  (n=5000)
+       fork + wait              p50    233 us  p99    440 us  max    711 us  (n=300)
+       fork + exec + wait       p50   1368 us  p99   1565 us  max   1851 us  (n=150)
+       page fault (anon)        436 ns
+       mmap + munmap 64 KiB     14.2 us
+       file create/4K/unlink    p50   36.2 us  p99   51.9 us  max    250 us  (n=500)
+[SCHED] 8 hogs; hz ?
+       wake late (2 ms), idle   p50   59.2 us  p99   61.0 us  max   64.1 us  (n=500)
+       wake late (2 ms), load   p50   58.9 us  p99   60.1 us  max   4672 us  (n=500)
+       pipe round trip, load    p50   16.1 us  p99   24.5 us  max   2535 us  (n=500)
+       UI frame 6 ms / 16 ms      p50   12.3 ms  p99   20.3 ms  max   20.3 ms  (n=300)  missed 66
+       fairness min/max         0.949
+       nice 10 vs 0 share       10%
+[I/O]  raw device               /dev/mmcblk0
+       raw seq read             154.1 MB/s
+       raw seq read, hogs       168.4 MB/s
+       raw random 4K read       p50    212 us  p99    220 us  max   7695 us  (n=1000)
+       file write + fsync       771.0 MB/s  (/tmp)
+       TCP to 10.0.0.1:5201     board->peer 43.2 MiB/s  peer->board 35.0 MiB/s
+[SMP]  1 vs 4 processes          ops/s 1 -> N      speedup
+       syscall getppid            1168257 -> 4615914   3.95x
+       anon faults 1 MiB              904 -> 2738      3.03x
+       anon faults, threads           909 -> 2079      2.29x
+       mmap+munmap 64K              87825 -> 354495    4.04x
+       fork+wait                     4044 -> 9376      2.32x
+[OS+]  fork + wait, 256 MiB      p50    646 us  p99    954 us  max   1029 us  (n=30)
+       page fault (file, cached) 798 ns
+[I/O+] 4K write + fsync         p50    6.1 us  p99   18.6 us  max   34.1 us  (n=200)
+       file read, cached, 64K   1940 MB/s
+       raw seq read, 64K reqs   128.5 MB/s
+===================================================
+-- crux 2 done (up 718.61, 2026-12-24 19:36:07)

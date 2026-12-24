@@ -1,36 +1,130 @@
-=== crux unoq  (115 s) ===
-[CPU]  ST score 131  MT score 432  speedup 3.29x  (4 threads)
-       LZ4 ST 910 MB/s  SHA-256 ST 101.6 MB/s  sort ST 11.47 M/s
-[MEM]  STREAM copy 4.83  scale 4.52  add 3.22  triad 2.98 GB/s
-[OS]   syscall (getppid)        221 ns
-       pipe round trip          p50    6.8 us  p99    8.1 us  max    9.7 us  (n=5000)
-       fork + wait              p50    172 us  p99    178 us  max    187 us  (n=300)
-       fork + exec + wait       p50    310 us  p99    321 us  max    367 us  (n=150)
-       page fault (anon)        425 ns
-       mmap + munmap 64 KiB     3.5 us
-       file create/4K/unlink    p50   38.3 us  p99   47.1 us  max   4173 us  (n=500)
+===================================================
+  CRUCIBLE — crux benchmark  (trial by fire)
+===================================================
+CPU    : unknown
+Cores  : 4
+RAM    : 0 MiB
+Kernel : unknown
+OS     : unknown
+===================================================
+
+[CPU] Single-threaded benchmarks
+  BBP-π (digits/s)...
+    BBP-ST run 1/3: 754.00
+    BBP-ST run 2/3: 754.07
+    BBP-ST run 3/3: 754.16
+  SHA-256 (MB/s)...
+    SHA-ST run 1/3: 101.43
+    SHA-ST run 2/3: 101.59
+    SHA-ST run 3/3: 101.58
+  MatMul (GFLOPS)...
+    MAT-ST run 1/3: 0.61
+    MAT-ST run 2/3: 0.61
+    MAT-ST run 3/3: 0.61
+  LZ4 (MB/s)...
+    LZ4-ST run 1/3: 898.97
+    LZ4-ST run 2/3: 899.31
+    LZ4-ST run 3/3: 899.04
+  Sort (M items/s)...
+    SORT-ST run 1/3: 11.43
+    SORT-ST run 2/3: 11.43
+    SORT-ST run 3/3: 11.43
+
+[CPU] Multi-threaded benchmarks (4 threads)
+  BBP-π (digits/s)...
+    BBP-MT run 1/3: 3010.23
+    BBP-MT run 2/3: 3013.81
+    BBP-MT run 3/3: 3013.93
+  SHA-256 (MB/s)...
+    SHA-MT run 1/3: 411.22
+    SHA-MT run 2/3: 409.44
+    SHA-MT run 3/3: 411.17
+  MatMul (GFLOPS)...
+    MAT-MT run 1/3: 2.03
+    MAT-MT run 2/3: 2.03
+    MAT-MT run 3/3: 2.03
+  LZ4 (MB/s)...
+    LZ4-MT run 1/3: 2474.61
+    LZ4-MT run 2/3: 2475.50
+    LZ4-MT run 3/3: 2470.01
+  Sort (M items/s)...
+    SORT-MT run 1/3: 29.67
+    SORT-MT run 2/3: 30.12
+    SORT-MT run 3/3: 29.91
+
+[OS] Kernel paths
+  syscall (getppid)...
+  pipe round trip (2 processes)...
+  fork + wait...
+  fork + exec + wait (true)...
+  page fault (anonymous memory)...
+  mmap + munmap (64 KiB)...
+  file create + write 4K + unlink...
+
+[SCHED] Scheduler under load
+  wake-up lateness, 2 ms sleeps, idle...
+  wake-up lateness, 2 ms sleeps, 8 hogs...
+  pipe round trip, 8 hogs...
+  UI frames (6 ms every 16 ms), 8 hogs...
+  fairness, 8 equal hogs...
+  nice, 4 hogs at 0 vs 4 at 10...
+
+[I/O] eMMC, files, USB link
+  raw sequential read, 200 MiB...
+  raw sequential read, 200 MiB, 8 hogs...
+  raw random 4K reads (first 4 GiB)...
+  file write 64 MiB + fsync (.)...
+  TCP to 10.0.0.1:5201 , 64 MiB each way...
+
+[SMP] Kernel paths on 1 vs every CPU (processes unless named)
+  syscall (getppid), processes...
+  page faults (1 MiB map/touch/unmap), processes...
+  page faults, threads of one process...
+  mmap + munmap 64 KiB, processes...
+  fork + wait, processes...
+
+[OS+] Large fork, file faults
+  fork + wait, 256 MiB resident...
+  file mapping faults, 32 MiB (cached)...
+
+[I/O+] Small sync writes, cache, request size
+  file read, 64 KiB reads, 32 MiB (cached)...
+  4K write + fsync...
+  raw sequential read, 64 KiB requests, 64 MiB...
+
+=== crux unoq  (114 s) ===
+[CPU]  ST score 131  MT score 431  speedup 3.30x  (4 threads)
+       LZ4 ST 899 MB/s  SHA-256 ST 101.6 MB/s  sort ST 11.43 M/s
+[MEM]  STREAM copy 4.88  scale 4.75  add 3.59  triad 3.44 GB/s
+[OS]   syscall (getppid)        224 ns
+       pipe round trip          p50    5.1 us  p99    5.9 us  max   12.7 us  (n=5000)
+       fork + wait              p50    130 us  p99    139 us  max    163 us  (n=300)
+       fork + exec + wait       p50    271 us  p99    283 us  max    338 us  (n=150)
+       page fault (anon)        366 ns
+       mmap + munmap 64 KiB     2.3 us
+       file create/4K/unlink    p50   44.6 us  p99   52.0 us  max    125 us  (n=500)
 [SCHED] 8 hogs; hz 1000, BORE on
-       wake late (2 ms), idle   p50    2.4 us  p99    2.6 us  max    5.2 us  (n=500)
-       wake late (2 ms), load   p50    2.9 us  p99    3.1 us  max    5.4 us  (n=500)
-       pipe round trip, load    p50    7.8 us  p99    9.1 us  max   10.5 us  (n=500)
-       UI frame 6 ms / 16 ms      p50   6002 us  p99   6003 us  max   6003 us  (n=300)  missed 0
-       fairness min/max         0.999
-       nice 10 vs 0 share       17%
+       wake late (2 ms), idle   p50    2.6 us  p99    3.0 us  max    6.6 us  (n=500)
+       wake late (2 ms), load   p50    3.1 us  p99    4.0 us  max    4.8 us  (n=500)
+       pipe round trip, load    p50    6.6 us  p99    7.7 us  max    8.9 us  (n=500)
+       UI frame 6 ms / 16 ms      p50   5998 us  p99   6000 us  max   6001 us  (n=300)  missed 0
+       fairness min/max         0.995
+       nice 10 vs 0 share       16%
 [I/O]  raw device               /dev/rsd0c
-       raw seq read             226.1 MB/s
-       raw seq read, hogs       213.2 MB/s
-       raw random 4K read       p50    179 us  p99    195 us  max    202 us  (n=1000)
-       file write + fsync       96.7 MB/s  (.)
-       TCP to 10.0.0.1:5201     board->peer 40.3 MiB/s  peer->board 33.0 MiB/s
+       raw seq read             237.9 MB/s
+       raw seq read, hogs       199.3 MB/s
+       raw random 4K read       p50   52.3 us  p99    192 us  max    208 us  (n=1000)
+       file write + fsync       108.9 MB/s  (.)
+       TCP to 10.0.0.1:5201     board->peer 43.4 MiB/s  peer->board 35.9 MiB/s
 [SMP]  1 vs 4 processes          ops/s 1 -> N      speedup
-       syscall getppid            1881382 -> 7128679   3.79x
-       anon faults 1 MiB             6898 -> 9504      1.38x
-       anon faults, threads          6874 -> 6909      1.01x
-       mmap+munmap 64K             259207 -> 974994    3.76x
-       fork+wait                     5674 -> 15463     2.73x
-[OS+]  fork + wait, 256 MiB      p50    204 us  p99    294 us  max    329 us  (n=30)
-       page fault (file, cached) 449 ns
-[I/O+] 4K write + fsync         p50    892 us  p99   2315 us  max   13.5 ms  (n=200)
-       file read, cached, 64K   2287 MB/s
-       raw seq read, 64K reqs   251.4 MB/s
+       syscall getppid            1936930 -> 7307393   3.77x
+       anon faults 1 MiB             6965 -> 9535      1.37x
+       anon faults, threads          6970 -> 5847      0.84x
+       mmap+munmap 64K             409070 -> 1547615   3.78x
+       fork+wait                     7308 -> 20629     2.82x
+[OS+]  fork + wait, 256 MiB      p50    166 us  p99    302 us  max    356 us  (n=30)
+       page fault (file, cached) 523 ns
+[I/O+] 4K write + fsync         p50    424 us  p99    920 us  max   7070 us  (n=200)
+       file read, cached, 64K   2280 MB/s
+       raw seq read, 64K reqs   182.1 MB/s
 ===================================================
