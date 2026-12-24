@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/sockio.h>
 #include <sys/task.h>
+#include <sys/timeout.h>
 
 #include <net/if.h>
 #include <net/if_var.h>
@@ -24,9 +25,11 @@ extern void (*ecm_txspace)(void);
 extern int ecm_up;
 extern const uint8_t ecm_mac[6];
 int	ecm_output(const void *, size_t);
+int	ecm_linkup(void);
 
 static struct arpcom ecm_ac;
 static struct task ecm_restart_task;
+static struct timeout ecm_link_tmo;
 
 static void
 ecm_rx(const uint8_t *frame, size_t len)
@@ -128,6 +131,27 @@ ecm_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 	return error;
 }
 
+/*
+ * The link state follows the host twice a second, down only when it was
+ * away three times in a row.  Without it the board kept its routes through
+ * the cable of a PC that was switched off, next to a working Wi-Fi.
+ */
+static void
+ecm_link(void *arg)
+{
+	struct ifnet *ifp = &ecm_ac.ac_if;
+	static int away;
+	int state;
+
+	away = ecm_linkup() ? 0 : away + 1;
+	state = away == 0 ? LINK_STATE_FULL_DUPLEX : LINK_STATE_DOWN;
+	if (ifp->if_link_state != state && (away == 0 || away >= 3)) {
+		ifp->if_link_state = state;
+		if_link_state_change(ifp);
+	}
+	timeout_add_msec(&ecm_link_tmo, 500);
+}
+
 /* after net_init(); dwc3 may attach before or after, it only uses hooks */
 void
 ecm_attach(void)
@@ -148,10 +172,12 @@ ecm_attach(void)
 	srw_enter(&ifnet_lock);		/* interface configuration */
 	if_attach(ifp);
 	ether_ifattach(ifp);
-	ifp->if_link_state = LINK_STATE_FULL_DUPLEX;
+	ifp->if_link_state = LINK_STATE_DOWN;
 	srw_exit(&ifnet_lock);
 	ecm_txspace = ecm_space;
 	ecm_input = ecm_rx;
+	timeout_set(&ecm_link_tmo, ecm_link, NULL);
+	ecm_link(NULL);
 	printf("ecm0: USB Ethernet (CDC-ECM), address %s\n",
 	    ether_sprintf(ecm_ac.ac_enaddr));
 }

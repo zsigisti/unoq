@@ -64,6 +64,8 @@
 #define DSTS		0xc70c
 #define  DSTS_DEVCTRLHLT	(1U << 22)
 #define  DSTS_CONNECTSPD	7U
+#define  DSTS_LINKST(v)	(((v) >> 18) & 0xf)
+#define  LINKST_SUSPEND	3U		/* no traffic from the host, not even SOFs */
 #define  DSTS_SUPERSPEED	4U
 #define DALEPENA	0xc720
 #define DEPCMDPAR2(n)	(0xc800 + (n) * 0x10)
@@ -1326,6 +1328,17 @@ int
 ecm_present(void)
 {
 	return sc0 != NULL;
+}
+
+/*
+ * Is anybody at the other end?  A PC that is switched off or asleep often
+ * goes on feeding the cable, so there is no disconnect: the bus is
+ * suspended, with the network interface still open.
+ */
+int
+ecm_linkup(void)
+{
+	return ecm_up && DSTS_LINKST(rd(sc0, DSTS)) != LINKST_SUSPEND;
 }
 
 /*

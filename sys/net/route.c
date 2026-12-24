@@ -1879,6 +1879,57 @@ rtlabel_unref(u_int16_t id)
 	mtx_leave(&rtlabel_mtx);
 }
 
+/*
+ * unoq: a neighbour learned over another interface while this one, the
+ * better way to the same network, was down.  A host route wins over any
+ * network route, so it would stay in use until its ARP entry expires.
+ */
+static int
+rt_if_outdated(struct rtentry *rt, void *arg, u_int id)
+{
+	struct ifnet *ifp = arg;
+	struct rtentry *best;
+	struct sockaddr_in6 sa_mask;
+	int error = 0;
+
+	if (rt->rt_ifidx == ifp->if_index || rt->rt_parent == NULL ||
+	    !ISSET(rt->rt_flags, RTF_CLONED) ||
+	    ISSET(rt->rt_flags, RTF_CACHED|RTF_BFD|RTF_LOCAL))
+		return (0);
+	best = rtable_lookup(id, rt_key(rt->rt_parent),
+	    rt_plen2mask(rt->rt_parent, &sa_mask), NULL, RTP_ANY);
+	if (best != NULL && best->rt_ifidx == ifp->if_index &&
+	    ISSET(best->rt_flags, RTF_UP) &&
+	    best->rt_priority < rt->rt_parent->rt_priority)
+		error = EEXIST;
+	rtfree(best);
+	return (error);
+}
+
+static int
+rt_if_relearn(struct ifnet *ifp, unsigned int rtableid, int af)
+{
+	struct rtentry *rt = NULL;
+	struct ifnet *oifp;
+	int error;
+
+	do {
+		error = rtable_walk(rtableid, af, &rt, rt_if_outdated, ifp);
+		if (rt != NULL && error == EEXIST) {
+			error = 0;	/* no interface: its routes are going */
+			oifp = if_get(rt->rt_ifidx);
+			if (oifp != NULL &&
+			    (error = rtdeletemsg(rt, oifp, rtableid)) == 0)
+				error = EAGAIN;
+			if_put(oifp);
+		}
+		rtfree(rt);
+		rt = NULL;
+	} while (error == EAGAIN);
+
+	return (error);
+}
+
 int
 rt_if_track(struct ifnet *ifp)
 {
@@ -1906,6 +1957,10 @@ rt_if_track(struct ifnet *ifp)
 				rtfree(rt);
 				rt = NULL;
 			} while (error == EAGAIN);
+
+			if (error == 0 && LINK_STATE_IS_UP(ifp->if_link_state) &&
+			    ISSET(ifp->if_flags, IFF_UP))
+				error = rt_if_relearn(ifp, rtableid, i);
 
 			if (error == EAFNOSUPPORT)
 				error = 0;

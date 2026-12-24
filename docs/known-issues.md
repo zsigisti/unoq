@@ -87,6 +87,14 @@ first within each section.
   (gpio38) at boot.
 
 ## Network
+- `ecm0` has a link state since 2026-12-24: down when the host closes the
+  interface or the bus is suspended for 1.5 s (a PC that is off or asleep
+  may still feed the cable). The routes then go to Wi-Fi. Until then the
+  board could not be reached at all once the PC was off, with Wi-Fi up.
+  Tested by switching the PC's USB port off (sysfs, `portN/disable`).
+- Internet downloads (2026-12-24, 20-30 MB from two servers): 11-15 MB/s
+  over Wi-Fi, 15-20 MB/s through the PC's bridge. The 2-2.5 MB/s seen before
+  do not happen any more; the likely cure is the TCP window fix (b7b2172).
 - USB link is CDC-NCM since 2026-11-21 (was ECM): Windows has a driver
   for it. Measured on the board with Linux cdc_ncm, 50 MiB nc with
   matching hashes: host->board 23.9 MiB/s (ECM ~20), board->host
@@ -209,16 +217,10 @@ first within each section.
   Speed through the passthrough was 1.6 MiB/s board->Windows, which
   says more about QEMU's usb-host than the board; not measured on a real
   Windows PC.
-- ecm0: link state is always reported up; it does not follow `ecm_up`
-  (host opening/closing the link). Frames sent while the host has the
-  link closed are dropped and counted as output errors.
 - ecm0: no multicast filter; every frame from the host is taken.
 - ecm0 copies each frame twice on transmit (mbuf -> buffer -> dwc3 queue).
 - Rare duplicate frames on the ECM link (~1 in 10k) were seen with the
   old standalone responder (removed); not rechecked with ecm0.
-- Internet downloads on the board reach ~2-2.5 MB/s (HTTP, 45 ms path)
-  while the PC gets 12.8 MB/s from the same server; the receive window
-  does grow (~360 KB) and there are no long stalls. Not found yet.
 - DHCP (2026-11-19, QEMU only so far): /etc/rc runs resolvd and
   dhcpleased and sets `inet autoconf` on ecm0/vio0. An interface without
   a lease after 5 s gets a fallback: ecm0 10.0.0.2/24 plus a default
