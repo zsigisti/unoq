@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """This PC as a Bluetooth speaker that makes no sound: takes an A2DP stream
 through BlueZ and writes the SBC frames to a file (decode with sbcdec).
-   usage: sink.py out.sbc [seconds]     (discoverable meanwhile)"""
+   usage: sink.py out.sbc [seconds]     (discoverable meanwhile)
+Not next to PipeWire's own Bluetooth audio: that answers first, and the sound
+comes out of the PC's speakers.  It checks.  Unpair on both sides afterwards,
+or the board goes on using the PC as a speaker."""
 import os, sys, time
 import dbus, dbus.service, dbus.mainloop.glib
 from gi.repository import GLib
@@ -66,6 +69,8 @@ def changed(iface, ch, inv, path=None):
 ep, ag = Endpoint(bus, EP), Agent(bus, AG)
 hci = bus.get_object('org.bluez', '/org/bluez/hci0')
 P = dbus.Interface(hci, 'org.freedesktop.DBus.Properties')
+if any(u.startswith('0000110b') for u in P.Get('org.bluez.Adapter1', 'UUIDs')):
+    sys.exit('this PC is a Bluetooth speaker already (PipeWire?): it would play the sound aloud')
 dbus.Interface(hci, 'org.bluez.Media1').RegisterEndpoint(EP, {
     'UUID': '0000110b-0000-1000-8000-00805f9b34fb', 'Codec': dbus.Byte(0),
     'Capabilities': dbus.Array([0xff, 0xff, 2, 53], signature='y')})
