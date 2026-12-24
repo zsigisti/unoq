@@ -583,6 +583,33 @@ disk_flush(dev_t dev)
 	return err;
 }
 
+/* A partition's blocks that hold nothing (any more). */
+static int
+disk_discard(dev_t dev, daddr_t blkno, uint64_t n)
+{
+	uint64_t size = 0, off = 0;
+	int part, err;
+	struct disk *dk = disk_lookup(dev, &part);
+
+	if (dk == NULL || part >= MAXPARTITIONS)
+		return ENXIO;
+	if (dk->dk_discard == NULL)
+		return EOPNOTSUPP;
+	if (dk->dk_readonly)
+		return EROFS;
+	mtx_enter(&dk->dk_mtx);
+	size = DL_GETPSIZE(&dk->dk_label.d_partitions[part]);
+	off = DL_GETPOFFSET(&dk->dk_label.d_partitions[part]);
+	mtx_leave(&dk->dk_mtx);
+	if (n == 0 || blkno < 0 || (uint64_t)blkno >= size ||
+	    n > size - (uint64_t)blkno)
+		return EINVAL;
+	disk_busy_enter(dk);
+	err = dk->dk_discard(dk, off + (uint64_t)blkno, n);
+	disk_busy_exit(dk);
+	return err;
+}
+
 int
 disk_isreadonly(dev_t dev)
 {
@@ -873,7 +900,7 @@ rdisk_write(dev_t dev, struct uio *uio, int ioflag)
 
 static const struct bdevsw disk_bdevsw = {
 	"disk", disk_open, disk_close, disk_strategy, disk_ioctl, disk_size,
-	disk_strategyv, disk_flush
+	disk_strategyv, disk_flush, disk_discard
 };
 
 static const struct cdevsw rdisk_cdevsw = {

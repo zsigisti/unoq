@@ -12,6 +12,7 @@
 #include <sys/poll.h>
 #include <sys/rwlock.h>
 #include <sys/unistd.h>
+#include <sys/fstrim.h>
 #include <machine/cpu.h>
 
 static int
@@ -75,6 +76,11 @@ vn_ioctl(struct file *fp, u_long cmd, void *data, struct proc *p)
 		}
 		if (cmd == FIONBIO || cmd == FIOASYNC)
 			return 0;
+		if (cmd == FIOFSTRIM) {
+			if ((err = suser(p)) != 0)
+				return err;
+			return vfs_trim_mount(vp->v_mount, data);
+		}
 		return ENOTTY;
 	case VCHR:
 	case VBLK:

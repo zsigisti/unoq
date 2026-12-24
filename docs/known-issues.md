@@ -264,6 +264,18 @@ first within each section.
   2026-11-19 (which checks failed was not captured); probably a timing
   race in the relay part. Rerun before trusting a failure.
 
+## Storage
+- An eMMC that is never told what is free gets slow: after about 300 ms
+  without work every small write took 52-57 ms (EXT_CSD byte 246 said
+  "cleaning up needed"). rc runs `fstrim -a` once a day since 2026-12-24;
+  a minute after the first one writes were back at 0.4-2 ms. Compare speeds
+  only on a card that was trimmed just before. Tried without effect: the
+  power-off notification (byte 34), HPI (161), the controller's CLK_PWRSAVE.
+  Bytes 162 and 163 (bit 0) can be written only once, ever: don't.
+- FFS writes blocks in no particular order and fsck repairs what a power cut
+  leaves; what was fsync()ed is there. Checked by cutting QEMU's power
+  (tests/fs/powercut.sh, trimming all the while), not on the real card.
+
 ## IPC / tty
 - FIFOs were tested on /tmp (tmpfs) only in this round, not on FFS.
 - tmux starts (`tmux new -d`, `tmux ls`) once the UTF-8 ctype table is

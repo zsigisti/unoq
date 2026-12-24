@@ -19,7 +19,7 @@ start() {
 	    -nographic -no-reboot -monitor none -serial stdio \
 	    -drive "format=raw,file=fat:$1/esp,readonly=on" \
 	    -global virtio-mmio.force-legacy=false \
-	    -drive "if=none,id=d0,format=raw,file=$1/disk.img" \
+	    -drive "if=none,id=d0,format=raw,discard=unmap,file=$1/disk.img" \
 	    -device virtio-blk-device,drive=d0 < "${3:-/dev/null}" > "$2" 2>&1 &
 	q=$!
 }
@@ -65,6 +65,8 @@ for w in 1 2 3; do for d in /root /home; do
 	rm -rf $d/w$w
 done) & done; done
 (while :; do sync; sleep 1; done) &
+# a block trimmed too early would come back full of zeros
+(while :; do fstrim -v -m 0 -a > /tmp/t 2>&1; echo "TRIM $? $(tail -1 /tmp/t)"; done) > /dev/console &
 R
 cd /; umount /mnt && echo INSTALL''ED; reboot
 G

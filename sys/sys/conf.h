@@ -44,6 +44,8 @@ struct bdevsw {
 	void	(*d_strategyv)(struct buf **, int);
 	/* optional: what was written is on stable storage (NODEV: all) */
 	int	(*d_flush)(dev_t);
+	/* optional: n DEV_BSIZE blocks whose contents nobody needs */
+	int	(*d_discard)(dev_t, daddr_t, uint64_t n);
 };
 #define NBDEV		8
 #define BDEV_DISK	0

@@ -29,7 +29,7 @@ for f in endian.h fcntl.h syslog.h termios.h stdarg.h stdint.h varargs.h; do
 done
 ln -sf machine/frame.h "$INC/frame.h"
 # unoq extensions to OpenBSD headers (GPIOPINBATCH), and what contrib lacks
-for f in gpio audioio audiosink mpssio; do cp "$ROOT/sys/sys/$f.h" "$INC/sys/$f.h"; done
+for f in gpio audioio audiosink mpssio fstrim; do cp "$ROOT/sys/sys/$f.h" "$INC/sys/$f.h"; done
 # library headers
 cp "$SRC/lib/libutil/util.h" "$SRC/lib/libutil/imsg.h" "$INC/"
 cp "$SRC/lib/libevent/event.h" "$SRC/lib/libevent/evutil.h" "$INC/"

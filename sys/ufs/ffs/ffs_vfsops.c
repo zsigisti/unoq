@@ -13,6 +13,7 @@
 #include <sys/fcntl.h>
 #include <sys/disk.h>
 #include <machine/cpu.h>
+#include <sys/fstrim.h>
 #include <ufs/ffs/ffs_var.h>
 
 #define MNT_RDONLY_FLAG	0x00000001
@@ -103,6 +104,25 @@ again:
 	return 0;
 }
 
+static int
+ffs_trim(struct mount *mp, struct fs_trim *t)
+{
+	struct ffsmount *ump = mp->mnt_data;
+	int err;
+
+	t->bytes = 0;
+	t->runs = 0;
+	if (ump->um_ronly)
+		return EROFS;
+	if (t->group >= (uint32_t)ump->um_fs->fs_ncg)
+		return ENOENT;
+	/* the second one tells whether all of it has worked */
+	ffs_sync(mp);
+	if ((err = bflush(ump->um_dev)) != 0)
+		return err;
+	return ffs_trimgroup(ump, t);
+}
+
 /* reboot/halt: write everything and mark the file system clean */
 static int
 ffs_shutdown(struct mount *mp)
@@ -162,7 +182,7 @@ ffs_unmount(struct mount *mp)
 	}
 	mtx_leave(&mp->mnt_vmtx);
 	ffs_sync(mp);
-	nc_purge(ump, 0);
+	nc_purge(ump);
 	if (!ump->um_ronly) {
 		ump->um_fs->fs_clean = 1;
 		ffs_sbupdate(ump);
@@ -176,7 +196,9 @@ ffs_unmount(struct mount *mp)
 	}
 	free(ump->um_fs->fs_csp, M_DEVBUF, 0);
 	free(ump->um_fs->fs_maxcluster, M_DEVBUF, 0);
+	free(ump->um_trimmed, M_DEVBUF, 0);
 	free(ump->um_fs, M_DEVBUF, 0);
+	free(ump->um_ihash, M_DEVBUF, 0);
 	free(ump, M_DEVBUF, sizeof(*ump));
 	return 0;
 }
@@ -216,6 +238,13 @@ ffs_mountfs(dev_t dev, int ronly, const char *from, struct mount **mpp)
 		ronly = 1;
 	}
 	ump = malloc(sizeof(*ump), M_DEVBUF, M_WAITOK | M_ZERO);
+	/* at least as many chains as inodes: each step along one is a cache
+	 * miss under a spin lock */
+	for (ump->um_ihashmask = 1; ump->um_ihashmask < ffs_icache_max();)
+		ump->um_ihashmask <<= 1;
+	ump->um_ihash = malloc(ump->um_ihashmask * sizeof(*ump->um_ihash),
+	    M_DEVBUF, M_WAITOK | M_ZERO);
+	ump->um_ihashmask--;
 	ump->um_fs = malloc(fs->fs_sbsize, M_DEVBUF, M_WAITOK);
 	memcpy(ump->um_fs, fs, fs->fs_sbsize);
 	BUF_SET(bp, B_INVAL);
@@ -258,6 +287,7 @@ ffs_mountfs(dev_t dev, int ronly, const char *from, struct mount **mpp)
 	mp->mnt_sync = ffs_sync;
 	mp->mnt_unmount = ffs_unmount;
 	mp->mnt_shutdown = ffs_shutdown;
+	mp->mnt_trim = ffs_trim;
 	strlcpy(mp->mnt_from, from, sizeof(mp->mnt_from));
 	ump->um_mount = mp;
 	if ((err = ffs_iget(ump, ROOTINO, &mp->mnt_root)) != 0) {
@@ -274,6 +304,7 @@ bad:
 	free(fs->fs_csp, M_DEVBUF, 0);
 	free(fs->fs_maxcluster, M_DEVBUF, 0);
 	free(fs, M_DEVBUF, 0);
+	free(ump->um_ihash, M_DEVBUF, 0);
 	free(ump, M_DEVBUF, sizeof(*ump));
 	return err;
 }

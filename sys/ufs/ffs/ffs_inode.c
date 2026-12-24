@@ -59,11 +59,24 @@ ffs_iget(struct ffsmount *ump, ino_t ino, struct vnode **vpp)
 
 	if (ino < ROOTINO || ino >= (ino_t)fs->fs_ipg * fs->fs_ncg)
 		return EINVAL;
+	/*
+	 * Mostly the first of the chain is it, and not in the CPU's cache:
+	 * fetch it before others have to wait for the lock.  It may be freed
+	 * by now, but its memory can still be read, and a prefetch of
+	 * whatever is there does no harm.
+	 */
+	ip = __atomic_load_n(&LIST_FIRST(FFS_IHASHHEAD(ump, ino)),
+	    __ATOMIC_RELAXED);
+	if (ip != NULL)
+		__builtin_prefetch(__atomic_load_n(&ip->i_vnode,
+		    __ATOMIC_RELAXED), 1);
 	/* under mnt_vmtx: a vnode found unused can't be freed meanwhile */
 	mtx_enter(m);
 	LIST_FOREACH(ip, FFS_IHASHHEAD(ump, ino), i_hash)
 		if (ip->i_number == ino) {
 			vref(ip->i_vnode);
+			if (!ip->i_recent)
+				ip->i_recent = 1;
 			mtx_leave(m);
 			*vpp = ip->i_vnode;
 			return 0;

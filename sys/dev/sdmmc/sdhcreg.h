@@ -83,4 +83,9 @@
 #define MMC_READ_MULTIPLE	18
 #define MMC_WRITE_SINGLE	24
 #define MMC_WRITE_MULTIPLE	25
+#define MMC_ERASE_START		35
+#define MMC_ERASE_END		36	/* the last one, too */
+#define MMC_ERASE		38
+#define  ERASE_TRIM		1	/* eMMC 4.4: they read as erased */
+#define  ERASE_DISCARD		3	/* eMMC 4.5: the contents don't matter */
 #endif

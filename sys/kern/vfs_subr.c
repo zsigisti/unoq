@@ -59,6 +59,9 @@ vref(struct vnode *vp)
  * vinact_done unless it freed the vnode.  A thread that holds a mount
  * lock hands its last references to the vrele thread instead: inactive
  * may need that lock exclusively.
+ *
+ * Mostly there is nothing to write or free, and vop_keep says so: then the
+ * count just goes to 0, whatever locks are held.
  */
 void
 vrele(struct vnode *vp)
@@ -73,11 +76,27 @@ vrele(struct vnode *vp)
 		if (__atomic_compare_exchange_n(&vp->v_usecount, &c, c - 1, 0,
 		    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
 			return;
+	m = vmtx(vp);
+	if (vp->v_op->vop_keep) {
+		mtx_enter(m);
+		/*
+		 * Acquire: whoever dropped the reference before ours may have
+		 * removed the file, without this mutex.  Seeing their count but
+		 * not their link count would keep a removed file for good.
+		 */
+		c = __atomic_load_n(&vp->v_usecount, __ATOMIC_ACQUIRE);
+		if (c == 1 && vp->v_op->vop_keep(vp) &&
+		    __atomic_compare_exchange_n(&vp->v_usecount, &c, 0, 0,
+		    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+			mtx_leave(m);
+			return;
+		}
+		mtx_leave(m);
+	}
 	if (vfs_fslocked()) {
 		vrele_deferred(vp);
 		return;
 	}
-	m = vmtx(vp);
 	mtx_enter(m);
 	c = __atomic_sub_fetch(&vp->v_usecount, 1, __ATOMIC_ACQ_REL);
 	KASSERT(c != (u_int)-1);
@@ -277,6 +296,9 @@ vn_access(struct vnode *vp, int mode, struct ucred *cr)
 	mode_t m = 0;
 	int err;
 
+	/* every step of every path: root may search any directory */
+	if (cr->cr_uid == 0 && mode == X_OK && vp->v_type == VDIR)
+		return 0;
 	if ((err = VOP(vp, getattr)(vp, &va)) != 0)
 		return err;
 	if (cr->cr_uid == 0) {

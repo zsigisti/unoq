@@ -45,6 +45,8 @@
 
 #define F_VERSION_1	32		/* feature bit */
 #define F_BLK_RO	5
+#define F_BLK_DISCARD	13
+#define CFG_MAX_DISCARD	36		/* sectors in one request */
 
 #define QSIZE		16
 
@@ -72,7 +74,7 @@ struct vring_used {
 };
 
 struct blk_req {
-	uint32_t type;		/* 0 read, 1 write */
+	uint32_t type;		/* 0 read, 1 write, 11 discard */
 	uint32_t reserved;
 	uint64_t sector;
 };
@@ -91,45 +93,29 @@ struct vioblk {
 	size_t		 bounce_size;
 	uint16_t	 used_seen;
 	int		 ro;
+	uint32_t	 discard;	/* sectors at most; 0: can't */
 };
 
 static inline uint32_t rd(struct vioblk *sc, uint32_t r) { return mmio_read32(sc->base + r); }
 static inline void wr(struct vioblk *sc, uint32_t r, uint32_t v) { mmio_write32(sc->base + r, v); }
 
-static void
-vioblk_strategy(struct disk *dk, struct buf *bp)
+/* One request; the data is in the bounce buffer, or will be.  0 if it worked. */
+static int
+vioblk_request(struct vioblk *sc, uint32_t type, uint64_t sector, uint32_t len)
 {
-	struct vioblk *sc = dk->dk_softc;
-	int writing = !(bp->b_flags & B_READ);
-	size_t len = bp->b_bcount, off = 0;
+	int writing = type != 0;
 
-	if (writing)
-		buf_dirty(bp, &off, &len);	/* only what changed */
-	if (writing && sc->ro) {
-		bp->b_error = EROFS;
-		BUF_SET(bp, B_ERROR);
-		biodone(bp);
-		return;
-	}
-	if (len > sc->bounce_size) {
-		bp->b_error = EINVAL;
-		BUF_SET(bp, B_ERROR);
-		biodone(bp);
-		return;
-	}
-	sc->req->type = writing ? 1 : 0;
+	sc->req->type = type;
 	sc->req->reserved = 0;
-	sc->req->sector = bp->b_rawblkno + off / 512;
+	sc->req->sector = sector;
 	*sc->status = 0xff;
-	if (writing) {
-		memcpy(sc->bounce, (char *)bp->b_data + off, len);
+	if (writing)
 		dcache_wb_poc((vaddr_t)sc->bounce, len);
-	}
 
 	paddr_t rpa = sc->ring_pa + 2048;	/* req + status live there */
 	sc->desc[0] = (struct vring_desc){ rpa, sizeof(struct blk_req),
 	    VRING_DESC_F_NEXT, 1 };
-	sc->desc[1] = (struct vring_desc){ sc->bounce_pa, (uint32_t)len,
+	sc->desc[1] = (struct vring_desc){ sc->bounce_pa, len,
 	    VRING_DESC_F_NEXT | (writing ? 0 : VRING_DESC_F_WRITE), 2 };
 	sc->desc[2] = (struct vring_desc){ rpa + 64, 1, VRING_DESC_F_WRITE, 0 };
 	sc->avail->ring[sc->avail->idx % QSIZE] = 0;
@@ -159,25 +145,73 @@ vioblk_strategy(struct disk *dk, struct buf *bp)
 			__asm volatile("yield");
 		if (us == 5000000)
 			printf("vioblk: request for block %lld slow (5 s)\n",
-			    (long long)bp->b_rawblkno);
+			    (long long)sc->req->sector);
 		if (us == 60000000)
 			panic("vioblk: device stopped responding");
 	}
-	{
-		sc->used_seen++;
-		wr(sc, VIRTIO_INT_ACK, rd(sc, VIRTIO_INT_STATUS));
-		dmb_sy();
-		dcache_inv_poc((vaddr_t)sc->status, 64);
-		if (*sc->status != 0) {
-			bp->b_error = EIO;
-			BUF_SET(bp, B_ERROR);
-		} else {
-			if (!writing) {
-				dcache_inv_poc((vaddr_t)sc->bounce, len);
-				memcpy(bp->b_data, sc->bounce, len);
-			}
-			bp->b_resid = 0;
+	sc->used_seen++;
+	wr(sc, VIRTIO_INT_ACK, rd(sc, VIRTIO_INT_STATUS));
+	dmb_sy();
+	dcache_inv_poc((vaddr_t)sc->status, 64);
+	return *sc->status;
+}
+
+/* Sectors nobody needs any more. */
+static int
+vioblk_discard(struct disk *dk, uint64_t sec, uint64_t n)
+{
+	struct vioblk *sc = dk->dk_softc;
+	struct { uint64_t sector; uint32_t n, flags; } *d = (void *)sc->bounce;
+
+	if (sc->discard == 0 || sc->ro)
+		return EOPNOTSUPP;
+	while (n > 0) {
+		uint32_t k = (uint32_t)MIN(n, sc->discard);
+
+		d->sector = sec;
+		d->n = k;
+		d->flags = 0;
+		if (vioblk_request(sc, 11, 0, sizeof(*d)) != 0)
+			return EIO;
+		sec += k;
+		n -= k;
+	}
+	return 0;
+}
+
+static void
+vioblk_strategy(struct disk *dk, struct buf *bp)
+{
+	struct vioblk *sc = dk->dk_softc;
+	int writing = !(bp->b_flags & B_READ);
+	size_t len = bp->b_bcount, off = 0;
+
+	if (writing)
+		buf_dirty(bp, &off, &len);	/* only what changed */
+	if (writing && sc->ro) {
+		bp->b_error = EROFS;
+		BUF_SET(bp, B_ERROR);
+		biodone(bp);
+		return;
+	}
+	if (len > sc->bounce_size) {
+		bp->b_error = EINVAL;
+		BUF_SET(bp, B_ERROR);
+		biodone(bp);
+		return;
+	}
+	if (writing)
+		memcpy(sc->bounce, (char *)bp->b_data + off, len);
+	if (vioblk_request(sc, writing, bp->b_rawblkno + off / 512,
+	    (uint32_t)len) != 0) {
+		bp->b_error = EIO;
+		BUF_SET(bp, B_ERROR);
+	} else {
+		if (!writing) {
+			dcache_inv_poc((vaddr_t)sc->bounce, len);
+			memcpy(bp->b_data, sc->bounce, len);
 		}
+		bp->b_resid = 0;
 	}
 	biodone(bp);
 }
@@ -213,7 +247,8 @@ vioblk_attach(struct device *self, struct fdt_attach_args *fa)
 	feat_hi = rd(sc, VIRTIO_DEV_FEATURES);
 	sc->ro = (feat_lo >> F_BLK_RO) & 1;
 	wr(sc, VIRTIO_DRV_FEATURES_SEL, 0);
-	wr(sc, VIRTIO_DRV_FEATURES, feat_lo & (1U << F_BLK_RO));
+	wr(sc, VIRTIO_DRV_FEATURES, feat_lo & (1U << F_BLK_RO |
+	    1U << F_BLK_DISCARD));
 	wr(sc, VIRTIO_DRV_FEATURES_SEL, 1);
 	wr(sc, VIRTIO_DRV_FEATURES, feat_hi & 1);	/* VERSION_1 */
 	wr(sc, VIRTIO_STATUS, ST_ACK | ST_DRIVER | ST_FEATURES_OK);
@@ -254,10 +289,13 @@ vioblk_attach(struct device *self, struct fdt_attach_args *fa)
 	    ((uint64_t)rd(sc, VIRTIO_CONFIG + 4) << 32);
 	printf("vioblk at %#llx: virtio block device%s\n",
 	    (unsigned long long)reg.addr, sc->ro ? ", read-only" : "");
+	if (feat_lo & (1U << F_BLK_DISCARD))
+		sc->discard = rd(sc, VIRTIO_CONFIG + CFG_MAX_DISCARD);
 	strlcpy(sc->dk.dk_name, "vd", sizeof(sc->dk.dk_name));
 	sc->dk.dk_secsize = 512;
 	sc->dk.dk_nsecs = cap;
 	sc->dk.dk_strategy = vioblk_strategy;
+	sc->dk.dk_discard = vioblk_discard;
 	sc->dk.dk_softc = sc;
 	disk_attach(&sc->dk);
 	return 0;

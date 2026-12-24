@@ -135,6 +135,8 @@ sdhc_pcitest_attach(struct device *self, struct fdt_attach_args *fa)
 		free(s, M_DEVBUF, sizeof(*s));
 		return -1;
 	}
+	if (s->discard == 0)
+		s->discard = ERASE_TRIM;	/* QEMU can, but doesn't say so */
 	return 0;
 }
 

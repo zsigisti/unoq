@@ -1,12 +1,18 @@
 mkdir -p /home; newfs /dev/rvd0c >/dev/null 2>&1; mount /dev/vd0c /home && echo MOUNTED
+( (while [ ! -f /tmp/trimstop ]; do fstrim -v -m 0 /home >> /tmp/trim.log 2>&1 || break; done; echo x > /tmp/trimdone) & )
 storetest /home 25 4 48
+touch /tmp/trimstop; until [ -f /tmp/trimdone ]; do sleep .2; done; rm /tmp/trimstop /tmp/trimdone; grep -c "MiB free" /tmp/trim.log; grep -v "MiB free" /tmp/trim.log | sed "s/^/FAIL /" | head -3
 umount /home; parreadtest /dev/rvd0c - 4 8 | tail -1; mount /dev/vd0c /home
+( (while [ ! -f /tmp/trimstop ]; do fstrim -m 0 /home || echo FAIL fstrim; done; echo x > /tmp/trimdone) & )
 churntest /home 6 500 | tail -1
 mkdir -p /home/fsx; for w in 1 2 3 4; do (i=0; while [ $i -lt 60 ]; do dd if=/dev/zero of=/home/fsx/f$w.$i bs=8k count=$((i%9+1)) 2>/dev/null; i=$((i+1)); done) & done; wait; ls /home/fsx | wc -l | grep -q 240 && echo PASS fsx || echo FAIL fsx
 for w in 1 2 3 4; do (cp /bin/ksh /home/fsx/k$w; cmp /bin/ksh /home/fsx/k$w && /home/fsx/k$w -c 'echo PASS copy' || echo FAIL copy) & done; wait
 rm -rf /home/fsx
 for i in 1 2 3; do nameracetest /home & done; wait
+unlinkrace /home 5; unlinkrace /tmp 3
 filemaptest /home 100 2>&1 | tail -1
+touch /tmp/trimstop; until [ -f /tmp/trimdone ]; do sleep .2; done; pax -rw -pe /bin /sbin /home; sync; fstrim -v -m 0 -a | grep "MiB free"
+umount /home; mount /dev/vd0c /home; for d in bin sbin; do diff -r /$d /home/$d > /tmp/k 2>&1 && echo PASS trimmed $d || { head -3 /tmp/k; echo FAIL trimmed $d; }; done
 cd /; sync; umount /home && echo UMOUNTED; fsck_ffs -fn /dev/rvd0c 2>&1 | grep -v '^\*\*'
 dmesg | grep -i -E "witness:|panic|lock order|KASSERT|stall" | grep -v "checking on" | tail -8
 rawtest /dev/rvd0c | grep -E 'FAIL|rawtest:'

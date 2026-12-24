@@ -94,6 +94,8 @@ struct vops {
 	int (*vop_poll)(struct vnode *, int events, struct proc *);
 	int (*vop_fsync)(struct vnode *);
 	void (*vop_inactive)(struct vnode *);	/* last reference dropped */
+	/* optional, under mnt_vmtx: inactive would only keep it cached */
+	int	(*vop_keep)(struct vnode *);
 	/*
 	 * Optional: the device and DEV_BSIZE block holding byte off of a
 	 * regular file, and how many bytes from there are contiguous on
@@ -146,6 +148,7 @@ extern struct rwlock vn_klock, fifo_lock;
 #define VN_KNOTE(vp, hint)	knote(&(vp)->v_klist, (hint))
 #define VROOT		0x01		/* root of its file system */
 
+struct fs_trim;
 struct mount {
 	TAILQ_ENTRY(mount) mnt_list;
 	struct vnode	*mnt_vnodecovered;
@@ -159,6 +162,8 @@ struct mount {
 	int		 (*mnt_statfs)(struct mount *, void *);
 	int		 (*mnt_sync)(struct mount *);
 	int		 (*mnt_unmount)(struct mount *);
+	/* optional: tell the disk what is free in one group (sys/fstrim.h) */
+	int		 (*mnt_trim)(struct mount *, struct fs_trim *);
 	int		 (*mnt_shutdown)(struct mount *);	/* reboot: leave clean */
 	struct srwlock	 mnt_lock;	/* the file system (see above) */
 	struct mutex	 mnt_vmtx;	/* vnode cache, last references */
@@ -278,5 +283,6 @@ int	vopw_fsync(struct vnode *);
 int	vopw_bmap(struct vnode *, off_t, dev_t *, daddr_t *, size_t *);
 int	vopw_getpages(struct vnode *, off_t, int, paddr_t *);
 int	vfs_sync_mount(struct mount *);		/* mnt_sync, locked */
+int	vfs_trim_mount(struct mount *, struct fs_trim *); /* mnt_trim, locked */
 int	vfs_statfs_mount(struct mount *, void *);	/* mnt_statfs, locked */
 #endif

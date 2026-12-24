@@ -907,6 +907,8 @@ single:
 #define EXT_FLUSH_CACHE		32
 #define EXT_CACHE_CTRL		33
 #define EXT_CACHE_SIZE		249	/* 4 bytes, KiB */
+#define EXT_CSD_REV		192
+#define EXT_SEC_FEATURES	231
 
 /* CMD6 write-byte; busy on DAT0 until done. */
 int
@@ -979,6 +981,48 @@ sdhc_flush(struct disk *dk)
 }
 
 /*
+ * Sectors nobody needs any more.  In pieces: the card may take its time,
+ * and others want it, too.
+ */
+#define DISCARD_MAX		(64U << 11)	/* 64 MiB */
+
+static int
+sdhc_discard(struct disk *dk, uint64_t sec, uint64_t n)
+{
+	struct sdhc *s = dk->dk_softc;
+	const int r1 = CMD_RESP_48 | CMD_CRC | CMD_INDEX;
+	int err = 0;
+
+	if (!s->discard || !s->writable)
+		return EOPNOTSUPP;
+	s->sleepok = disk_io_can_sleep();
+	while (n > 0 && err == 0) {
+		uint32_t k = (uint32_t)MIN(n, DISCARD_MAX), r[4];
+
+		if ((err = sdhc_cmd(s, MMC_ERASE_START, (uint32_t)sec, r1,
+		    r)) == 0 &&
+		    (err = sdhc_cmd(s, MMC_ERASE_END, (uint32_t)sec + k - 1,
+		    r1, r)) == 0)
+			err = sdhc_cmd(s, MMC_ERASE, s->discard,
+			    CMD_RESP_48_BUSY | CMD_CRC | CMD_INDEX, r);
+		/* wrong order, address or parameter: status bits 31-27, 19 */
+		if (err == 0 && (r[0] & 0xf8080000U))
+			err = EIO;
+		s->unflushed = 1;
+		sec += k;
+		n -= k;
+	}
+	if (err) {
+		printf("%s: discard failed (%d), not used again\n", s->name,
+		    err);
+		s->discard = 0;
+		sdhc_recover(s);
+	}
+	s->sleepok = 0;
+	return err;
+}
+
+/*
  * A panic's log (crash_dump()): PIO and polling only.  A request may have
  * been under way, its owner stopped for good: get the controller and the
  * card back first.
@@ -1039,6 +1083,10 @@ sdhc_attach_common(struct sdhc *s)
 	if (s->bus_speed && s->opt_speed != SPEED_KEEP)
 		s->bus_speed(s, ext);
 	cache_on(s, ext);
+	/* GB_CL_EN: can erase single sectors */
+	if (ext[EXT_CSD_REV] >= 5 && (ext[EXT_SEC_FEATURES] & 0x10))
+		s->discard = ext[EXT_CSD_REV] >= 6 ? ERASE_DISCARD :
+		    ERASE_TRIM;
 
 	if (s->opt_pio)
 		strlcpy(s->reason, "emmc=pio", sizeof(s->reason));
@@ -1064,6 +1112,7 @@ sdhc_attach_common(struct sdhc *s)
 	s->dk.dk_strategy = sdhc_strategy;
 	s->dk.dk_strategyv = sdhc_strategyv;
 	s->dk.dk_flush = sdhc_flush;
+	s->dk.dk_discard = sdhc_discard;
 	s->dk.dk_ioctl = sdhc_ioctl;
 	s->dk.dk_dump = sdhc_dump;
 	if (s->cq != NULL) {

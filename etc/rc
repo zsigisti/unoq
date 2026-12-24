@@ -312,6 +312,11 @@ clock_start() {
 }
 # saved now and then, because the power may go without a shutdown
 [ -c /dev/rtc ] && while sleep 600; do clock_save; done >/dev/null 2>&1 &
+# Once a day the disk hears which blocks are free.  Without that a flash
+# card keeps moving what was deleted long ago whenever it has nothing to do,
+# and small writes take 50 ms instead of 1.
+yes "$fstrim" && [ -x /usr/sbin/fstrim ] &&
+    while sleep 600; do fstrim -a; sleep 86400; done >/dev/null 2>&1 &
 yes "$ntpd" && [ -x /usr/sbin/ntpd ] && [ -f /etc/ntpd.conf ] &&
     clock_start >/dev/null 2>&1 &
 

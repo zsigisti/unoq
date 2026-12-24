@@ -37,6 +37,6 @@ log=$(mktemp /tmp/qemu-run.XXXXXX); trap 'rm -f $log $log.pid' EXIT
   -m 2G -bios /usr/share/edk2/aarch64/QEMU_EFI.fd -nographic -no-reboot \
   -drive format=raw,file=fat:$O/esp,readonly=on -serial mon:stdio \
   -global virtio-mmio.force-legacy=false \
-  -drive if=none,id=d0,format=raw,file=${DISK:-obj/disk.img} \
+  -drive if=none,id=d0,format=raw,discard=unmap,file=${DISK:-obj/disk.img} \
   -device virtio-blk-device,drive=d0 $netargs $QEMU_EXTRA 2>&1 |
   stdbuf -o0 tr -d '\r' | tee $log

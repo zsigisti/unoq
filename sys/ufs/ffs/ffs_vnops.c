@@ -733,17 +733,17 @@ again:
 
 /*
  * Unused inodes stay in core as a cache, at most this many per mount
- * (1/128 of RAM's pages, ~4k inodes per 2 GiB); beyond it the ones
- * unused longest are dropped.  Without a cap every inode ever looked up
- * stayed until unmount: a find(1) over /home grew the kernel by a
- * vnode and an inode per file, for good.
+ * (1/64 of RAM's pages, ~8k inodes per 2 GiB); beyond it those that
+ * nobody has looked up for long are dropped.  Without a cap every inode
+ * ever looked up stayed until unmount: a find(1) over /home grew the
+ * kernel by a vnode and an inode per file, for good.
  */
-static u_int
+u_int
 ffs_icache_max(void)
 {
 	extern int physmem;
 
-	return MAX(physmem / 128, 256);
+	return MAX(physmem / 64, 256);
 }
 
 /* can ip be freed without losing anything?  (under mnt_vmtx) */
@@ -763,8 +763,10 @@ ffs_idle(struct inode *ip)
  * Drop unused clean inodes from the front of the list while the mount
  * has too many.  Their contents are in the buffer cache or on disk, so
  * ffs_iget reads them back.  Under mnt_vmtx, where ffs_iget takes its
- * references: nobody can take one meanwhile.  Looks at a bounded number
- * of entries per call (referenced and pinned ones are skipped).
+ * references: nobody can take one meanwhile.  One that was looked up since
+ * goes to the back once more: moving it at each use instead would touch
+ * its cold neighbours every time.  Looks at a bounded number of entries
+ * per call.
  */
 static void
 ffs_icache_trim(struct ffsmount *ump)
@@ -776,8 +778,13 @@ ffs_icache_trim(struct ffsmount *ump)
 	for (ip = TAILQ_FIRST(&ump->um_inodes); ip != NULL &&
 	    ump->um_ninodes > max && look > 0; ip = nip, look--) {
 		nip = TAILQ_NEXT(ip, i_list);
-		if (!ffs_idle(ip) || ip->i_vnode == ump->um_mount->mnt_root)
+		if (ip->i_recent || !ffs_idle(ip) ||
+		    ip->i_vnode == ump->um_mount->mnt_root) {
+			ip->i_recent = 0;
+			TAILQ_REMOVE(&ump->um_inodes, ip, i_list);
+			TAILQ_INSERT_TAIL(&ump->um_inodes, ip, i_list);
 			continue;
+		}
 		TAILQ_REMOVE(&ump->um_inodes, ip, i_list);
 		LIST_REMOVE(ip, i_hash);
 		ump->um_ninodes--;
@@ -832,8 +839,6 @@ again:
 		ump->um_ninodes--;
 		LIST_REMOVE(ip, i_hash);
 		mtx_leave(&mp->mnt_vmtx);
-		if (vp->v_type == VDIR)
-			nc_purge(ip->i_ump, ip->i_number);
 		if (vp->v_type == VREG || vp->v_type == VDIR ||
 		    vp->v_type == VLNK)
 			ffs_truncate(ip, 0);
@@ -855,18 +860,27 @@ again:
 		goto again;
 	}
 	vp->v_holdcnt--;
-	if (vp->v_usecount == 0) {
-		/* most recently unused at the back; trim from the front */
-		TAILQ_REMOVE(&ump->um_inodes, ip, i_list);
-		TAILQ_INSERT_TAIL(&ump->um_inodes, ip, i_list);
+	if (vp->v_usecount == 0)
 		ffs_icache_trim(ump);
-	}
 	mtx_leave(&mp->mnt_vmtx);
 out:
 	if (locked) {
 		p->p_fsdepth--;
 		srw_exit(&mp->mnt_lock);
 	}
+}
+
+/*
+ * vrele, under mnt_vmtx: would ffs_inactive do nothing but keep it?  Who
+ * changes the inode later has a reference of their own.
+ */
+static int
+ffs_keep(struct vnode *vp)
+{
+	struct inode *ip = VTOI(vp);
+
+	return !(ip->i_flag & IN_MODIFIED) && !FFS_DOOMED(ip) &&
+	    ip->i_ump->um_ninodes <= ffs_icache_max();
 }
 
 const struct vops ffs_vops = {
@@ -888,6 +902,7 @@ const struct vops ffs_vops = {
 	.vop_poll = ffs_poll,
 	.vop_fsync = ffs_fsync,
 	.vop_inactive = ffs_inactive,
+	.vop_keep = ffs_keep,
 	.vop_bmap = ffs_vbmap,
 	.vop_getpages = ffs_getpages,
 };

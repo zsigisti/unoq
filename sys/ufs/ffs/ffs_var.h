@@ -16,6 +16,7 @@
 
 struct vnode;
 struct mount;
+struct fs_trim;
 
 struct ffsmount {
 	struct mount	*um_mount;
@@ -25,11 +26,13 @@ struct ffsmount {
 	TAILQ_HEAD(, inode) um_inodes;	/* all in-core inodes; unused ones
 					   in the order they went unused */
 	u_int		 um_ninodes;	/* length of um_inodes */
-#define FFS_IHASH	256		/* power of two */
-	LIST_HEAD(, inode) um_ihash[FFS_IHASH];	/* by i_number */
+	uint8_t		*um_trimmed;	/* per group: the disk knows what is
+					   free in it (NULL: none does) */
+	LIST_HEAD(inohash, inode) *um_ihash;	/* by i_number */
+	u_int		 um_ihashmask;
 };
 #define FFS_IHASHHEAD(ump, ino) \
-	(&(ump)->um_ihash[khash2(0, (ino)) & (FFS_IHASH - 1)])
+	(&(ump)->um_ihash[khash2(0, (ino)) & (ump)->um_ihashmask])
 
 struct inode {
 	TAILQ_ENTRY(inode) i_list;
@@ -42,6 +45,7 @@ struct inode {
 	int		 i_flag;
 	int		 i_ranext, i_rarun;	/* read-ahead hints, unlocked */
 	uint32_t	 i_ncver;	/* bumped on every entry change (name cache) */
+	int		 i_recent;	/* looked up since the cache was trimmed */
 #define IN_MODIFIED	0x1		/* dinode needs writing */
 };
 
@@ -54,6 +58,7 @@ int	ffs_alloc(struct inode *, daddr_t lbn, daddr_t pref, int size,
 int	ffs_realloccg(struct inode *, daddr_t lbn, daddr_t bprev, int osize,
 	    int nsize, daddr_t *bnp);
 void	ffs_blkfree(struct ffsmount *, daddr_t bno, long size);
+int	ffs_trimgroup(struct ffsmount *, struct fs_trim *);
 int	ffs_ialloc(struct inode *pip, mode_t mode, ino_t *inop);
 void	ffs_ifree(struct ffsmount *, ino_t ino, mode_t mode);
 void	ffs_cg_flush(struct ffsmount *);
@@ -67,6 +72,7 @@ int	ffs_vbmap(struct vnode *, off_t, dev_t *, daddr_t *, size_t *);
 int	ffs_balloc(struct inode *, off_t off, int size, int clear);
 int	ffs_truncate(struct inode *, off_t length);
 int	ffs_reap_unlinked(struct ffsmount *);
+u_int	ffs_icache_max(void);
 int	ffs_rdwr(struct inode *, struct uio *, int ioflag);
 void	ffs_itimes(struct inode *, int acc, int mod, int chg);
 extern const struct vops ffs_vops;

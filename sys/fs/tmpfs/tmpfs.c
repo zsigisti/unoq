@@ -625,6 +625,13 @@ tmpfs_inactive(struct vnode *vp)
 	mtx_leave(m);
 }
 
+/* vrele, under mnt_vmtx: nothing to free */
+static int
+tmpfs_keep(struct vnode *vp)
+{
+	return VTON(vp)->tn_nlink != 0;
+}
+
 static const struct vops tmpfs_vops = {
 	.vop_lookup = tmpfs_lookup,
 	.vop_create = tmpfs_create,
@@ -644,6 +651,7 @@ static const struct vops tmpfs_vops = {
 	.vop_poll = tmpfs_poll,
 	.vop_fsync = tmpfs_fsync,
 	.vop_inactive = tmpfs_inactive,
+	.vop_keep = tmpfs_keep,
 };
 
 /* Device nodes on tmpfs get spec_vops but need tmpfs attributes. */

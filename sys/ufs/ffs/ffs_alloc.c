@@ -12,6 +12,8 @@
 #include <sys/buf.h>
 #include <sys/vnode.h>
 #include <sys/stat.h>
+#include <sys/conf.h>
+#include <sys/fstrim.h>
 #include <ufs/ffs/ffs_var.h>
 
 #ifndef NBBY
@@ -437,6 +439,8 @@ ffs_blkfree(struct ffsmount *ump, daddr_t bno, long size)
 		return;
 	/* drop any cached copy so it can't be written back over new data */
 	bdiscard(ump->um_dev, fsbtodb(fs, bno), size);
+	if (ump->um_trimmed != NULL)
+		ump->um_trimmed[cg] = 0;
 	if (cg_read(ump, cg, &bp, &cgp) != 0)
 		return;
 	uint8_t *map = cg_blksfree(cgp);
@@ -468,6 +472,54 @@ ffs_blkfree(struct ffsmount *ump, daddr_t bno, long size)
 			fragacct(fs, map, b0, cgp->cg_frsum, 1);
 	}
 	cg_done(ump, bp, cgp);
+}
+
+/*
+ * Tell the disk what is free in a group.  The caller holds the mount lock
+ * for itself and has just written everything out: nothing is allocated or
+ * freed meanwhile, and no inode on the disk still points to a block that is
+ * free in memory, which a power cut would otherwise bring back empty.
+ */
+int
+ffs_trimgroup(struct ffsmount *ump, struct fs_trim *t)
+{
+	const struct bdevsw *bs = bdevsw_lookup(ump->um_dev);
+	struct fs *fs = ump->um_fs;
+	struct buf *bp;
+	struct cg *cgp;
+	int err, first, end, run;
+
+	if (bs == NULL || bs->d_discard == NULL)
+		return EOPNOTSUPP;
+	if (ump->um_trimmed == NULL)
+		ump->um_trimmed = malloc(fs->fs_ncg, M_DEVBUF,
+		    M_WAITOK | M_ZERO);
+	if (ump->um_trimmed[t->group])
+		return 0;
+	if ((err = cg_read(ump, (int)t->group, &bp, &cgp)) != 0)
+		return err;
+	uint8_t *map = cg_blksfree(cgp);
+	/* never its superblock, map and inodes, whatever the map says (what
+	 * comes before them, 64 KiB, may be free: never mind) */
+	first = (int)(cgdmin(fs, t->group) - cgbase(fs, t->group));
+	end = MIN((int)cgp->cg_ndblk, fs->fs_fpg);
+	for (int i = first; i < end && err == 0; i += run + 1) {
+		for (run = 0; i + run < end && isset(map, i + run); run++)
+			;
+		if (run == 0 || (uint64_t)run * fs->fs_fsize < t->minbytes)
+			continue;
+		err = bs->d_discard(ump->um_dev,
+		    fsbtodb(fs, cgbase(fs, t->group) + i),
+		    fsbtodb(fs, (uint64_t)run));
+		if (err == 0) {
+			t->bytes += (uint64_t)run * fs->fs_fsize;
+			t->runs++;
+		}
+	}
+	brelse(bp);
+	if (err == 0)
+		ump->um_trimmed[t->group] = 1;
+	return err;
 }
 
 /* ---- inodes ---- */

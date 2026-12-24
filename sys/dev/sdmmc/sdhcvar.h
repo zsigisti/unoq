@@ -26,6 +26,7 @@ struct sdhc {
 	/* front end: move the bus to the fastest mode up to opt_speed */
 	void		(*bus_speed)(struct sdhc *, const uint8_t *ext);
 
+	int		discard;	/* how to: ERASE_*, 0: not */
 	int		cache;		/* the card's write cache is on */
 	int		unflushed;	/* written since the last flush */
 

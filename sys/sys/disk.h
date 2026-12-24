@@ -34,6 +34,8 @@ struct disk {
 	void		(*dk_strategyv)(struct disk *, struct buf **, int);
 	/* optional: empty the device's volatile write cache */
 	int		(*dk_flush)(struct disk *);
+	/* optional: n sectors from sec whose contents nobody needs */
+	int		(*dk_discard)(struct disk *, uint64_t sec, uint64_t n);
 	/* optional: write with interrupts off, for a panic; n = 0: flush */
 	int		(*dk_dump)(struct disk *, uint64_t sec, void *, int n);
 	/*

@@ -65,6 +65,9 @@ extra_vi() {
 extra_hassh64() {
 	tools/xcc -O3 -Wall -o $R/usr/bin/hassh64 userland/hassh64/hassh64.c
 }
+extra_fstrim() {
+	tools/xcc -O2 -Wall -Wextra -o $R/usr/sbin/fstrim userland/fstrim/fstrim.c
+}
 extra_emmcctl() {
 	tools/xcc -O2 -Wall -I sys/dev/sdmmc -o $R/usr/sbin/emmcctl userland/emmcctl/emmcctl.c
 }
@@ -238,6 +241,7 @@ extra_flocktest() {
 # racing create/link/rename/unlink of the same names (tests/namerace)
 extra_nameracetest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/nameracetest tests/namerace/nameracetest.c
+	tools/xcc -O2 -Wall -o $R/usr/bin/unlinkrace tests/namerace/unlinkrace.c
 }
 # killing and reaping a group of hogs must not stall (tests/wait)
 extra_reaptest() {

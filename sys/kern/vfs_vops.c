@@ -445,6 +445,21 @@ vfs_sync_mount(struct mount *mp)
 }
 
 int
+vfs_trim_mount(struct mount *mp, struct fs_trim *t)
+{
+	int err;
+
+	if (mp == NULL || mp->mnt_trim == NULL)
+		return EOPNOTSUPP;
+	srw_enter(&mp->mnt_lock);
+	curproc->p_fsdepth++;
+	err = mp->mnt_trim(mp, t);
+	curproc->p_fsdepth--;
+	srw_exit(&mp->mnt_lock);
+	return err;
+}
+
+int
 vfs_statfs_mount(struct mount *mp, void *sf)
 {
 	int err;

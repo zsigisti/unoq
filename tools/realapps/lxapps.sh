@@ -57,7 +57,9 @@ modprobe dm-mod; modprobe ext4; [ -e /dev/mapper/control ] || { mkdir -p /dev/ma
 P=mmcblk0p68	# unoq's /home; lend refuses it unless every block is lend.img's
 if lend dm /dev/$P $(cat /sys/class/block/$P/start) /ra/map lend; then
 	export REMOUNT='umount /d && echo 3 > /proc/sys/vm/drop_caches && mount -t ext4 /dev/lend /d'
-	mke2fs -q -t ext4 -E nodiscard /dev/lend && mount -t ext4 /dev/lend /d && grep ' /d ' /proc/mounts &&
+	# mke2fs tells the card that these blocks are free, as fstrim does on
+	# unoq before its run (unoq-run.sh); then the card gets a minute
+	mke2fs -q -t ext4 /dev/lend && mount -t ext4 /dev/lend /d && grep ' /d ' /proc/mounts && sleep 60 &&
 	for r in 1 2; do
 		mark "apps-disk $r"
 		/ra/dash /ra/bench.sh /ra /d /ra/w.tar.zst disk 2>&1

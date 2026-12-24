@@ -386,6 +386,43 @@ Two bugs, one old and one new:
   crashed in the first run, and the fixed kernel passed 11 of 11 with more delays added.
   forktest does not catch this one, even with the delays; glocktest does.
 
+## The second round against Linux (2026-12-23 and 24)
+
+Each number is from the board, on the day of the change, against the kernel or library just
+before it.
+
+| Change | What it did |
+|---|---|
+| `malloc` with a cache per thread, chunks handed out in short runs | malloc + free 511 → 114 ns |
+| Sleepers found by channel; `poll` wakes on its own events only | 1000 SQLite inserts 337 → 138 ms (RAM) |
+| 2 MiB mappings for big anonymous memory | zstd -10, 4 threads 3.45 → 2.89 s |
+| `clock_gettime` without a system call | 212 → 49 ns |
+| Mutexes inline when nobody else wants them | speedtest1 5.43 → 5.0 s (RAM) |
+| Whole blocks written without reading them first | untar of 30 MB 494 → 104 ms (eMMC) |
+| DMA straight to the buffers, read-ahead in a thread, only changed 4 KiB pages written | 1000 inserts 4.8 → 3.1 s, 30 MB uncached 140 → 112 ms (eMMC) |
+| Overlapping reads through the eMMC's command queue | `git grep`, nothing cached 426 → 209 ms |
+| A woken thread does not wait for a clock tick | raw reads next to 8 CPU hogs 158-212 → 263 MB/s |
+| TCP stops growing its window while our own queue is deep | upload over USB 41.8 → 43.3 MiB/s |
+| Big mappings start on alternating pages | STREAM add 3.45 → 3.69, triad 3.28 → 3.50 GB/s |
+| `fstrim`, once a day | small write after a pause 55-60 → 1-2 ms |
+| Name cache without a lock, a last `close` or `stat` that has nothing to do costs one mutex | `git status` 20 → 15.5 ms (eMMC) |
+
+**What `malloc` gave up.** OpenBSD puts every chunk in a random place. Ours takes about 16 at a
+time in a short run whose start, direction and step are random. Checks for double and bogus
+frees, bookkeeping away from the chunks and random reuse are still there; filling freed memory
+is not. sshd and the other network daemons, `login` and `su` keep all of OpenBSD's checks.
+
+**The card's slow mode.** An eMMC only knows that a block is free when it is told. unoq never
+told it, so the card took everything ever written for live data. After about 300 ms without
+work it began to clean up, and each small write then took 52-57 ms instead of 0.4-0.9. `rc` now
+runs `fstrim -a` ten minutes after boot and once a day. It stops the file system for up to
+130 ms at a time on `/home`, and once for 1 s on `/`. Both systems get slower on a card in that
+state, so **compare them only on a card that was trimmed before both**.
+
+**`git status` in the results of 2026-12-22 was wrong for both systems.** Neither had its clock
+set. git then takes every file for newer than its index and reads them all: 336 ms instead of
+about 15.
+
 ## A lost-memory bug the benchmark found (2026-12-22)
 
 One `git clone` in 36 failed. `mmap` with `MAP_FIXED | __MAP_NOREPLACE` checked that the range
@@ -438,8 +475,6 @@ What these changes are:
 ## Still to do
 
 - `poll`, `select` and `kevent` timeouts end on the 1 ms tick; only `nanosleep` has exact deadlines.
-- NCM transmit: more datagrams per transfer, fewer interrupts.
-- eMMC command queueing (CQE) would overlap random reads.
 - nice 10 gets a larger share than Linux gives it (17 % against 10 %, 2026-12-20), because
   nice plus the burst penalty is clamped at 19.
-- 2 MiB pages for large anonymous regions.
+- Writes do not go through the eMMC's command queue, only reads do.
