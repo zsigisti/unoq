@@ -1,7 +1,7 @@
 #!/bin/sh
 # Real programs on stock Linux (see realapps/README): RAM, then ext4 on the
 # blocks of unoq's /home/lend.img, then crux.  Run by linux-bench.sh.
-mark() { echo "-- $* (up $(cut -d" " -f1 /proc/uptime))"; sync; }
+mark() { echo "-- $* (up $(cut -d" " -f1 /proc/uptime), $(date "+%F %T"))"; sync; }
 export PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
 /usr/bin/tar --version | head -1; /usr/bin/ls --version | head -1
 mark udev
@@ -9,9 +9,16 @@ mark udev
 mkdir -p /run/udev; /usr/lib/systemd/systemd-udevd --daemon 2>&1 | tail -2
 udevadm trigger --type=subsystems --action=add; udevadm trigger --type=devices --action=add
 udevadm settle --timeout=60; sleep 5
+# the RTC driver has just put the clock back to 1970 (no battery, and unoq
+# keeps its offset elsewhere): with files newer than its index, git reads every
+# one of them again at each status and commit
+date -s @$(($(cat /now) + $(cut -d. -f1 /proc/uptime)))
 for f in scaling_driver scaling_governor scaling_available_governors scaling_available_frequencies cpuinfo_min_freq cpuinfo_max_freq scaling_cur_freq; do echo "after udev $f: $(cat $CF/$f 2>/dev/null)"; done
 ls /sys/class/udc
 mark gadget
+# The PC side needs 10.0.0.1 within two minutes, or crux has no TCP numbers.
+# There the interface has another name than unoq's (IF):
+#   nmcli dev set IF managed no; ip addr add 10.0.0.1/24 dev IF; ip link set IF up
 echo "== usb gadget"
 modprobe usb_f_ncm 2>/dev/null || { insmod /libcomposite.ko; insmod /u_ether.ko; insmod /usb_f_ncm.ko; } 2>&1
 mount -t configfs none /sys/kernel/config 2>/dev/null
