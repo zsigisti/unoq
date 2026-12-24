@@ -1,7 +1,8 @@
 #!/bin/sh
 # soak.sh DIR HOURS [PC-address]: hours of mixed load on the board, every
 # result checked.  One line per step in DIR/log, on the disk, so it is there
-# after a reset; the kernel's memory after each round in DIR/mem.
+# after a reset.  DIR/mem has the free pages after each round, with the caches
+# emptied: a leak falls steadily there.  DIR/mem.full has all of kmemstat.
 #
 # DIR (on FFS) needs bin/ with the real programs and w.tar.zst and bench.sh
 # (tools/realapps); PC-address runs tests/soak/peer.py.  About 1 GB is
@@ -32,6 +33,12 @@ net() {
 	back=$(ask put net.rx)
 	[ "$back" = "$want" ] || { echo "FAIL the PC got $back, not $want"; return 1; }
 }
+wifi() {		# the same without the cable's network
+	ifconfig ecm0 down; sleep 3
+	route -n get "$peer" | grep -q 'interface: wcn0' && net; r=$?
+	ifconfig ecm0 up; sleep 5
+	return $r
+}
 wifi_again() {		# the modem from the start: it has to come back
 	kill -HUP $(ps -axo pid,command | sed -n 's/^ *\([0-9]*\) modemd.*/\1/p')
 	sleep 10; i=0
@@ -42,7 +49,7 @@ wifi_again() {		# the modem from the start: it has to come back
 	done
 }
 apps() { mkdir -p work; "$D/bin/dash" bench.sh "$D/bin" "$D/work" "$D/w.tar.zst" disk; r=$?; cp out apps.last; rm -rf work; mkdir work; return $r; }
-kernel() { dmesg | grep -v cmdline: | grep -i -E 'witness:|panic|lock order|KASSERT|stall|malloc: |unaligned|discard failed|dma error' > k; ! [ -s k ] || { cat k; cmp -s k k.seen && return 0; cp k k.seen; echo FAIL new kernel messages; }; }
+kernel() { dmesg | grep -v -e cmdline: -e 'mcheck on' | grep -i -E 'witness:|panic|lock order|KASSERT|stall|malloc: |unaligned|discard failed|dma error' > k; ! [ -s k ] || { cat k; cmp -s k k.seen && return 0; cp k k.seen; echo FAIL new kernel messages; }; }
 
 say "start: $(uname -v), $2 h"
 while [ "$(date +%s)" -lt $end ]; do
@@ -57,11 +64,15 @@ while [ "$(date +%s)" -lt $end ]; do
 	step forktest forktest
 	step smpstress smpstress -s 5
 	[ -z "$peer" ] || step net net
+	[ -z "$peer" ] || [ $((round % 5)) != 2 ] || step wifi wifi
 	[ -z "$peer" ] || [ $((round % 10)) != 0 ] || step wifi_again wifi_again
+	[ $((round % 5)) != 3 ] || step btscan btctl scan 5
 	[ $((round % 25)) != 5 ] || step fstrim fstrim -a
 	step kernel kernel
 	rm -rf t net.rx
-	{ echo "$round $(date +%s) $(kmemstat | sed -n '1,2p' | tr '\n' ' ')"; } >> mem
+	sync; kmemstat -d > /dev/null; sleep 1; kmemstat -d > k.mem
+	echo "$round $(date +%s) $(sed -n '1,2p' k.mem | tr '\n' ' ')" >> mem
+	{ echo "== round $round"; cat k.mem; } >> mem.full
 	say "round $round done, $bad failed so far; $(uptime | sed 's/.*up/up/;s/, [0-9]* user.*//')"
 	sync; sleep 45
 done

@@ -35,6 +35,7 @@ that drop by N/4 in both rounds beyond what malloc's slabs took, fails
 the workload.
 
     tests/leak/qemu-leak.sh [leaksoak args]     boot QEMU, soak, name the sites
+    tests/leak/lanes.sh                         all of it, three QEMUs at once (4 min)
     LEAK_FFS=1 tests/leak/qemu-leak.sh          also soak the file workloads on
                                                 a fresh FFS (overwrites obj/disk.img)
     tests/leak/qemu-leak.sh -n 100 selfcheck    leaks on purpose: must say LEAK

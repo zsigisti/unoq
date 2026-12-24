@@ -152,7 +152,9 @@ Makefiles run through a small bmake shim, against a sysroot generated from the v
 | Test | Checks |
 |---|---|
 | `selftest` boot option | kernel locks, timeouts, tasks, pools |
-| `tests/regress/run.sh` | memory, file system and IPC tests, three QEMU machines at once |
+| `tests/regress/run.sh` | memory, swap, file system and IPC tests, four QEMU machines at once |
+| `tests/leak/lanes.sh` | 34 kinds of kernel work, repeated: memory that does not come back |
+| `tests/soak/soak.sh` | hours of mixed load on the board, every result checked |
 | `tests/fs/powercut.sh` | the machine killed while it writes, again and again: it must come back by itself, nothing lost |
 | `tools/realapps/` | real programs, timed on unoq and on Linux, outputs checked |
 | `tests/net/qemu-net-test.sh` | ping, UDP and TCP both ways, 100 MiB checked by sha256 |
