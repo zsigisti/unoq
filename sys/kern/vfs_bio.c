@@ -983,7 +983,8 @@ void
 syncer_start(void)
 {
 	kthread_create(syncer, NULL, "syncer");
-	kthread_create(readahead_thread, NULL, "readahead");
+	/* it only starts requests, and somebody waits for each of them */
+	kthread_create(readahead_thread, NULL, "readahead")->p_p->ps_nice = -20;
 }
 
 /*

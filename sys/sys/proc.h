@@ -170,6 +170,7 @@ struct proc {
 	uint64_t		p_vruntime;	/* virtual CPU time, ns */
 	uint64_t		p_deadline;	/* virtual deadline of the request */
 	int64_t			p_vlag;		/* lag kept over a sleep */
+	uint64_t		p_vowed;	/* V at which a debt is paid */
 	uint64_t		p_exec_start;	/* nsecuptime() when last charged */
 	uint64_t		p_burst;	/* CPU ns since it last slept */
 	uint64_t		p_prevburst;	/* smoothed earlier bursts */

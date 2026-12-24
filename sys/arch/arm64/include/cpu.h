@@ -13,6 +13,7 @@ struct cpu_info {
 	struct proc	*ci_curproc;
 	struct proc	*ci_idleproc;
 	int		ci_want_resched;
+	int		ci_kicked;	/* on its way to mi_switch (sched_lock) */
 	uint64_t	ci_ticks;
 	uint64_t	ci_idle_ticks;
 	uint64_t	ci_cp_time[6];	/* CP_USER..CP_IDLE ticks (kern.cpustats) */

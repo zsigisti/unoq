@@ -421,6 +421,7 @@ dequeue_entity(struct proc *p)
 	if (lag < -lim)
 		lag = -lim;
 	p->p_vlag = lag;
+	p->p_vowed = avg_vruntime() - (uint64_t)lag;
 	p->p_lagweight = p->p_weight;
 	avg_sub(p);
 	p->p_onrq = 0;
@@ -430,6 +431,11 @@ dequeue_entity(struct proc *p)
  * p becomes runnable: placed at V - lag.  Adding p moves V towards p, so
  * the lag is scaled by (W + w)/W first, which leaves p with the lag it
  * had once it is in (Linux does the same).
+ *
+ * A debt (lag < 0) is paid off while p sleeps, as V moves on to where p
+ * was; Linux gets there by leaving p in the average until then.  Kept and
+ * scaled up at every wakeup it would only grow, and a thread that runs
+ * for 50 us at a time would wait for a clock tick again and again.
  */
 static void
 enqueue_entity(struct proc *p)
@@ -438,11 +444,16 @@ enqueue_entity(struct proc *p)
 	int64_t lag = p->p_vlag;
 
 	p->p_weight = calc_weight(p);
+	if (lag < 0) {
+		p->p_vruntime = before(V, p->p_vowed) ? p->p_vowed : V;
+		goto placed;
+	}
 	if (p->p_lagweight && p->p_lagweight != p->p_weight)
 		lag = lag * (int64_t)p->p_lagweight / (int64_t)p->p_weight;
 	if (vload)
 		lag = lag * (vload + p->p_weight) / vload;
 	p->p_vruntime = V - lag;
+placed:
 	p->p_deadline = p->p_vruntime + vtime(p, SCHED_SLICE_NS);
 	avg_add(p);
 	p->p_onrq = 1;
@@ -464,8 +475,9 @@ sched_setnice(struct process *pr, int n)
 /*
  * Make p runnable.  An idle CPU gets an IPI; otherwise, if p is eligible
  * and its deadline is earlier than that of some CPU's thread, the CPU
- * whose thread has the latest deadline is asked to reschedule.
- * sched_lock held.
+ * whose thread has the latest deadline is asked to reschedule.  One that
+ * was asked and has not switched yet (ci_kicked) is taken: two threads
+ * woken together go to two CPUs.  sched_lock held.
  */
 void
 sched_add(struct proc *p)
@@ -479,9 +491,10 @@ sched_add(struct proc *p)
 	for (int i = 0; i < ncpus; i++) {
 		struct cpu_info *ci = &cpu_info[i];
 		struct proc *c = ci->ci_curproc;
-		if (!(ci->ci_flags & CPUF_RUNNING))
+		if (!(ci->ci_flags & CPUF_RUNNING) || ci->ci_kicked)
 			continue;
 		if (c == NULL || c == ci->ci_idleproc) {
+			ci->ci_kicked = 1;
 			if (ci != self)
 				intr_send_ipi(i, IPI_RESCHED);
 			else
@@ -493,6 +506,7 @@ sched_add(struct proc *p)
 			target = ci;
 	}
 	if (target && eligible(p)) {
+		target->ci_kicked = 1;
 		if (target == self)
 			target->ci_want_resched = 1;
 		else
@@ -637,7 +651,7 @@ mi_switch(void)
 		runq_remove(new);
 	else
 		new = ci->ci_idleproc;
-	ci->ci_want_resched = 0;
+	ci->ci_want_resched = ci->ci_kicked = 0;
 	new->p_exec_start = now;
 	if (new == old) {
 		old->p_stat = SONPROC;
@@ -1115,6 +1129,7 @@ sched_idle(void)
 			spin_unlock(&sched_lock);
 			continue;
 		}
+		ci->ci_kicked = 0;
 		spin_unlock(&sched_lock);
 		if (ci->ci_cpuid == 0 && agtimer_poll()) {
 			/* no timer interrupt: cannot sleep in wfi */
@@ -1126,6 +1141,8 @@ sched_idle(void)
 			ci->ci_want_resched = 0;
 			continue;
 		}
+		/* masked, so that an IPI from now on ends the wfi */
+		intr_disable();
 		if (!ci->ci_want_resched)
 			wfi();
 		ci->ci_want_resched = 0;
