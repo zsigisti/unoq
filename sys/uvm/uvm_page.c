@@ -168,8 +168,12 @@ uvm_page_init(struct bootinfo *bi)
 	ready = 1;
 }
 
-paddr_t
-uvm_pages_alloc(int order, int flags)
+/*
+ * While a block is out, its first page's `prev' says who took it: the low
+ * 32 bits of the caller's address (the kernel is smaller than 4 GiB).
+ */
+static paddr_t
+pages_alloc(int order, int flags, void *ra)
 {
 	uint32_t i = NIL;
 	int o;
@@ -190,6 +194,7 @@ uvm_pages_alloc(int order, int flags)
 	pages[i].flags = PG_HEAD;
 	pages[i].order = order;
 	pages[i].refs = 1;
+	pages[i].prev = (uint32_t)(uintptr_t)ra;
 	nfree -= 1U << order;
 	spin_unlock(&pglock);
 
@@ -197,6 +202,44 @@ uvm_pages_alloc(int order, int flags)
 	if (flags & UVM_ZERO)
 		memset((void *)PHYS_TO_DMAP(pa), 0, PAGE_SIZE << order);
 	return pa;
+}
+
+paddr_t
+uvm_pages_alloc(int order, int flags)
+{
+	return pages_alloc(order, flags, __builtin_return_address(0));
+}
+
+/* Who holds how many pages: up to max callers (kmemstat -s).  Without the
+ * lock, so roughly right while others allocate. */
+int
+uvm_page_sites(struct page_site *s, int max)
+{
+	uintptr_t base = (uintptr_t)uvm_page_sites & ~(uintptr_t)0xffffffff;
+	int n = 0, k;
+
+	for (uint32_t i = 0; i < npages; i++) {
+		uint16_t fl = __atomic_load_n(&pages[i].flags, __ATOMIC_RELAXED);
+		uint32_t cnt = 1U << pages[i].order;
+
+		if (!(fl & (PG_HEAD | PG_FREE)))
+			continue;
+		if (fl & PG_FREE) {
+			i += cnt - 1;
+			continue;
+		}
+		for (k = 0; k < n && (uint32_t)s[k].ps_ra != pages[i].prev; k++)
+			;
+		if (k == n) {
+			if (n == max)
+				continue;
+			s[n].ps_ra = base | pages[i].prev;
+			s[n++].ps_pages = 0;
+		}
+		s[k].ps_pages += cnt;
+		i += cnt - 1;
+	}
+	return n;
 }
 
 paddr_t
@@ -211,7 +254,7 @@ uvm_page_alloc_pa(int flags)
 	 * (boot) it panics on the spot, as before.
 	 */
 	for (int t = 0; t < 100; t++) {
-		if ((pa = uvm_pages_alloc(0, flags)) != 0)
+		if ((pa = pages_alloc(0, flags, __builtin_return_address(0))) != 0)
 			return pa;
 		if (!ready)
 			break;
@@ -267,6 +310,7 @@ uvm_pages_split(paddr_t pa, int order)
 		pages[i + k].flags = PG_HEAD;
 		pages[i + k].order = 0;
 		pages[i + k].refs = 1;
+		pages[i + k].prev = pages[i].prev;
 	}
 	spin_unlock(&pglock);
 }

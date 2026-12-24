@@ -7,7 +7,8 @@ struct bootinfo;
 #define UVM_ZERO	0x1
 
 struct vm_page {
-	uint32_t	next, prev;	/* buddy free list (page indices) */
+	uint32_t	next, prev;	/* buddy free list (page indices);
+					   prev of a block in use: its caller */
 	uint32_t	refs;		/* mappings sharing this frame (COW) */
 	uint16_t	order;
 	uint16_t	flags;
@@ -28,6 +29,11 @@ int	uvm_page_unref(paddr_t);	/* frees on last ref, returns new count */
 void	uvm_pages_unref(paddr_t, int order);	/* a block split into pages */
 void	uvm_page_stats(size_t *total, size_t *free);
 size_t	uvm_page_nfree(void);
+struct page_site {
+	uintptr_t	ps_ra;		/* who called uvm_pages_alloc() */
+	size_t		ps_pages;
+};
+int	uvm_page_sites(struct page_site *, int max);
 paddr_t	uvm_page_alloc_wait(int flags);	/* sleeps for the pagedaemon; 0 = none */
 void	uvm_page_donate(paddr_t);	/* add an unmanaged frame to the pool */
 void	uvm_reserve(paddr_t, size_t);	/* before init: keep out of pool */

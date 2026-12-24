@@ -4,7 +4,7 @@
  * memstat_report() writes a line-oriented text snapshot: free pages,
  * malloc totals and bucket slabs, the buffer cache, process counts,
  * every pool, and (with MEMSTAT_SITES) each malloc call site with live
- * allocations.  Userland reads it with kmemstat(8) through the
+ * allocations and of each caller of the page allocator.  Userland reads it with kmemstat(8) through the
  * unoq-private sysctl kern.memstat (KERN_UNOQ_MEMSTAT); the boot option
  * memstat=<seconds> logs a one-line summary to the console that often.
  * Call-site addresses are kernel text addresses: tools/kmemsym.sh turns
@@ -19,6 +19,7 @@
 #include <uvm/uvm_page.h>
 
 #define MAXSITES	1024
+#define MAXPSITES	128
 
 struct out {
 	char	*buf;
@@ -101,6 +102,15 @@ memstat_report(char *buf, size_t len, int flags)
 			    s[i].ms_count, s[i].ms_bytes, s[i].ms_peak,
 			    s[i].ms_calls);
 		free(s, M_TEMP, MAXSITES * sizeof(*s));
+
+		/* pages taken past malloc and the pools show up only here */
+		struct page_site *ps = malloc(MAXPSITES * sizeof(*ps), M_TEMP,
+		    M_WAITOK);
+		n = uvm_page_sites(ps, MAXPSITES);
+		for (int i = 0; i < n; i++)
+			put(&o, "pagesite %#lx pages %zu\n",
+			    (unsigned long)ps[i].ps_ra, ps[i].ps_pages);
+		free(ps, M_TEMP, MAXPSITES * sizeof(*ps));
 	}
 	return o.off;
 }

@@ -11,7 +11,9 @@ free pages, malloc totals, bucket slabs, buffer cache, processes, every
 pool.
 
     kmemstat        the summary
-    kmemstat -s     plus every malloc call site with live objects
+    kmemstat -s     plus every malloc call site with live objects, and who
+                    holds how many pages of the page allocator (programs'
+                    memory, page tables, buffers: nothing else counts them)
     kmemstat -a     plus call sites whose objects are all freed
     kmemstat -d     write and drop the buffer cache first (root)
 

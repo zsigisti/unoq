@@ -2,7 +2,8 @@
 # soak.sh DIR HOURS [PC-address]: hours of mixed load on the board, every
 # result checked.  One line per step in DIR/log, on the disk, so it is there
 # after a reset.  DIR/mem has the free pages after each round, with the caches
-# emptied: a leak falls steadily there.  DIR/mem.full has all of kmemstat.
+# emptied: a leak falls steadily there.  DIR/mem.full has all of kmemstat and
+# the size of every program; tools/kmemsym.py names the kernel's call sites.
 #
 # DIR (on FFS) needs bin/ with the real programs and w.tar.zst and bench.sh
 # (tools/realapps); PC-address runs tests/soak/peer.py.  About 1 GB is
@@ -70,9 +71,9 @@ while [ "$(date +%s)" -lt $end ]; do
 	[ $((round % 25)) != 5 ] || step fstrim fstrim -a
 	step kernel kernel
 	rm -rf t net.rx
-	sync; kmemstat -d > /dev/null; sleep 1; kmemstat -d > k.mem
+	sync; kmemstat -d > /dev/null; sleep 1; kmemstat -ds > k.mem
 	echo "$round $(date +%s) $(sed -n '1,2p' k.mem | tr '\n' ' ')" >> mem
-	{ echo "== round $round"; cat k.mem; } >> mem.full
+	{ echo "== round $round"; cat k.mem; ps -axo rss,command | sed 's/^/ps /'; } >> mem.full
 	say "round $round done, $bad failed so far; $(uptime | sed 's/.*up/up/;s/, [0-9]* user.*//')"
 	sync; sleep 45
 done

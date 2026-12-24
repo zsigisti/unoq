@@ -7,7 +7,10 @@ usage: tools/kmemsym.py [-k kernel.elf] REPORT            sites, by bytes
 A report is the saved output of `kmemstat -s` (or `-a`); other lines in
 the file (console noise) are ignored, so a captured QEMU log works too:
 the first report in it is used, or with -n N the N-th (from 1, negative
-counts from the end).  The kernel.elf must be the one that produced the
+counts from the end), as REPORT@N for each file on its own: mem.full@3
+mem.full@40 compares two rounds of tests/soak.  Pages taken from the page
+allocator directly (page tables, programs' memory, buffers) come as
+"pages" lines.  The kernel.elf must be the one that produced the
 report (default obj/$PROFILE/kernel.elf).  See docs/leak-audit.md.
 """
 import os
@@ -15,7 +18,7 @@ import re
 import subprocess
 import sys
 
-LINE = re.compile(r'^(pages|malloc|bucket|bufcache|procs|pool|site) ')
+LINE = re.compile(r'^(pages|pagesite|malloc|bucket|bufcache|procs|pool|site) ')
 
 
 def reports(path):
@@ -35,8 +38,8 @@ def reports(path):
 
 
 def parse(lines):
-    """-> (totals, pools, sites): dicts keyed by name / address."""
-    tot, pools, sites = {}, {}, {}
+    """-> (totals, pools, sites, pagesites): dicts keyed by name / address."""
+    tot, pools, sites, pgs = {}, {}, {}, {}
     for line in lines:
         w = line.split()
         kind = w[0]
@@ -44,11 +47,13 @@ def parse(lines):
             pools[w[1]] = dict(zip(w[2::2], map(int, w[3::2])))
         elif kind == 'site':
             sites[int(w[1], 16)] = dict(zip(w[2::2], map(int, w[3::2])))
+        elif kind == 'pagesite':
+            pgs[int(w[1], 16)] = int(w[3])
         elif kind == 'bucket':
             tot['bucket' + w[1]] = dict(zip(w[2::2], map(int, w[3::2])))
         else:
             tot[kind] = dict(zip(w[1::2], map(int, w[2::2])))
-    return tot, pools, sites
+    return tot, pools, sites, pgs
 
 
 def symbolize(elf, addrs):
@@ -76,6 +81,9 @@ def symbolize(elf, addrs):
 
 
 def pick(path, n):
+    m = re.fullmatch(r'(.+)@(-?\d+)', path)
+    if m:
+        path, n = m[1], int(m[2])
     rs = reports(path)
     if not rs:
         sys.exit('kmemsym: no kmemstat report in %s' % path)
@@ -103,15 +111,17 @@ def main(argv):
     if len(args) not in (1, 2):
         sys.exit(__doc__)
     if len(args) == 1:
-        tot, pools, sites = pick(args[0], n)
-        names = symbolize(elf, sorted(sites))
+        tot, pools, sites, pgs = pick(args[0], n)
+        names = symbolize(elf, sorted(set(sites) | set(pgs)))
+        for a, c in sorted(pgs.items(), key=lambda kv: -kv[1]):
+            print('%8d pages  %s' % (c, names.get(a, '?')))
         for a, s in sorted(sites.items(), key=lambda kv: -kv[1]['bytes']):
             print('%8d obj %10d B peak %7d calls %9d  %s' % (
                 s['count'], s['bytes'], s['peak'], s['calls'],
                 names.get(a, '?') if a else '(table overflow)'))
         return
-    t0, p0, s0 = pick(args[0], n)
-    t1, p1, s1 = pick(args[1], n)
+    t0, p0, s0, g0 = pick(args[0], n)
+    t1, p1, s1, g1 = pick(args[1], n)
     pg0, pg1 = t0.get('pages', {}), t1.get('pages', {})
     m0, m1 = t0.get('malloc', {}), t1.get('malloc', {})
     print('free pages %+d   malloc inuse %+d B   large %+d B   slab pages %+d'
@@ -124,6 +134,11 @@ def main(argv):
         b = p1.get(name, {}).get('inuse', 0)
         if a != b:
             print('pool %-12s inuse %+d (%d -> %d)' % (name, b - a, a, b))
+    moved = [a for a in set(g0) | set(g1) if g0.get(a, 0) != g1.get(a, 0)]
+    names = symbolize(elf, sorted(moved))
+    for a in sorted(moved, key=lambda a: g0.get(a, 0) - g1.get(a, 0)):
+        print('pages %+6d (now %d)  %s' % (g1.get(a, 0) - g0.get(a, 0),
+                                           g1.get(a, 0), names.get(a, '?')))
     changed = {}
     for a in set(s0) | set(s1):
         c0 = s0.get(a, {}).get('count', 0)
