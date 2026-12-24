@@ -293,10 +293,17 @@ first within each section.
 - The hang detector reports "in the kernel without switching for 5 s" when one
   process flushes a file of several hundred MB in QEMU with the other CPUs
   idle. The flush finishes and nothing else waits for it.
-- Wi-Fi (`wcn0`): if the modem processor or its Wi-Fi firmware crashes, only
-  a reboot brings it back (`cat /dev/mpss` says "crashed"); `wifiwatch`
-  does that by itself. A second
-  `modemd` cannot start either.
+- Wi-Fi (`wcn0`): when the modem processor or its Wi-Fi firmware crashes,
+  `modemd` stops it and starts it again; the link is back after about 17 s
+  and `wcn0` keeps its settings (since 2026-12-24, tested with a forced
+  firmware crash: `tests/wifi/mpssctl crash`). `kill -HUP` to `modemd` does
+  the same on purpose. `wifiwatch` still reboots when that doesn't help.
+  Two things make a second start work: the RPM is told over its `glink_ssr`
+  channel that the modem has stopped (without that the whole chip freezes
+  when the modem starts), and nobody touches the Wi-Fi registers meanwhile.
+  The first start could fail, too, on a busy boot, until 2026-12-24: the
+  modem says hello once, and that got lost when `modemd` opened `/dev/qrtr`
+  a moment too late. The kernel keeps it now.
 - With USB and Wi-Fi on the same LAN at once, other machines may not reach
   the Wi-Fi address: the PC answers ARP for the LAN on ecm0, so the board
   holds every host at the USB side. Use ecm0's address then; without the PC

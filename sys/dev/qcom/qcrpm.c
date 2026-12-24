@@ -98,6 +98,13 @@ static struct {
 static struct rwlock rpm_lock = RWLOCK_INITIALIZER("qcrpm");
 
 static const char RPM_CHANNEL[] = "rpm_requests";
+static const char SSR_CHANNEL[] = "glink_ssr";	/* "that processor is gone" */
+#define SSR_LCID		2
+static struct {
+	uint32_t	rcid, seq;
+	int		open_rx, opened;
+	int		open_ack, done;
+} ssr;
 
 /* --- message RAM FIFOs, 32-bit accesses only --- */
 
@@ -245,6 +252,9 @@ rx_one(void)
 		if (strcmp(name, RPM_CHANNEL) == 0) {
 			rpm.rcid = m.param1;
 			rpm.open_rx = 1;
+		} else if (strcmp(name, SSR_CHANNEL) == 0) {
+			ssr.rcid = m.param1;
+			ssr.open_rx = 1;
 		}
 		send_cmd(GLINK_CMD_OPEN_ACK, m.param1, 0);
 		break;
@@ -253,6 +263,8 @@ rx_one(void)
 		rx_advance(sizeof(m));
 		if (m.param1 == rpm.lcid)
 			rpm.open_ack = 1;
+		else if (m.param1 == SSR_LCID)
+			ssr.open_ack = 1;
 		break;
 	case GLINK_CMD_CLOSE:
 		rx_advance(sizeof(m));
@@ -279,6 +291,13 @@ rx_one(void)
 		rx_advance(sizeof(m) + 8 + sz[0]);
 		if (m.param1 == rpm.rcid)
 			rpm_reply(buf, MIN(sz[0], sizeof(buf)));
+		else if (ssr.open_rx && m.param1 == ssr.rcid && sz[0] >= 12) {
+			uint32_t w[3];	/* version, 1: done, number */
+
+			memcpy(w, buf, sizeof(w));
+			if (w[0] == 0 && w[1] == 1 && w[2] == ssr.seq)
+				ssr.done = 1;
+		}
 		break;
 	}
 	case GLINK_CMD_READ_NOTIF:
@@ -354,6 +373,54 @@ qcrpm_write(uint32_t type, uint32_t id, const uint32_t *kv, int nkv)
 	    rpm.reply < 0)
 		err = EIO;
 	rw_exit_write(&rpm_lock);
+	return err;
+}
+
+/*
+ * Tell the RPM that another processor has stopped: it has a link to it, too,
+ * and must forget it before that processor starts again.  The message is
+ * that of Linux's qcom_glink_ssr.c.
+ */
+int
+qcrpm_gone(const char *who)
+{
+	struct {
+		struct glink_msg m;
+		uint32_t chunk, left;
+	} __packed h = { { GLINK_CMD_TX_DATA, SSR_LCID, 0 }, 0, 0 };
+	struct {
+		uint32_t version, command, seq, len;
+		char name[32];
+	} b = { 0 };
+	int err = 0;
+
+	if (!rpm.up)
+		return ENXIO;
+	rw_enter_write(&rpm_lock);
+	if (!ssr.opened) {
+		struct glink_msg m = { GLINK_CMD_OPEN, SSR_LCID,
+		    sizeof(SSR_CHANNEL) };
+
+		if ((err = tx_msg(&m, sizeof(m), SSR_CHANNEL,
+		    sizeof(SSR_CHANNEL))) == 0)
+			err = poll_for(&ssr.open_ack, 200);
+		if (err == 0)
+			err = poll_for(&ssr.open_rx, 200);
+		ssr.opened = err == 0;
+	}
+	if (err == 0) {
+		b.seq = ++ssr.seq;
+		b.len = strlen(who);
+		strlcpy(b.name, who, sizeof(b.name));
+		h.chunk = sizeof(b);
+		ssr.done = 0;
+		if ((err = tx_msg(&h, sizeof(h), &b, sizeof(b))) == 0)
+			err = poll_for(&ssr.done, 1000);
+	}
+	rw_exit_write(&rpm_lock);
+	if (err)
+		printf("qcrpm: it doesn't know that %s is gone (%d)\n", who,
+		    err);
 	return err;
 }
 

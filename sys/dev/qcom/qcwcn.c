@@ -355,6 +355,8 @@ wcn_service(struct wcn *sc)
 {
 	uint32_t todo;
 
+	if (sc->dead)
+		return;
 	mtx_enter(&sc->mtx);
 	todo = sc->pending;
 	sc->pending = 0;
@@ -382,6 +384,8 @@ wcn_wait(struct wcn *sc, volatile int *flag, int ms)
 		wcn_service(sc);
 		if (*flag)
 			return 0;
+		if (sc->dead)
+			return EIO;
 		if (getnsecuptime() >= end)
 			return ETIMEDOUT;
 		mtx_enter(&sc->mtx);
@@ -401,19 +405,38 @@ wcn_wakeup(struct wcn *sc)
 	wakeup(&sc->pending);
 }
 
-struct ce_irq { struct wcn *sc; int ce; };
+static struct ce_irq { struct wcn *sc; int ce, irq; } irqs[WCN_NCE];
 
 static int
 wcn_intr(void *arg, struct trapframe *tf)
 {
 	struct ce_irq *q = arg;
 
+	if (q->sc->dead) {
+		intr_disable_irq(q->irq);
+		return 1;
+	}
 	wr(q->sc, CE(q->ce) + CE_HOST_IE, 0);	/* until it's been handled */
 	mtx_enter(&q->sc->mtx);
 	q->sc->pending |= 1U << q->ce;
 	mtx_leave(&q->sc->mtx);
 	wakeup(&q->sc->pending);
 	return 1;
+}
+
+/*
+ * Without firmware nobody may touch the registers: while the modem starts
+ * again the engines interrupt but have no clock, and an access to them never
+ * ends.  So their interrupts must be off, too.
+ */
+void
+wcn_hw_off(struct wcn *sc)
+{
+	sc->dead = 1;
+	dsb_sy();
+	for (int i = 0; i < WCN_NCE; i++)
+		if (irqs[i].sc != NULL)
+			intr_disable_irq(irqs[i].irq);
 }
 
 static uint32_t
@@ -444,7 +467,7 @@ htc_connect(struct wcn *sc, int ep, uint16_t service, uint16_t flags)
 int
 wcn_hw_start(struct wcn *sc)
 {
-	static struct ce_irq irqs[WCN_NCE];
+	static int again;		/* after a crash: all is there */
 	int node = fdt_find_compatible("qcom,wcn3990-wifi"), type, cb, error;
 	uint32_t iommus[3];
 	struct fdt_reg reg;
@@ -453,13 +476,14 @@ wcn_hw_start(struct wcn *sc)
 	if (node <= 0 || fdt_get_reg(fdt_node(node), 0, &reg) ||
 	    OF_getpropintarray(node, "iommus", iommus, sizeof(iommus)) < 8)
 		return ENXIO;
-	if (qcsmmu_dma_direct(iommus[0], iommus[1], &cb) != 0 &&
+	if (!again && qcsmmu_dma_direct(iommus[0], iommus[1], &cb) != 0 &&
 	    qcsmmu_dma_new(iommus[0], iommus[1], iommus[2]) != 0) {
 		printf("wcn: no way through the SMMU\n");
 		return ENXIO;
 	}
-	sc->base = pmap_mapdev(reg.addr, reg.size);
-	if ((sc->rri = wcn_dma_alloc(PAGE_SIZE, &sc->rri_pa)) == NULL)
+	if (!again)
+		sc->base = pmap_mapdev(reg.addr, reg.size);
+	if (!again && (sc->rri = wcn_dma_alloc(PAGE_SIZE, &sc->rri_pa)) == NULL)
 		return ENOMEM;
 	wr(sc, CE_RRI_LOW, (uint32_t)sc->rri_pa);
 	wr(sc, CE_RRI_HIGH, (uint32_t)(sc->rri_pa >> 32) & 0x1f);
@@ -474,12 +498,17 @@ wcn_hw_start(struct wcn *sc)
 
 		if (ce_conf[i].rx == 0)
 			continue;
-		irqs[i] = (struct ce_irq){ sc, i };
-		if (irq < 0 || intr_establish(irq, type, wcn_intr, &irqs[i],
+		if (irq < 0)
+			return ENXIO;
+		irqs[i] = (struct ce_irq){ sc, i, irq };
+		if (again)
+			intr_enable_irq(irq);
+		else if (intr_establish(irq, type, wcn_intr, &irqs[i],
 		    "wcn") == NULL)
 			return ENXIO;
 		wr(sc, CE(i) + CE_HOST_IE, 1);
 	}
+	again = 1;
 	for (int i = 0; i < WCN_NCE; i++)
 		if (ce_conf[i].rx)
 			ce_start_rx(sc, i);

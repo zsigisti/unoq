@@ -29,12 +29,16 @@
 #include <dev/qcom/qcwcn.h>
 
 int	wcn_start(const uint8_t *);
+void	wcn_stop(int);
+int	wcn_crash(void);
+int	wcn_stuck(void);
 
 #define NOISE_FLOOR	(-95)
 #define TX_ROOM		(WCN_TX_BUF - 64)
 #define TID_NONE	16
 
 static struct wcn wcn;
+static int wcn_started;		/* its thread is there */
 
 static const uint8_t chan2[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
 static const uint8_t chan5[] = {
@@ -572,14 +576,14 @@ wcn_ioctl(struct ifnet *ifp, u_long cmd, caddr_t data)
 	struct wcn *sc = ifp->if_softc;
 	int error = 0, up;
 
-	if (sc->dead)
-		return EIO;
 	switch (cmd) {
 	case SIOCSIFADDR:
 		ifp->if_flags |= IFF_UP;
 		/* FALLTHROUGH */
 	case SIOCSIFFLAGS:
 		up = (ifp->if_flags & IFF_UP) != 0;
+		if (!sc->usable)
+			break;		/* wcn_again() looks at it */
 		if (up && !(ifp->if_flags & IFF_RUNNING))
 			wcn_up(sc);
 		else if (!up && ifp->if_flags & IFF_RUNNING)
@@ -613,8 +617,9 @@ wcn_media_change(struct ifnet *ifp)
 	return ieee80211_media_change(ifp);
 }
 
+/* tell the firmware the channels; the first time, make the interface */
 static void
-wcn_attach(struct wcn *sc)
+wcn_attach(struct wcn *sc, int again)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ifnet *ifp = &ic->ic_if;
@@ -678,6 +683,8 @@ wcn_attach(struct wcn *sc)
 		};
 	}
 	wcn_wmi_chan_list(sc, list, n);
+	if (again)
+		return;
 
 	memcpy(ic->ic_myaddr, sc->mac, ETHER_ADDR_LEN);
 	strlcpy(ifp->if_xname, "wcn0", sizeof(ifp->if_xname));
@@ -699,23 +706,15 @@ wcn_attach(struct wcn *sc)
 	printf("wcn0: WCN3990, address %s\n", ether_sprintf(ic->ic_myaddr));
 }
 
+/* until the firmware dies */
 static void
-wcn_thread(void *arg)
+wcn_work(struct wcn *sc)
 {
-	struct wcn *sc = arg;
 	struct ieee80211com *ic = &sc->sc_ic;
 	struct ifnet *ifp = &ic->ic_if;
 	uint64_t tick = 0, now;
-	int error;
 
-	if ((error = wcn_hw_start(sc)) != 0 ||
-	    (error = wcn_fw_start(sc)) != 0) {
-		printf("wcn: not started (error %d)\n", error);
-		sc->dead = 1;
-		kthread_exit();
-	}
-	wcn_attach(sc);
-	for (;;) {
+	while (!sc->dead) {
 		mtx_enter(&sc->mtx);
 		if (sc->pending == 0 && sc->work == 0)
 			msleep_nsec(&sc->pending, &sc->mtx, PWAIT, "wcn",
@@ -759,17 +758,146 @@ wcn_thread(void *arg)
 	}
 }
 
+/* nothing of the last run may count for the next one */
+static void
+wcn_reset(struct wcn *sc)
+{
+	for (int i = 0; i < NEP; i++)
+		sc->ep[i].id = sc->ep[i].seq = 0;
+	sc->credits = sc->ctl_len = 0;
+	sc->service_ready = sc->ready = sc->htt_ready = sc->peer_mapped = 0;
+	sc->vdev_started = sc->vdev_stopped = sc->key_done = 0;
+	sc->peer_deleted = sc->scan_done = sc->beacon_lost = sc->kicked = 0;
+	sc->nmemreq = 0;
+	memset(sc->services, 0, sizeof(sc->services));
+	sc->scanning = sc->vdev_on = sc->vdev_up = sc->have_peer = 0;
+	sc->ns_want = 0;
+	sc->mgt_busy = 0;
+	ml_purge(&sc->rx_list);
+	sc->dead = 0;
+}
+
+/*
+ * The firmware is gone: the interface stays, without a link, until there is
+ * a new one.  Nothing here reaches the hardware (sc->dead).
+ */
+static void
+wcn_gone(struct wcn *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &ic->ic_if;
+	struct mbuf *m;
+
+	srw_enter(&ifp->if_drvlock);
+	sc->usable = 0;
+	if (ifp->if_flags & IFF_RUNNING)
+		wcn_down(sc);
+	while ((m = mq_dequeue(&ic->ic_mgtq)) != NULL) {
+		ieee80211_release_node(ic, m->m_pkthdr.ph_cookie);
+		m_freem(m);
+	}
+	srw_exit(&ifp->if_drvlock);
+	printf("%s: the firmware is gone\n", ifp->if_xname);
+}
+
+static void
+wcn_thread(void *arg)
+{
+	struct wcn *sc = arg;
+	struct ifnet *ifp = &sc->sc_ic.ic_if;
+	int attached = 0, error;
+
+	for (;;) {
+		if ((error = wcn_hw_start(sc)) != 0 ||
+		    (error = wcn_fw_start(sc)) != 0) {
+			printf("wcn: not started (error %d)\n", error);
+			sc->dead = 1;
+		} else {
+			wcn_attach(sc, attached);
+			srw_enter(&ifp->if_drvlock);
+			sc->usable = 1;
+			if (attached && ifp->if_flags & IFF_UP)
+				wcn_up(sc);
+			srw_exit(&ifp->if_drvlock);
+			attached = 1;
+			wcn_work(sc);
+			wcn_gone(sc);
+		}
+		wcn_hw_off(sc);
+		mtx_enter(&sc->mtx);
+		sc->parked = 1;
+		wakeup(&sc->parked);
+		while (sc->parked)
+			msleep_nsec(&sc->parked, &sc->mtx, PWAIT, "wcnpark",
+			    INFSLP);
+		mtx_leave(&sc->mtx);
+	}
+}
+
 /* modemd(8) has configured the firmware; the MAC address, or zeros */
 int
 wcn_start(const uint8_t *mac)
 {
 	static int started;
 
-	if (atomic_swap_uint((volatile unsigned int *)&started, 1))
+	if (!atomic_swap_uint((volatile unsigned int *)&started, 1)) {
+		mtx_init(&wcn.mtx, IPL_NET);
+		ml_init(&wcn.rx_list);
+		memcpy(wcn.mac, mac, sizeof(wcn.mac));
+		kthread_create(wcn_thread, &wcn, "wcn");
+		wcn_started = 1;
+		return 0;
+	}
+	/* again: only when the last firmware is gone */
+	mtx_enter(&wcn.mtx);
+	if (!wcn.parked) {
+		mtx_leave(&wcn.mtx);
 		return EBUSY;
-	mtx_init(&wcn.mtx, IPL_NET);
-	ml_init(&wcn.rx_list);
-	memcpy(wcn.mac, mac, sizeof(wcn.mac));
-	kthread_create(wcn_thread, &wcn, "wcn");
+	}
+	wcn_reset(&wcn);
+	wcn.pending = 0;
+	wcn.parked = 0;
+	mtx_leave(&wcn.mtx);
+	wakeup(&wcn.parked);
 	return 0;
+}
+
+/*
+ * The firmware has crashed or is going to be stopped.  With wait, return
+ * when the driver has let go of it.
+ */
+void
+wcn_stop(int wait)
+{
+	if (!wcn_started)
+		return;
+	wcn_hw_off(&wcn);
+	wcn_wakeup(&wcn);
+	mtx_enter(&wcn.mtx);
+	for (int i = 0; wait && !wcn.parked && i < 100; i++)
+		msleep_nsec(&wcn.parked, &wcn.mtx, PWAIT, "wcnstop",
+		    100000000ULL);
+	mtx_leave(&wcn.mtx);
+}
+
+/* did the driver give up on it? */
+int
+wcn_stuck(void)
+{
+	return wcn_started && wcn.parked;
+}
+
+/* for a test */
+int
+wcn_crash(void)
+{
+	struct ifnet *ifp = &wcn.sc_ic.ic_if;
+	int error;
+
+	if (!wcn.usable)
+		return ENXIO;
+	srw_enter(&ifp->if_drvlock);
+	error = wcn_wmi_hang(&wcn);
+	srw_exit(&ifp->if_drvlock);
+	return error;
 }

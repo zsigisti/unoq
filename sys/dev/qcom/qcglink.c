@@ -72,11 +72,13 @@ static struct {
 	struct pkt	*head, **tail;
 	int		queued;
 	int		open;
+	int		early;		/* nobody has opened it yet */
 	int		running;
 } gl = { .rcid = -1, .tail = &gl.head };
 enum { I_NONE, I_FREE, I_USED };
 
 static struct rwlock tx_lock = RWLOCK_INITIALIZER("glinktx"); /* ring out */
+static struct rwlock rx_lock = RWLOCK_INITIALIZER("glinkrx"); /* ring in */
 static struct mutex gl_mtx = MUTEX_INITIALIZER(0);	/* the rest */
 static void *glink_sel;		/* who polls /dev/qrtr */
 
@@ -99,6 +101,8 @@ put(const void *h, uint32_t hlen, const void *data, uint32_t dlen)
 	uint32_t total = roundup(hlen + dlen, 8), head, tail, room;
 
 	for (int i = 0;; i++) {
+		if (!gl.running)
+			return ENXIO;
 		head = gl.desc[1];
 		tail = gl.desc[0];
 		if (head >= FIFO_SIZE || tail >= FIFO_SIZE)
@@ -227,7 +231,8 @@ rx_data(const struct hdr *h, uint32_t chunk, uint32_t left)
 	rx_skip(16 + chunk);
 	if (left != 0)
 		return;
-	if (!gl.skip && h->p1 == gl.rcid && gl.open &&
+	/* the modem says hello once, maybe before modemd(8) has opened us */
+	if (!gl.skip && h->p1 == gl.rcid && (gl.open || gl.early) &&
 	    gl.queued < MAXQUEUE &&
 	    (p = malloc(sizeof(*p) + gl.have, M_DEVBUF, M_WAITOK)) != NULL) {
 		p->next = NULL;
@@ -240,7 +245,7 @@ rx_data(const struct hdr *h, uint32_t chunk, uint32_t left)
 		mtx_leave(&gl_mtx);
 		wakeup(&gl.head);
 		selwakeup(&glink_sel);
-	} else if (gl.open)
+	} else if (gl.open || gl.early)
 		printf("glink: message of %u bytes lost\n", gl.have);
 	gl.have = 0;
 	gl.skip = 0;
@@ -366,19 +371,49 @@ glink_intr(void *arg, struct trapframe *tf)
 	return 1;
 }
 
+static struct pkt *
+dequeue(void)
+{
+	struct pkt *p = gl.head;
+
+	if (p != NULL) {
+		if ((gl.head = p->next) == NULL)
+			gl.tail = &gl.head;
+		gl.queued--;
+	}
+	return p;
+}
+
+/* drop what nobody has read */
+static void
+flush(void)
+{
+	struct pkt *p;
+
+	mtx_enter(&gl_mtx);
+	while ((p = dequeue()) != NULL) {
+		mtx_leave(&gl_mtx);
+		free(p, M_DEVBUF, 0);
+		mtx_enter(&gl_mtx);
+	}
+	mtx_leave(&gl_mtx);
+}
+
 static void
 glink_thread(void *arg)
 {
 	uint32_t n;
 
 	for (;;) {
-		if (gl.rx == NULL) {
+		rw_enter_write(&rx_lock);
+		if (gl.running && gl.rx == NULL) {
 			gl.rx = mpss_smem_get(SMEM_RX, &n);
 			if (gl.rx != NULL && n < FIFO_SIZE)
 				gl.rx = NULL;
 		}
-		while (gl.rx != NULL && rx_one())
+		while (gl.running && gl.rx != NULL && rx_one())
 			wakeup(&gl.tx);
+		rw_exit_write(&rx_lock);
 		/* a wakeup may slip by: don't sleep for long */
 		tsleep_nsec(&gl.running, 0, "glink", 10000000ULL);
 	}
@@ -391,22 +426,52 @@ glink_prepare(void)
 	volatile uint32_t *d = mpss_smem_alloc(SMEM_DESC, 32);
 
 	gl.tx = mpss_smem_alloc(SMEM_TX, FIFO_SIZE);
-	gl.buf = malloc(MAXPKT, M_DEVBUF, M_WAITOK);
+	if (gl.buf == NULL)
+		gl.buf = malloc(MAXPKT, M_DEVBUF, M_WAITOK);
 	if (d == NULL || gl.tx == NULL || gl.buf == NULL)
 		return ENOMEM;
 	d[0] = d[1] = d[2] = d[3] = 0;
 	gl.desc = d;
 	gl.next_id = NINTENTS;
+	flush();
+	gl.early = 1;
 	return 0;
 }
 
 void
 glink_start(void)
 {
+	static int once;
+
 	gl.running = 1;
-	intr_establish(GLINK_INTID, IST_EDGE, glink_intr, NULL, "glink");
-	kthread_create(glink_thread, NULL, "glink");
+	if (!once++) {
+		intr_establish(GLINK_INTID, IST_EDGE, glink_intr, NULL,
+		    "glink");
+		kthread_create(glink_thread, NULL, "glink");
+	}
 	cmd(G_VERSION, 1, F_INTENT_REUSE);
+}
+
+/* the modem has crashed or is going to be stopped: nobody there */
+void
+glink_stop(void)
+{
+	gl.running = 0;			/* whoever waits for room gives up */
+	wakeup(&gl.tx);
+	rw_enter_write(&rx_lock);
+	gl.opened = 0;
+	gl.rcid = -1;
+	gl.rx = NULL;
+	gl.have = 0;
+	gl.skip = 0;
+	mtx_enter(&gl_mtx);
+	memset(gl.in, 0, sizeof(gl.in));
+	mtx_leave(&gl_mtx);
+	rw_exit_write(&rx_lock);
+	wakeup(&gl.in);
+	wakeup(&gl.opened);
+	wakeup(&gl.head);
+	selwakeup(&glink_sel);
 }
 
 /* --- sending --- */
@@ -471,8 +536,10 @@ qrtr_open(void)
 	mtx_enter(&gl_mtx);
 	if (gl.open)
 		error = EBUSY;
-	else
+	else {
 		gl.open = 1;
+		gl.early = 0;
+	}
 	mtx_leave(&gl_mtx);
 	for (int i = 0; error == 0 && !gl.opened; i++) {
 		if (i == 50)
@@ -488,32 +555,13 @@ qrtr_open(void)
 	return error;
 }
 
-static struct pkt *
-dequeue(void)
-{
-	struct pkt *p = gl.head;
-
-	if (p != NULL) {
-		if ((gl.head = p->next) == NULL)
-			gl.tail = &gl.head;
-		gl.queued--;
-	}
-	return p;
-}
-
 void
 qrtr_close(void)
 {
-	struct pkt *p;
-
 	mtx_enter(&gl_mtx);
 	gl.open = 0;
-	while ((p = dequeue()) != NULL) {
-		mtx_leave(&gl_mtx);
-		free(p, M_DEVBUF, 0);
-		mtx_enter(&gl_mtx);
-	}
 	mtx_leave(&gl_mtx);
+	flush();
 }
 
 int
@@ -524,7 +572,9 @@ qrtr_read(struct uio *uio, int ioflag)
 
 	mtx_enter(&gl_mtx);
 	while ((p = dequeue()) == NULL && error == 0) {
-		if (ioflag & FNDELAY)
+		if (!gl.running)
+			error = EIO;
+		else if (ioflag & FNDELAY)
 			error = EWOULDBLOCK;
 		else
 			error = msleep_nsec(&gl.head, &gl_mtx, PCATCH, "qrtr",
@@ -560,8 +610,10 @@ qrtr_poll(int events)
 	int r = events & (POLLOUT | POLLWRNORM);
 
 	selrecord(&glink_sel);
-	if (gl.head != NULL)
+	if (gl.head != NULL || !gl.running)
 		r |= events & (POLLIN | POLLRDNORM);
+	if (!gl.running)
+		r |= POLLHUP;
 	return r;
 }
 

@@ -39,12 +39,14 @@ struct wcn {
 	struct mutex	 mtx;
 	uint32_t	 pending;	/* copy engines that interrupted */
 	int		 work;		/* something else to do */
+	int		 parked;	/* the thread waits for a new start */
 
 	vaddr_t		 base;		/* registers */
 	struct wcn_ring	 tx[WCN_NCE], rx[WCN_NCE];
 	volatile uint32_t *rri;		/* read indices, by the hardware */
 	paddr_t		 rri_pa;
-	int		 dead;
+	volatile int	 dead;		/* no firmware: hands off */
+	int		 usable;	/* the interface has a firmware */
 	/* HTC */
 	struct { uint8_t id, seq; } ep[NEP];
 	int		 credits, credit_size;
@@ -59,6 +61,7 @@ struct wcn {
 	uint32_t	 services[32];
 	uint32_t	 ht_cap, vht_cap, vht_mcs;
 	uint32_t	 nmemreq, memreq[8][4];
+	struct { paddr_t pa; size_t size; } fwmem[8];	/* what it got */
 	uint8_t		 mac[ETHER_ADDR_LEN];
 
 	/* received frames */
@@ -86,6 +89,7 @@ struct wcn {
 
 /* qcwcn.c: the transport */
 int	 wcn_hw_start(struct wcn *);
+void	 wcn_hw_off(struct wcn *);	/* no firmware: hands off */
 void	 wcn_service(struct wcn *);	/* handle what has come in */
 int	 wcn_wait(struct wcn *, volatile int *flag, int ms);
 void	 wcn_wakeup(struct wcn *);
@@ -102,6 +106,7 @@ struct wcn_chan {
 void	 wcn_wmi_input(struct wcn *, const uint8_t *, size_t);
 void	 wcn_htt_input(struct wcn *, const uint8_t *, size_t);
 int	 wcn_fw_start(struct wcn *);
+int	 wcn_wmi_hang(struct wcn *);
 int	 wcn_wmi_chan_list(struct wcn *, const struct wcn_chan *, int);
 int	 wcn_wmi_scan(struct wcn *, const uint16_t *freqs, int n,
 	    const uint8_t *ssid, int ssid_len);

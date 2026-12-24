@@ -265,13 +265,14 @@ wifi_start() {
 	mkdir -p /var/db/modem
 	modemd >/dev/null 2>/var/log/modemd &
 	n=0
-	until ifconfig wcn0 >/dev/null 2>&1; do
-		[ $n -ge 60 ] && echo "rc: no wcn0, see /var/log/modemd" && return
+	# modemd tries more than once when the modem doesn't start
+	until ifconfig wcn0 >/dev/null 2>&1 || [ $n -ge 480 ]; do
+		[ $n -eq 60 ] && echo "rc: no wcn0 yet, see /var/log/modemd"
 		sleep 0.5
 		n=$((n + 1))
 	done
 	dhcp_ifs= v6_ifs=
-	netif wcn0
+	[ $n -lt 480 ] && netif wcn0
 	[ -n "$dhcp_ifs" ] && ifconfig wcn0 inet autoconf
 	[ -n "$v6_ifs" ] && ifconfig wcn0 inet6 autoconf
 	yes "$wifi_reboot" && [ -x /usr/sbin/wifiwatch ] && exec wifiwatch

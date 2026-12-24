@@ -34,7 +34,7 @@ enum {
 	CMD_VDEV_PARAM, CMD_VDEV_KEY, CMD_VDEV_WMM = 0x500d,
 	CMD_PEER_CREATE = 0x6001, CMD_PEER_DELETE, CMD_PEER_FLUSH,
 	CMD_PEER_PARAM, CMD_PEER_ASSOC,
-	CMD_MGMT_TX = 0x7008, CMD_STA_PS = 0x9001,
+	CMD_MGMT_TX = 0x7008, CMD_STA_PS = 0x9001, CMD_HANG = 0x1d008,
 
 	EV_SERVICE_READY = 1, EV_READY, EV_SERVICE_AVAILABLE,
 	EV_SCAN = 0x3001, EV_VDEV_START = 0x5001, EV_VDEV_STOPPED,
@@ -51,7 +51,7 @@ enum {
 	T_VDEV_DELETE, T_VDEV_START, T_VDEV_UP = 0x5c, T_VDEV_STOP,
 	T_VDEV_DOWN, T_VDEV_PARAM, T_VDEV_KEY, T_PEER_CREATE, T_PEER_DELETE,
 	T_PEER_FLUSH, T_PEER_PARAM, T_PEER_ASSOC, T_VHT_RATES, T_STA_PS = 0x6c,
-	T_VDEV_WMM = 0xc7, T_MGMT_TX = 0x1a6,
+	T_HANG = 0x98, T_VDEV_WMM = 0xc7, T_MGMT_TX = 0x1a6,
 	T_MGMT_TX_DONE = 0x1a7,
 };
 
@@ -88,7 +88,7 @@ send(struct wcn *sc)
 {
 	int error = wcn_htc_send(sc, EP_WMI, C.b, C.n * 4);
 
-	if (error)
+	if (error && !sc->dead)
 		printf("wcn: command %#x: error %d\n", C.b[0], error);
 	return error;
 }
@@ -688,10 +688,17 @@ wcn_htt_input(struct wcn *sc, const uint8_t *p, size_t len)
 	}
 }
 
+/* let the firmware crash, to see that we get over it */
+int
+wcn_wmi_hang(struct wcn *sc)
+{
+	return SIMPLE(sc, CMD_HANG, T_HANG, 1 /* assertion */, 0 /* ms */);
+}
+
 static int
 dma(struct wcn_mem *m, size_t len)
 {
-	return (m->va = wcn_dma_alloc(len, &m->pa)) == NULL ? ENOMEM : 0;
+	return m->va == NULL && (m->va = wcn_dma_alloc(len, &m->pa)) == NULL ? ENOMEM : 0;
 }
 
 #define NDESC	1056		/* frames the firmware may think we send */
@@ -704,19 +711,27 @@ htt_start(struct wcn *sc)
 	uint32_t *p;
 	int error, order = 0;
 
+	/* a second start uses the memory of the first */
 	if (dma(&sc->txhdr, WCN_NTX * TXHDR_SIZE) ||
 	    dma(&sc->txext, NDESC * TXEXT_SIZE) ||
 	    dma(&sc->txbuf, WCN_NTX * WCN_TX_BUF) ||
-	    dma(&sc->mgtbuf, WCN_NMGT * WCN_TX_BUF) ||
-	    (sc->rx_ring = wcn_dma_alloc(WCN_NRX * 8, &sc->rx_ring_pa)) ==
-	    NULL ||
-	    (p = wcn_dma_alloc(PAGE_SIZE, &sc->rx_alloc_pa)) == NULL)
+	    dma(&sc->mgtbuf, WCN_NMGT * WCN_TX_BUF))
 		return ENOMEM;
-	sc->rx_alloc = p;
+	if (sc->rx_ring == NULL &&
+	    (sc->rx_ring = wcn_dma_alloc(WCN_NRX * 8, &sc->rx_ring_pa)) == NULL)
+		return ENOMEM;
+	if (sc->rx_alloc == NULL) {
+		if ((p = wcn_dma_alloc(PAGE_SIZE, &sc->rx_alloc_pa)) == NULL)
+			return ENOMEM;
+		sc->rx_alloc = p;
+	}
 	while ((PAGE_SIZE << order) < WCN_NRX / 2 * WCN_RX_BUF)
 		order++;
-	if ((sc->rx_pa = uvm_pages_alloc(order, UVM_ZERO)) == 0)
+	if (sc->rx_pa == 0 &&
+	    (sc->rx_pa = uvm_pages_alloc(order, UVM_ZERO)) == 0)
 		return ENOMEM;
+	sc->rx_wr = 0;
+	sc->tx_nfree = 0;
 	for (int i = 0; i < WCN_NTX; i++)
 		sc->tx_free[sc->tx_nfree++] = (uint16_t)i;
 
@@ -792,10 +807,15 @@ wmi_init(struct wcn *sc)
 		size = (size_t)units * roundup(r[1], 4);
 		if (size == 0)
 			continue;
-		if (size > 16 << 20 || wcn_dma_alloc(size, &pa) == NULL) {
+		/* the same firmware wants the same again */
+		pa = sc->fwmem[n].pa;
+		if (size > 16 << 20 || (sc->fwmem[n].size < size &&
+		    wcn_dma_alloc(size, &pa) == NULL)) {
 			printf("wcn: no %zu bytes for the firmware\n", size);
 			return ENOMEM;
 		}
+		sc->fwmem[n].pa = pa;
+		sc->fwmem[n].size = MAX(size, sc->fwmem[n].size);
 		chunk[n][0] = r[0];
 		chunk[n][1] = (uint32_t)pa;
 		chunk[n][2] = size;

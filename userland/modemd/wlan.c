@@ -325,7 +325,7 @@ start_driver(void)
 	return ok ? 0 : -1;
 }
 
-void
+int
 wlan_run(void)
 {
 	switch (state) {
@@ -348,4 +348,5 @@ wlan_run(void)
 	default:
 		break;
 	}
+	return state == S_READY ? 1 : state == S_FAILED ? -1 : 0;
 }

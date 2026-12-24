@@ -5,7 +5,12 @@
  * Feeds the firmware to /dev/mpss, then speaks QRTR over /dev/qrtr: packets
  * between numbered ports of numbered nodes (we are 1, the modem is 0).
  * Services announce themselves with a number; the messages to them are QMI.
+ *
+ * When the modem crashes, or at SIGHUP, it starts all over: that takes some
+ * ten seconds, and wcn0 keeps its settings meanwhile.
  */
+#include <sys/ioctl.h>
+#include <sys/mpssio.h>
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -24,8 +29,15 @@ enum { T_DATA = 1, T_HELLO, T_BYE, T_NEW_SERVER, T_DEL_SERVER, T_DEL_CLIENT,
 
 const char *fwdir = "/etc/firmware/wlan", *statedir = "/var/db/modem";
 int verbose;
-static int qfd;
+static int qfd = -1;
 static int64_t t0;
+static char **args;
+static volatile sig_atomic_t hup;
+static int hello;		/* the modem has said it */
+
+#define MAXTRIES	5	/* in a row; then wifiwatch(8) reboots */
+#define HELLO_TIMEOUT	15000	/* ms to its first message, sent at once */
+#define WLAN_TIMEOUT	60000	/* ms from the start to a working Wi-Fi */
 
 static const struct { uint32_t service, instance, port; } ours[] = {
 	{ 14, 1, PORT_RMTFS },		/* version 1 */
@@ -161,6 +173,7 @@ input(const uint8_t *b, size_t n)
 			return;
 		if (type == T_HELLO) {
 			mlog("the modem says hello (node %u)", who.node);
+			hello = 1;
 			control(who.node, T_HELLO, 0, 0, 0, 0);
 			announce(who.node);
 		} else if (type == T_NEW_SERVER && size >= 20) {
@@ -200,6 +213,57 @@ input(const uint8_t *b, size_t n)
 		wlfw_input(p, size);
 }
 
+static void
+onhup(int sig)
+{
+	(void)sig;
+	hup = 1;
+}
+
+/* as a new program, so that nothing of the last run is left */
+static void
+start_over(const char *why)
+{
+	const char *s = getenv("MODEMD_TRIES");
+	int n = s != NULL && now_ms() - t0 < 600000 ? atoi(s) : 0;
+	char b[16];
+
+	mlog("%s", why);
+	if (n >= MAXTRIES)
+		errx(1, "%d times in a row, giving up", n);
+	snprintf(b, sizeof(b), "%d", n + 1);
+	setenv("MODEMD_TRIES", b, 1);
+	sleep(1 + 5 * (unsigned)n);
+	closefrom(3);
+	execvp(args[0], args);
+	err(1, "%s", args[0]);
+}
+
+/*
+ * Stop the modem.  The kernel waits for it, and it may want to write its
+ * files before, so go on serving it; reading from it fails in the end.
+ */
+static void
+stop_modem(const char *why)
+{
+	static int64_t since;
+	int m;
+
+	if (since != 0) {
+		if (now_ms() - since > 20000)
+			errx(1, "the modem doesn't stop");
+		return;
+	}
+	since = now_ms();
+	mlog("%s: stopping the modem", why);
+	if (fork() == 0) {
+		if ((m = open("/dev/mpss", O_RDONLY)) < 0 ||
+		    ioctl(m, MPSSIOCSTOP) < 0)
+			warn("/dev/mpss");
+		_exit(0);
+	}
+}
+
 void
 pump(int ms)
 {
@@ -211,9 +275,11 @@ pump(int ms)
 		return;
 	if ((n = read(qfd, b, sizeof(b))) > 0)
 		input(b, (size_t)n);
+	else if (n < 0 && errno == EIO)
+		start_over("the modem is gone");
 }
 
-/* start the modem, unless it runs already */
+/* start the modem */
 static void
 boot(void)
 {
@@ -225,29 +291,44 @@ boot(void)
 	if ((m = open("/dev/mpss", O_RDONLY)) < 0)
 		err(1, "/dev/mpss");
 	read(m, state, sizeof(state) - 1);
+	if (strncmp(state, "running", 7) == 0) {
+		/*
+		 * Its modemd is gone.  It says hello only once and asks us
+		 * for nothing without that, so it has to start again, unless
+		 * there is a modemd after all.
+		 */
+		if ((f = open("/dev/qrtr", O_RDWR)) < 0)
+			err(1, "/dev/qrtr");
+		close(f);
+		if (ioctl(m, MPSSIOCSTOP) < 0)
+			err(1, "/dev/mpss");
+	}
 	close(m);
-	if (strncmp(state, "running", 7) == 0)
-		return;
-	if (strncmp(state, "stopped", 7) != 0)
-		errx(1, "the modem has %s; only a reboot helps", state);
+	state[strcspn(state, "\n")] = 0;
+	if (strcmp(state, "stopped") != 0)
+		mlog("the modem was %s", state);
 	snprintf(p, sizeof(p), "%s/modem.mbn", fwdir);
 	if ((f = open(p, O_RDONLY)) < 0)
 		err(1, "%s", p);
+	/* this stops one that has crashed */
 	if ((m = open("/dev/mpss", O_WRONLY)) < 0)
 		err(1, "/dev/mpss");
 	while ((n = read(f, b, sizeof(b))) > 0)
 		if (write(m, b, (size_t)n) != n)
 			err(1, "/dev/mpss");
 	close(f);
-	if (close(m) < 0)
-		err(1, "starting the modem");
+	if (close(m) < 0) {
+		warn("starting the modem");
+		start_over("it didn't start");
+	}
 }
 
 int
 main(int argc, char **argv)
 {
-	int c;
+	int c, up = 0;
 
+	args = argv;
 	while ((c = getopt(argc, argv, "f:s:v")) != -1)
 		switch (c) {
 		case 'f': fwdir = optarg; break;
@@ -259,18 +340,32 @@ main(int argc, char **argv)
 			return 1;
 		}
 	signal(SIGPIPE, SIG_IGN);
+	signal(SIGCHLD, SIG_IGN);
+	signal(SIGHUP, onhup);
 	setvbuf(stderr, NULL, _IOLBF, 0);
 	t0 = now_ms();
 	/* before the modem starts: its memory must be there when it asks */
 	if (services_init() < 0)
 		err(1, "%s, /dev/rmtfs", statedir);
 	boot();
+#ifdef TEST_LATE
+	sleep(TEST_LATE);
+#endif
 	if ((qfd = open("/dev/qrtr", O_RDWR)) < 0)
 		err(1, "/dev/qrtr");
 	mlog("the modem runs");
 	control(0xffffffff, T_HELLO, 0, 0, 0, 0);
 	for (;;) {
 		pump(1000);
-		wlan_run();
+		if (hup)
+			stop_modem("SIGHUP");
+		else if (!hello && now_ms() - t0 > HELLO_TIMEOUT)
+			stop_modem("the modem says nothing");
+		else if ((c = wlan_run()) < 0)
+			stop_modem("the Wi-Fi firmware doesn't start");
+		else if (c > 0)
+			up = 1;
+		else if (!up && now_ms() - t0 > WLAN_TIMEOUT)
+			stop_modem("no Wi-Fi firmware after a minute");
 	}
 }

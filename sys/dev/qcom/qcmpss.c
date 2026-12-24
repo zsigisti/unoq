@@ -16,6 +16,7 @@
 #include <sys/conf.h>
 #include <sys/device.h>
 #include <sys/fcntl.h>
+#include <sys/mpssio.h>
 #include <sys/poll.h>
 #include <sys/proc.h>
 #include <sys/rwlock.h>
@@ -30,8 +31,14 @@
 #include "wlan.h"
 #if NWLAN > 0
 int	wcn_start(const uint8_t *);
+void	wcn_stop(int);
+int	wcn_crash(void);
+int	wcn_stuck(void);
 #else
 #define wcn_start(m)	ENXIO
+#define wcn_stop(w)	((void)(w))
+#define wcn_crash()	ENXIO
+#define wcn_stuck()	0
 #endif
 
 #define PAS_MODEM		4
@@ -55,6 +62,8 @@ int	wcn_start(const uint8_t *);
 #define S_READY			(1 << 1)
 #define S_HANDOVER		(1 << 2)
 #define S_STOP_ACK		(1 << 3)
+
+#define M_STOP			(1 << 0)	/* in our "master-kernel" */
 
 #define RPM_RES_RWCX		0x78637772	/* "rwcx", the core supply */
 #define RPM_KEY_VLVL		0x6c766c76	/* "vlvl" */
@@ -115,8 +124,11 @@ static struct {
 	uint32_t	seen;		/* last "slave-kernel" word */
 	uint32_t	names;		/* entries already reported */
 	int		crashed;
+	u_int		looks;		/* since it was started */
 } mp;
 static struct rwlock mpss_lock = RWLOCK_INITIALIZER("mpss");
+/* what smp2p_look() works on, against starting over */
+static struct rwlock look_lock = RWLOCK_INITIALIZER("mpsslook");
 
 /* must be in one piece, for TrustZone */
 static uint8_t metadata[32768] __attribute__((aligned(PAGE_SIZE)));
@@ -300,6 +312,8 @@ smp2p_init(void)
 	static const char *const names[] = { "master-kernel", "ipa" };
 	volatile struct smp2p *o;
 
+	if (mp.out != NULL)		/* it finds ours as it was */
+		return 0;
 	if ((o = smem_alloc(SMP2P_TO_MODEM, sizeof(*o))) == NULL)
 		return ENOMEM;
 	o->version_features = 0;	/* until all of it is there */
@@ -418,12 +432,74 @@ smem_list(void)
 static void
 mpss_watch(void *arg)
 {
-	for (int n = 0;; n++) {
-		smp2p_look();
+	int crashed;
+
+	for (;;) {
+		rw_enter_write(&look_lock);
+		crashed = mp.crashed;
+		if (mp.started)
+			smp2p_look();
+		crashed = mp.crashed && !crashed;
+		rw_exit_write(&look_lock);
+		if (crashed) {
+			/* modemd(8) hears of it and starts everything again */
+			wcn_stop(0);
+			glink_stop();
+		}
 		/* closely while it starts, then now and then */
-		tsleep_nsec(&mp, 0, "mpss", n < 1000 ? 10000000ULL :
+		tsleep_nsec(&mp, 0, "mpss", mp.looks++ < 1000 ? 10000000ULL :
 		    500000000ULL);
 	}
+}
+
+/*
+ * The processor off, so that it can be started again: TrustZone stops it and
+ * gives its memory back to us.  The RPM must hear of it, or the whole chip
+ * stands still when the modem starts again.  mpss_lock held.
+ */
+static int
+mpss_stop(void)
+{
+	volatile char *why;
+	uint64_t res[3];
+	int64_t r;
+
+	wcn_stop(1);			/* off its registers and rings */
+	if (!mp.crashed) {
+		/* ask first: it may be writing its settings */
+		mp.out->e[0].value |= M_STOP;
+		__asm volatile("dsb sy" ::: "memory");
+		mmio_write32(mp.ipc, 1U << IPC_SMP2P_MODEM);
+		mp.looks = 0;
+		wakeup(&mp);
+		for (int i = 0; i < 100 && !(mp.seen & (S_STOP_ACK | S_FATAL));
+		    i++)
+			tsleep_nsec(&mp.seen, 0, "mpssdown", 50000000ULL);
+		if (!(mp.seen & S_STOP_ACK))
+			printf("mpss: the modem doesn't stop by itself\n");
+	}
+	glink_stop();
+	rw_enter_write(&look_lock);
+	r = qcscm_pil(PIL_SHUTDOWN, 1, PAS_MODEM, 0, 0, res);
+	printf("mpss: stop: %lld, %llu\n", (long long)r,
+	    (unsigned long long)res[0]);
+	if (r == 0 && res[0] == 0) {
+		qcrpm_gone("mpss");
+		/* what the last run has left, or it would count for the next */
+		for (int i = 0; mp.in != NULL && i < 16; i++)
+			mp.in->e[i].value = 0;
+		why = mp.global ? smem_get(mp.global, SMEM_CRASH_REASON,
+		    NULL) : NULL;
+		if (why != NULL)
+			*why = 0;
+		mp.out->e[0].value &= ~(uint32_t)M_STOP;
+		__asm volatile("dsb sy" ::: "memory");
+		mp.in = NULL;
+		mp.seen = mp.names = 0;
+		mp.started = mp.crashed = 0;
+	}
+	rw_exit_write(&look_lock);
+	return mp.started ? EIO : 0;
 }
 
 /* --- start --- */
@@ -438,6 +514,7 @@ mpss_boot(void)
 	uint64_t end = 0, res[3];
 	paddr_t mpa;
 	int64_t r;
+	static int watched;
 
 	if (mp.got < sizeof(eh))
 		return EINVAL;
@@ -545,9 +622,12 @@ mpss_boot(void)
 	    (unsigned long long)res[0]);
 	if (r != 0 || res[0] != 0)
 		return EIO;
-	mp.started = 1;
 	mp.t0 = nsecuptime();
-	kthread_create(mpss_watch, NULL, "mpss");
+	mp.looks = 0;
+	mp.started = 1;
+	if (!watched++)
+		kthread_create(mpss_watch, NULL, "mpss");
+	wakeup(&mp);
 	/* "ready" takes a second or so */
 	for (int i = 0; i < 100 && !(mp.seen & (S_READY | S_FATAL)); i++)
 		tsleep_nsec(&mp.seen, 0, "mpssup", 100000000ULL);
@@ -609,8 +689,9 @@ mpssopen(dev_t dev, int flag, struct proc *p)
 	error = mpss_setup();
 	if (error || !(flag & FWRITE))
 		;
-	else if (mp.started || mp.open)
-		error = EBUSY;
+	else if (mp.open || (mp.started && !mp.crashed) ||
+	    (mp.started && (error = mpss_stop()) != 0))
+		error = error ? error : EBUSY;
 	else {
 		mp.open = 1;
 		mp.got = 0;
@@ -634,6 +715,8 @@ mpssclose(dev_t dev, int flag, struct proc *p)
 		error = mpss_boot();
 		if (error)
 			printf("mpss: not started (error %d)\n", error);
+		if (error && mp.started)
+			mpss_stop();	/* so that it can be tried again */
 	}
 	mp.open = 0;
 	rw_exit_write(&mpss_lock);
@@ -688,12 +771,33 @@ mpssread(dev_t dev, struct uio *uio, int ioflag)
 		return minor(dev) == 1 ? qrtr_read(uio, ioflag) :
 		    rmtfs_rw(uio);
 	n = snprintf(b, sizeof(b), "%s\n", mp.crashed ? "crashed" :
-	    mp.seen & S_READY ? "running" : mp.started ? "starting" :
+	    mp.seen & S_READY ? wcn_stuck() ? "running, Wi-Fi stuck" :
+	    "running" : mp.started ? "starting" :
 	    "stopped");
 
 	if (uio->uio_offset >= n)
 		return 0;
 	return uiomove(b + uio->uio_offset, n - uio->uio_offset, uio);
+}
+
+static int
+mpssioctl(dev_t dev, u_long cmd, void *data, int flag, struct proc *p)
+{
+	int error = 0;
+
+	if (minor(dev) != 0)
+		return ENOTTY;
+	switch (cmd) {
+	case MPSSIOCSTOP:
+		rw_enter_write(&mpss_lock);
+		if (mp.started)
+			error = mpss_stop();
+		rw_exit_write(&mpss_lock);
+		return error;
+	case MPSSIOCCRASH:
+		return wcn_crash();
+	}
+	return ENOTTY;
 }
 
 static int
@@ -705,7 +809,7 @@ mpsspoll(dev_t dev, int events, struct proc *p)
 }
 
 static const struct cdevsw mpss_cdevsw = {
-	"mpss", mpssopen, mpssclose, mpssread, mpsswrite, NULL, mpsspoll,
+	"mpss", mpssopen, mpssclose, mpssread, mpsswrite, mpssioctl, mpsspoll,
 	NULL, NULL
 };
 

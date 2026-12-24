@@ -54,5 +54,5 @@ void	 session_input(uint32_t port, struct from, const uint8_t *, size_t);
 /* wlan.c: what we want from it */
 void	 wlfw_server(struct from);
 void	 wlfw_input(const uint8_t *, size_t);
-void	 wlan_run(void);
+int	 wlan_run(void);	/* 1: it works, -1: it will not */
 #endif

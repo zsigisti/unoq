@@ -11,6 +11,7 @@ void	mpss_doorbell(int bit);
 /* qcglink.c */
 int	glink_prepare(void);
 void	glink_start(void);
+void	glink_stop(void);
 int	qrtr_open(void);
 void	qrtr_close(void);
 int	qrtr_read(struct uio *, int ioflag);
