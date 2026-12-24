@@ -24,14 +24,14 @@
 static uint8_t *ref;
 static const char *dev, *dir;
 static volatile int stop;
-static int bad;
+static int bad, changed;
 static long reads, syncs;
 
 static void *
 reader(void *arg)
 {
 	uint32_t x = (uint32_t)(uintptr_t)arg * 7919 + 1;
-	uint8_t *b = malloc(1 << 17);
+	uint8_t *b = malloc(1 << 17), *again = malloc(1 << 17);
 	int fd = open(dev, O_RDONLY);
 
 	if (fd < 0)
@@ -43,8 +43,14 @@ reader(void *arg)
 
 		if (pread(fd, b, len, at) != (ssize_t)len ||
 		    memcmp(b, ref + at, len) != 0) {
-			printf("FAIL %zu bytes at %lld\n", len, (long long)at);
-			__atomic_add_fetch(&bad, 1, __ATOMIC_RELAXED);
+			/* the same once more: the disk changed, the read was right */
+			int same = pread(fd, again, len, at) == (ssize_t)len &&
+			    memcmp(b, again, len) == 0;
+
+			printf("%s %zu bytes at %lld\n", same ?
+			    "CHANGED on the disk:" : "FAIL", len, (long long)at);
+			__atomic_add_fetch(same ? &changed : &bad, 1,
+			    __ATOMIC_RELAXED);
 		}
 		__atomic_add_fetch(&reads, 1, __ATOMIC_RELAXED);
 	}
@@ -103,7 +109,7 @@ main(int argc, char **argv)
 	stop = 1;
 	for (int i = 0; i < n; i++)
 		pthread_join(t[i], NULL);
-	printf("parreadtest: %ld reads/s by %d threads, %ld fsyncs, %d failed\n",
-	    reads / secs, nr, syncs, bad);
-	return bad != 0;
+	printf("parreadtest: %ld reads/s by %d threads, %ld fsyncs, "
+	    "%d changed, %d failed\n", reads / secs, nr, syncs, changed, bad);
+	return bad != 0 || changed != 0;
 }
