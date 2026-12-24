@@ -79,6 +79,7 @@ struct vmspace {
 	size_t		 vm_rss;
 	u_int		 vm_gen;	/* bumped by map changes */
 	struct vm_map_entry *vm_hint;	/* last uvm_lookup hit; NULL after changes */
+	u_int		 vm_nbig;	/* big mappings placed so far */
 	void		*vm_shm;	/* wave1-ipc: SysV shm attachments */
 };
 

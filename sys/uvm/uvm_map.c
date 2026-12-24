@@ -580,6 +580,15 @@ uvm_map_locked(struct vmspace *vm, vaddr_t *vap, size_t len, int prot, int flags
 		    !(flags & nomerge) &&
 		    (va = find_space(vm, 0, len + L2_SIZE)) != 0)
 			va = (va + L2_OFFSET) & ~(vaddr_t)L2_OFFSET;
+		/*
+		 * Every other one starts a page later (find_space() left room
+		 * for it).  Arrays used side by side would otherwise keep
+		 * hitting the same DRAM bank, which address bit 12 helps to
+		 * choose here: 10 % of STREAM add and triad.  Not for small
+		 * ones, which would lose too much of their 2 MiB pages.
+		 */
+		if (va != 0 && len >= 8 * L2_SIZE && (vm->vm_nbig++ & 1))
+			va += PAGE_SIZE;
 		if (va == 0)
 			va = find_space(vm, *vap, len);
 		if (va == 0)
