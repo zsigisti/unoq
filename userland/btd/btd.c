@@ -106,6 +106,7 @@ main(int argc, char **argv)
 	if (qca_start(fw, fast) < 0 || hci_init() < 0)
 		return again();
 	br_init();
+	snd_init();
 	unsetenv("BTD_TRY");
 	if (ctl_init(sock) < 0)
 		err(1, "%s", sock);

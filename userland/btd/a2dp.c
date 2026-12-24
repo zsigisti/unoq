@@ -40,6 +40,7 @@ static size_t rget, rlen;
 static int playing, ending;
 
 static void tick(void *);
+static void snd_sync(void);
 static void av_ask(struct av *, uint8_t, const uint8_t *, size_t);
 
 static struct av *
@@ -67,6 +68,26 @@ av_start(struct av *a)
 		return;
 	a->st = A_STARTING;
 	av_ask(a, START, &b, 1);
+	snd_sync();
+}
+
+/* tell /dev/audio0 whether it has a speaker, and whether to call us */
+static void
+snd_sync(void)
+{
+	struct av *a = av_now();
+
+	snd_state(a != NULL, a != NULL && a->st == A_OPEN && !a->waiting);
+}
+
+/* it has sound and the speaker rests */
+void
+snd_wanted(void)
+{
+	struct av *a = av_now();
+
+	if (a != NULL)
+		av_start(a);
 }
 
 int
@@ -136,6 +157,9 @@ take(int16_t *pcm)
 	size_t n = 4 * SBC_SAMPLES;
 	uint8_t *o = (uint8_t *)pcm;
 
+	/* btctl play goes first: /dev/audio0 waits until it is done */
+	if (!playing && snd_read(pcm, n))
+		return 1;
 	if (!playing || (rlen < n && !ending) || rlen == 0) {
 		memset(pcm, 0, n);
 		return 0;
@@ -313,6 +337,7 @@ av_down(struct link *l)
 	timer_del(silent, a);
 	l->av = NULL;
 	free(a);
+	snd_sync();
 }
 
 /* the speaker opens a channel: first the one for signals, then the sound */
@@ -350,6 +375,7 @@ av_opened(struct chan *c)
 	ctl_event("sound ready");
 	if (playing)
 		av_start(a);
+	snd_sync();
 }
 
 void
@@ -369,6 +395,7 @@ av_closed(struct chan *c)
 	a->waiting = 0;
 	timer_del(tick, a);
 	timer_del(silent, a);
+	snd_sync();
 	br_close(c->link);		/* start over with a new link */
 }
 
@@ -424,6 +451,8 @@ answer(struct av *a, uint8_t what, int ok, const uint8_t *p, size_t n)
 		} else if (what == START) {
 			a->st = A_OPEN;
 			play_stop("the speaker refused to play");
+			snd_state(0, 0);	/* or it would ask again */
+			snd_sync();
 		} else
 			br_close(a->link);
 		return;
@@ -466,6 +495,7 @@ answer(struct av *a, uint8_t what, int ok, const uint8_t *p, size_t n)
 		a->st = A_OPEN;
 		if (playing)		/* someone came in the meantime */
 			av_start(a);
+		snd_sync();
 		break;
 	}
 }
@@ -569,6 +599,8 @@ request(struct av *a, const uint8_t *q, size_t n)
 	else if (what == SUSPEND) {
 		a->st = A_OPEN;
 		play_stop("the speaker paused");
+		snd_state(0, 0);
+		snd_sync();
 	} else if (what == CLOSE || what == ABORT)
 		br_close(a->link);
 }

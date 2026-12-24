@@ -79,6 +79,12 @@ void	 play_write(const uint8_t *, size_t);
 void	 play_end(void);		/* no more; ctl_play_done() follows */
 void	 play_abort(void);
 
+/* snd.c: the sound of /dev/audio0 */
+void	 snd_init(void);
+void	 snd_state(int ready, int ask);	/* a speaker is there; it rests */
+int	 snd_read(void *, size_t);	/* 1: got n bytes, 0: silence */
+void	 snd_wanted(void);		/* a2dp.c: sound came */
+
 /* ctl.c */
 void	 ctl_br_seen(const bdaddr_t *, const uint8_t *, const char *, int);
 void	 ctl_br_paired(const char *);	/* NULL: worked */

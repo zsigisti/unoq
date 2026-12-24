@@ -45,6 +45,12 @@ void ctl_play_room(void)
   play_write(b, n); src_left -= n; if (src_left == 0 && n) play_end(); }
 void ctl_event(const char *f, ...) { (void)f; }
 int spk_save(void) { saved++; return 0; }
+/* /dev/audio0: sndleft bytes of 7s to play */
+static int sndready, sndask, sndleft;
+void snd_state(int r, int a)
+{ sndready = r; sndask = a; if (!r) sndleft = 0; }
+int snd_read(void *b, size_t n)
+{ if (sndleft <= 0) return 0; memset(b, 7, n); sndleft -= (int)n; return 1; }
 int hci_cmd(uint16_t op, const void *p, size_t n, uint8_t *r, size_t *rn)
 { (void)p; (void)n; if (op == HCI_OP(4, 5)) { memcpy(r, "\0\4\0\10\0\10\0", 7); *rn = 7; } return 0; }
 
@@ -172,11 +178,16 @@ int main(void)
 	OK(sp.frames * 128 >= 44100 && sp.seqbad == 0);
 	run(5000); OK(sp.suspended == 1 && av_ready(links) == 1);
 	unsigned f = sp.frames; OK(f * 128 < 44100 * 6); run(20000); OK(sp.frames == f);
+	/* /dev/audio0: wakes the speaker, plays, lets it rest; btctl play goes first */
+	OK(sndready && sndask); f = sp.started; sp.frames = 0; sndleft = 4 * 44100; snd_wanted(); OK(!sndask); run(1300);
+	OK(sndleft <= 0 && sp.started == (int)f + 1 && sp.frames * 128 >= 44100); run(5000); OK(av_ready(links) == 1 && sndready && sndask);
+	sndleft = 4 * 44100 * 5; snd_wanted(); run(500); { int l = sndleft; src_left = 4 * 44100; ndone = 0; OK(play_begin() == 0); run(900);
+	  OK(ndone == 0 && sndleft == l); run(400); OK(ndone == 1); run(200); OK(sndleft < l); } sndleft = 0; run(5000); OK(av_ready(links) == 1);
 	/* rate over a longer time: 20 s of sound take 20 s */
 	src_left = 4 * 44100 * 20; ndone = 0; sp.frames = 0; play_begin(); run(19000); OK(ndone == 0); run(1200); OK(ndone == 1);
 	/* the speaker goes in the middle, and comes back when it can */
 	src_left = 4 * 44100 * 9; ndone = 0; play_begin(); run(500); sp.absent = 1; cid_sig = cid_media = 0;
-	EV(5, 0, 7, 0, 8); run(100); OK(ndone == 1 && doneerr && !links && play_begin() < 0); run(60000); OK(!links);
+	EV(5, 0, 7, 0, 8); run(100); OK(ndone == 1 && doneerr && !links && !sndready && play_begin() < 0); run(60000); OK(!links);
 	sp.absent = 0; run(15000); OK(links && links->encrypted && av_ready(links) == 1);
 	/* it calls us and sets the stream up from its side */
 	sp.absent = 1; cid_sig = cid_media = 0; EV(5, 0, 7, 0, 8); run(5000); OK(!links); sp.silent = 1;

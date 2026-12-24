@@ -60,8 +60,14 @@ first within each section.
   `btctl play < file` (44.1 kHz, stereo, 16 bit, no header). A2DP with SBC;
   paired speakers are called every 15 s while away, or call us. Measured
   against a Linux PC as the speaker (tests/bt/sink.py): 10 s, 0 packets
-  lost, 65 dB. Limits: not yet tested with a bought speaker, no
-  /dev/audio0, no volume control, one speaker at a time, no PIN pairing,
+  lost, 65 dB; daily use with a Sony SRS-XB12. Programs play through
+  /dev/audio0 with OpenBSD's audio(4) interface (sys/dev/audio.c): each open
+  is a stream, up to 16 are mixed, always 44.1 kHz stereo 16 bit. `play
+  file.wav` converts what is different, `volume 0-100` (or mute, +N, -N) is
+  kept in /var/db/volume. The sound goes to btd through /dev/audiosink; when
+  no speaker is there an open fails with ENXIO at once. `btctl play` goes
+  first and ignores the volume: it is what alarms use. Limits: about 0.2 s
+  behind, playing only, one speaker at a time, no PIN pairing,
   and a speaker must send its name in the inquiry answer (or pair by
   address). Searching: LE scanning all the time starves the search for
   classic devices, so it gets 30 of every 100 ms.

@@ -256,6 +256,14 @@ extra_forktest() {
 extra_parreadtest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/parreadtest tests/disk/parreadtest.c -lpthread
 }
+# sound: play and volume are one program (/dev/audio0)
+extra_play() {
+	tools/xcc -O2 -Wall -Wextra -o $R/usr/bin/play userland/play/play.c -lm &&
+	ln -sf play $R/usr/bin/volume
+}
+extra_audiotest() {
+	tools/xcc -O2 -Wall -Wextra -o $R/usr/bin/audiotest tests/audio/audiotest.c -lpthread
+}
 extra_fsynctest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/fsynctest tests/fs/fsynctest.c
 }

@@ -64,6 +64,7 @@ const struct bdevsw *bdevsw_lookup(dev_t);
 #define CDEV_PF		9	/* /dev/pf: pf(4) control, cloning (KOPTIONS pf) */
 #define CDEV_MPSS	11	/* /dev/mpss: the modem processor (qcmpss.c) */
 /* wave1-ipc: pseudo-terminals (OpenBSD names, our own majors) */
+#define CDEV_AUDIO	12	/* /dev/audio0, audioctl0, audiosink: cloning (audio.c) */
 #define CDEV_PTS	13	/* /dev/ttyXX: pty slaves */
 #define CDEV_PTC	14	/* /dev/ptyXX: pty masters */
 #define CDEV_PTM	15	/* /dev/ptm: PTMGET */

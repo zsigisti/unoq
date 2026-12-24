@@ -368,6 +368,10 @@ main(void)
 		gpio_mknodes();
 	}
 	{
+		extern void audio_mknodes(void);
+		audio_mknodes();
+	}
+	{
 		extern void qcmpss_mknodes(void);
 		qcmpss_mknodes();
 	}
