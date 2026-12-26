@@ -53,7 +53,7 @@ extern const struct bdevsw *bdevsw[NBDEV];
 void	bdev_register(int major, const struct bdevsw *);
 const struct bdevsw *bdevsw_lookup(dev_t);
 
-#define NCDEV		16
+#define NCDEV		17
 #define CDEV_CONS	0	/* /dev/console, /dev/ttyS0 */
 #define CDEV_CTTY	1	/* /dev/tty */
 #define CDEV_MEM	2	/* minor 2 null, 12 zero */
@@ -71,6 +71,7 @@ const struct bdevsw *bdevsw_lookup(dev_t);
 #define CDEV_PTC	14	/* /dev/ptyXX: pty masters */
 #define CDEV_PTM	15	/* /dev/ptm: PTMGET */
 #define CDEV_VCONS	10	/* /dev/ttyV<n>: virtio console port 0 */
+#define CDEV_FD		16	/* /dev/fd/<n>, stdin, stdout, stderr: fd(4) */
 
 extern const struct cdevsw *cdevsw[NCDEV];
 void	cdev_register(int major, const struct cdevsw *);

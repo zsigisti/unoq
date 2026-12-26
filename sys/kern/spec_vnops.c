@@ -588,6 +588,11 @@ static const struct cdevsw rnd_sw = {
 	"random", NULL, NULL, rnd_read, rnd_write, NULL, NULL, NULL, NULL
 };
 
+/* /dev/fd/<n>: the open succeeds here, open(2) makes a dup of it (do_open) */
+static const struct cdevsw fd_sw = {
+	"fd", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+};
+
 void
 cdev_init(void)
 {
@@ -598,4 +603,5 @@ cdev_init(void)
 	cdev_register(CDEV_CTTY, &ctty_sw);
 	cdev_register(CDEV_MEM, &mem_sw);
 	cdev_register(CDEV_RANDOM, &rnd_sw);
+	cdev_register(CDEV_FD, &fd_sw);
 }

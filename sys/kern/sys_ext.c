@@ -151,7 +151,7 @@ sys_mquery(SYSARGS)
 	pos -= pageoff;
 	len += pageoff;
 	addr -= (flags & MAP_FIXED) ? pageoff : (addr & PAGE_MASK);
-	if ((prot & PROT_WRITE) && (prot & PROT_EXEC))
+	if (uvm_wxbad(p, prot))
 		return ENOTSUP;
 	if (len > VM_MAXUSER_ADDRESS)
 		return ENOMEM;

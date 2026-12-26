@@ -56,7 +56,7 @@ fork1(struct proc *p1, int flags, pid_t *pidp)
 	pr2 = process_alloc();
 
 	pr2->ps_flags = pr1->ps_flags & (PS_CONTROLT | PS_SUGID | PS_LINUX |
-	    PS_PLEDGE | PS_EXECPLEDGE);
+	    PS_PLEDGE | PS_EXECPLEDGE | PS_WXNEEDED);
 	pr2->ps_pledge = pr1->ps_pledge;
 	pr2->ps_execpledge = pr1->ps_execpledge;
 	unveil_copy(pr1, pr2);

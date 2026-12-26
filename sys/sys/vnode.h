@@ -135,6 +135,7 @@ struct vnode {
 	void		*v_fifoinfo;	/* wave1-ipc: VFIFO buffer while open */
 	struct socket	*v_socket;	/* wave1-net: bound AF_UNIX socket */
 	struct klist	 v_klist;	/* kqueue: EVFILT_VNODE, FIFO filters */
+	struct uvn	*v_uvn;		/* pages mapped MAP_SHARED (uvm_vnode.c) */
 	struct posixlock_head v_advlocks;	/* fcntl(2) POSIX record locks */
 };
 /*
@@ -282,6 +283,8 @@ int	vopw_poll(struct vnode *, int, struct proc *);
 int	vopw_fsync(struct vnode *);
 int	vopw_bmap(struct vnode *, off_t, dev_t *, daddr_t *, size_t *);
 int	vopw_getpages(struct vnode *, off_t, int, paddr_t *);
+int	vopw_pagein(struct vnode *, off_t, int, paddr_t);	/* uvn_fill */
+int	vopw_flushpages(struct vnode *, off_t from, off_t to, char *buf);
 int	vfs_sync_mount(struct mount *);		/* mnt_sync, locked */
 int	vfs_trim_mount(struct mount *, struct fs_trim *); /* mnt_trim, locked */
 int	vfs_statfs_mount(struct mount *, void *);	/* mnt_statfs, locked */

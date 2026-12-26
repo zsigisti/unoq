@@ -185,6 +185,15 @@ tr_page(struct vmspace *vm, vaddr_t va, int write)
 
 	if (e == NULL || (e->e_flags & ME_GUARD))
 		return NULL;
+	/* a writable shared file: the page everybody has */
+	if (write && (e->e_flags & ME_SHFILE) && (e->e_prot & PROT_WRITE)) {
+		if (uvm_fault(vm, pva, 1, 0) != 0 ||
+		    (pte = pmap_pte(vm->vm_pmap, pva)) == NULL ||
+		    !(*pte & 1))
+			return NULL;
+		return (char *)PHYS_TO_DMAP(*pte & ATTR_ADDR_MASK) +
+		    (va - pva);
+	}
 	pte = pmap_pte(vm->vm_pmap, pva);
 	if (pte == NULL || !(*pte & 1)) {
 		/* bring it in as the target would on a read */

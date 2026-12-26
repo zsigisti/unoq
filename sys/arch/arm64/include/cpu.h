@@ -45,4 +45,5 @@ curcpu(void)
 void	ipi_handler(int, struct trapframe *);
 void	cpu_boot_secondaries(void);
 void	cpu_idle(void);
+uint64_t cpu_hwcap(void);
 #endif

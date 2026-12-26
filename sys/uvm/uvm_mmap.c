@@ -1,5 +1,6 @@
 /* mmap and friends. */
 #include <sys/systm.h>
+#include <sys/malloc.h>
 #include <sys/proc.h>
 #include <sys/pledge.h>
 #include <sys/file.h>
@@ -9,7 +10,18 @@
 #include <machine/cpu.h>
 #include <uvm/uvm_extern.h>
 
+/* far enough for a 512 GiB address space; page tables of files stay small */
+#define SHFILE_MAX	((off_t)1 << 42)
+
 #define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
+
+/* W^X, as on OpenBSD: only for programs marked as needing it */
+int
+uvm_wxbad(struct proc *p, int prot)
+{
+	return (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) &&
+	    !(p->p_p->ps_flags & PS_WXNEEDED);
+}
 
 int
 sys_mmap(SYSARGS)
@@ -37,8 +49,8 @@ sys_mmap(SYSARGS)
 	pos -= pageoff;
 	len += pageoff;
 	addr -= (flags & MAP_FIXED) ? pageoff : (addr & PAGE_MASK);
-	if ((prot & PROT_WRITE) && (prot & PROT_EXEC))
-		return ENOTSUP;		/* W^X, as on OpenBSD */
+	if (uvm_wxbad(p, prot))
+		return ENOTSUP;
 	if ((err = pledge_protexec(p, prot)) != 0)
 		return err;
 	if (len > VM_MAXUSER_ADDRESS)
@@ -70,10 +82,17 @@ sys_mmap(SYSARGS)
 		filesz = va.va_size > pos ? va.va_size - pos : 0;
 		if ((off_t)len < filesz)
 			filesz = len;
-		/*
-		 * MAP_SHARED of a file is a private snapshot: writes do not
-		 * reach the file.  Enough for the base system's readers.
-		 */
+		if (flags & MAP_SHARED) {
+			if (pos < 0 || pos > SHFILE_MAX - (off_t)len)
+				err = EOVERFLOW;
+			me |= ME_SHFILE;
+			if (!(fp->f_flag & FWRITE))
+				me |= ME_NOWRITE;
+		}
+		if (err) {
+			FRELE(fp, p);
+			return err;
+		}
 	}
 	if (flags & MAP_STACK)
 		me |= ME_STACK;
@@ -120,7 +139,7 @@ sys_mprotect(SYSARGS)
 
 	if (addr & PAGE_MASK)
 		return EINVAL;
-	if ((prot & PROT_WRITE) && (prot & PROT_EXEC))
+	if (uvm_wxbad(p, prot))
 		return ENOTSUP;
 	if ((err = pledge_protexec(p, prot)) != 0)
 		return err;
@@ -141,10 +160,51 @@ sys_minherit(SYSARGS)
 	return 0;
 }
 
+/* Changes made through shared file mappings reach the file, MS_SYNC: the disk. */
 int
 sys_msync(SYSARGS)
 {
-	return 0;
+	struct vmspace *vm = p->p_vmspace;
+	vaddr_t va = (vaddr_t)args[0], end;
+	size_t len = round_page((size_t)args[1]);
+	int flags = (int)args[2], err = 0;
+	char *buf;
+
+	if ((va & PAGE_MASK) || (flags & ~(MS_ASYNC | MS_SYNC | MS_INVALIDATE)) ||
+	    (flags & (MS_ASYNC | MS_SYNC)) == (MS_ASYNC | MS_SYNC) ||
+	    va + len < va || va + len > VM_MAXUSER_ADDRESS)
+		return EINVAL;
+	end = va + len;
+	buf = malloc(PAGE_SIZE, M_TEMP, M_WAITOK);
+	while (va < end && err == 0) {
+		struct vm_map_entry *e;
+		struct vnode *vp = NULL;
+		off_t from = 0, to = 0;
+
+		vm_lock_shared(vm);
+		if ((e = uvm_lookup(vm, va)) == NULL)
+			err = ENOMEM;
+		else {
+			vaddr_t next = MIN(end, e->e_end);
+
+			if (e->e_flags & ME_SHFILE) {
+				vp = e->e_vp;
+				vref(vp);
+				from = e->e_off + (off_t)(va - e->e_start);
+				to = from + (off_t)(next - va);
+			}
+			va = next;
+		}
+		vm_unlock(vm);
+		if (vp == NULL)
+			continue;
+		err = vopw_flushpages(vp, from, to, buf);
+		if (err == 0 && (flags & MS_SYNC) && VOP(vp, fsync))
+			err = VOP(vp, fsync)(vp);
+		vrele(vp);
+	}
+	free(buf, M_TEMP, PAGE_SIZE);
+	return err;
 }
 
 int

@@ -6,6 +6,8 @@
 #include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/vnode.h>
+#include <uvm/uvm_vnode.h>
+#include <sys/conf.h>
 #include <sys/uio.h>
 #include <sys/stat.h>
 #include <sys/fcntl.h>
@@ -96,6 +98,13 @@ do_open(struct proc *p, int dirfd, const char *upath, int oflags, mode_t mode,
 	fp->f_flag = fflags & FMASK;
 	fp->f_data = vp;
 	fp->f_ops = &vnops;
+	if (vp->v_type == VCHR && major(vp->v_rdev) == CDEV_FD) {
+		err = fd_dupopen(p, fd, minor(vp->v_rdev), fflags,
+		    (oflags & O_CLOEXEC) ? UF_EXCLOSE : 0);
+		closef(fp, p);
+		retval[0] = fd;
+		goto out;
+	}
 	fdplock(p->p_fd);
 	fdinsert(p->p_fd, fd, (oflags & O_CLOEXEC) ? UF_EXCLOSE : 0, fp);
 	fdpunlock(p->p_fd);
@@ -1050,8 +1059,10 @@ sys_sync(SYSARGS)
 	struct mount *mp;
 
 	srw_enter_shared(&vfs_mountlock);
-	TAILQ_FOREACH(mp, &mountlist, mnt_list)
+	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
+		uvn_sync(mp);
 		vfs_sync_mount(mp);
+	}
 	srw_exit(&vfs_mountlock);
 	return 0;
 }

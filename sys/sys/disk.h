@@ -4,6 +4,7 @@
 #include <sys/disklabel.h>
 #include <sys/mutex.h>
 #include <sys/rwlock.h>
+#include <sys/time.h>
 
 struct buf;
 struct proc;
@@ -61,15 +62,32 @@ struct disk {
 	int		 dk_qon;	/* overlapping reads are switched on */
 	int		 dk_nq;		/* that many are under way */
 	int		 dk_qwant;	/* reads that waited for reads */
+	/* for hw.diskstats, atomic: transfers, bytes ([1]: writes) */
+	uint64_t	 dk_xfers[2], dk_bytes[2];
+	uint64_t	 dk_time;	/* cntvct ticks with a request */
 	struct mutex	 dk_mtx;	/* label + its flags (see above) */
 	struct rwlock	 dk_lblock;	/* one relabel at a time */
 };
 
 #define MAXDISKS	8
 
+struct diskstats {			/* hw.diskstats, as OpenBSD's */
+	char		 ds_name[16];
+	int		 ds_busy;
+	uint64_t	 ds_rxfer, ds_wxfer;
+	uint64_t	 ds_seek;
+	uint64_t	 ds_rbytes, ds_wbytes;
+	struct timeval	 ds_attachtime;
+	struct timeval	 ds_timestamp;
+	struct timeval	 ds_time;
+};
+
 int	disk_attach(struct disk *);
 int	disk_isreadonly(dev_t);
 struct disk *disk_lookup(dev_t, int *part);
+int	disk_count(void);
+int	disk_names(char *, size_t);
+int	disk_stats(struct diskstats *, int);
 void	disk_mknodes(void);
 int	disk_io_can_sleep(void);
 #endif

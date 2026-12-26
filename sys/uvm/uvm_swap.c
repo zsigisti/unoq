@@ -620,6 +620,16 @@ scan_vmspace(struct vmspace *vm)
 			}
 			if (!(*pte & 1))
 				continue;
+			/* uvn_reclaim() frees it once nobody maps it */
+			if (e->e_flags & ME_SHFILE) {
+				if (*pte & ATTR_AF) {
+					*pte &= ~ATTR_AF;
+					cleared = 1;
+				} else
+					drop_clean(vm, va, pte, PHYS_TO_VM_PAGE(
+					    *pte & ATTR_ADDR_MASK));
+				continue;
+			}
 			struct vm_page *pg = PHYS_TO_VM_PAGE(*pte &
 			    ATTR_ADDR_MASK);
 			/*
@@ -717,6 +727,9 @@ pagedaemon(void *arg)
 		 */
 		size_t nf = uvm_page_nfree();
 		size_t freed = nf < swap_hiwat ? buf_shrink(swap_hiwat - nf) : 0;
+		nf = uvm_page_nfree();
+		if (nf < swap_hiwat)
+			freed += uvn_reclaim(swap_hiwat - nf);
 		if (uvm_page_nfree() >= swap_hiwat) {
 			wakeup(&uvm_freewait);
 			continue;
@@ -729,7 +742,7 @@ pagedaemon(void *arg)
 		struct vmspace *vms[128];
 		int nvm = swap_collect_vms(vms, nitems(vms));
 		/* two passes: the first one may only clear Access Flags */
-		for (int pass = 0; pass < 2; pass++)
+		for (int pass = 0; pass < 2; pass++) {
 			for (int i = 0; i < nvm; i++) {
 				if (vms[i] == NULL)
 					continue;
@@ -752,6 +765,10 @@ pagedaemon(void *arg)
 				freed += scan_vmspace(vms[i]);
 				vm_unlock(vms[i]);
 			}
+			nf = uvm_page_nfree();
+			if (nf < swap_hiwat)
+				freed += uvn_reclaim(swap_hiwat - nf);
+		}
 		for (int i = 0; i < nvm; i++)
 			if (vms[i] != NULL)
 				uvmspace_free(vms[i]);

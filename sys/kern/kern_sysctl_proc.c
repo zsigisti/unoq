@@ -6,6 +6,8 @@
 #include <sys/tty.h>
 #include <sys/conf.h>
 #include <sys/sysctl.h>
+#include <sys/uio.h>
+#include <sys/ptrace.h>
 #include <machine/cpu.h>
 #include <uvm/uvm_extern.h>
 
@@ -216,23 +218,89 @@ sysctl_kern_proc(int *mib, u_int len, void *uold, size_t *oldlen)
 	return (n > room && room < want) ? ENOMEM : 0;
 }
 
+/* [uva, uva + len) of a held process, or the error of the first page. */
+static int
+args_read(struct process *pr, vaddr_t uva, void *buf, size_t len)
+{
+	struct iovec iov = { buf, len };
+	struct uio uio = { &iov, 1, (off_t)uva, len, UIO_SYSSPACE, UIO_READ,
+	    curproc };
+
+	return process_domem(curproc, pr, &uio, PT_READ_D);
+}
+
 /*
- * mib: KERN_PROC_ARGS, pid, KERN_PROC_ARGV.  Output: argv pointer array
- * (NULL-terminated, pointing into the caller's buffer) then the strings.
+ * The strings as they are now in the process, by way of its struct
+ * ps_strings: setproctitle(3) points that at the new title.  Fills buf (at
+ * most len) as described below for a caller's buffer at uold.
+ */
+static int
+args_live(struct process *pr, int env, char *buf, size_t len, char *uold,
+    size_t *used)
+{
+	struct { uint64_t argv; int argc; uint64_t envp; int envc; } ps;
+	uint64_t *vec;
+	size_t q;
+	int n, err;
+
+	if ((err = args_read(pr, PS_STRINGS, &ps, sizeof(ps))) != 0)
+		return err;
+	n = env ? ps.envc : ps.argc;
+	if (n < (env ? 0 : 1) || n > ARG_MAX / 8)
+		return EFAULT;
+	q = (n + 1) * sizeof(char *);
+	if (q > len)
+		return ENOMEM;
+	vec = (uint64_t *)buf;
+	if (n > 0 && (err = args_read(pr, env ? ps.envp : ps.argv, vec,
+	    n * sizeof(*vec))) != 0)
+		return err;
+	for (int i = 0; i < n; i++) {
+		vaddr_t va = vec[i];
+
+		vec[i] = (uint64_t)(uold + q);
+		for (;;) {
+			/* never into the next page: there may be none */
+			size_t k = MIN(PAGE_SIZE - (va & PAGE_MASK), 256), l;
+
+			if ((k = MIN(k, len - q)) == 0)
+				return ENOMEM;
+			if (va >= VM_MAXUSER_ADDRESS)
+				return EFAULT;
+			if ((err = args_read(pr, va, buf + q, k)) != 0)
+				return err;
+			l = strnlen(buf + q, k);
+			q += l;
+			if (l < k)
+				break;
+			va += k;
+		}
+		q++;			/* the NUL is there */
+	}
+	vec[n] = 0;
+	*used = q;
+	return 0;
+}
+
+/*
+ * mib: KERN_PROC_ARGS, pid, KERN_PROC_ARGV or KERN_PROC_ENV.  Output: a
+ * pointer array (NULL-terminated, pointing into the caller's buffer), then
+ * the strings.  Or KERN_PROC_NARGV, KERN_PROC_NENV: how many, an int.
  */
 int
 sysctl_proc_args(int *mib, u_int len, void *uold, size_t *oldlen)
 {
 	struct process *p;
-	size_t need, ptrs;
-	char *buf;
-	int err;
-
-	char args[sizeof(p->ps_args)];
-	int argc, argslen;
+	size_t need, ptrs, room;
+	struct ucred *cr = curproc->p_ucred;
+	int argc, argslen, err, live, env;
+	char args[sizeof(p->ps_args)], *buf;
 
 	if (len != 3)
 		return EINVAL;
+	env = mib[2] == KERN_PROC_ENV || mib[2] == KERN_PROC_NENV;
+	if (!env && mib[2] != KERN_PROC_ARGV && mib[2] != KERN_PROC_NARGV)
+		return EOPNOTSUPP;
 	PROCTREE_LOCK();
 	if ((p = prfind(mib[1])) == NULL) {
 		PROCTREE_UNLOCK();
@@ -243,29 +311,60 @@ sysctl_proc_args(int *mib, u_int len, void *uold, size_t *oldlen)
 	argslen = p->ps_argslen;
 	memcpy(args, p->ps_args, argslen);
 	mtx_leave(&p->ps_mtx);
+	live = !(p->ps_flags & (PS_SYSTEM | PS_ZOMBIE | PS_EXITING));
+	err = 0;
+	/* the environment may hold secrets */
+	if (env && cr->cr_uid != 0 && (p->ps_mainproc == NULL ||
+	    p->ps_mainproc->p_ucred->cr_ruid != cr->cr_uid ||
+	    (p->ps_flags & PS_SUGID)))
+		err = EPERM;
+	process_hold(p);
 	PROCTREE_UNLOCK();
-	if (mib[2] != KERN_PROC_ARGV) {
-		*oldlen = 0;		/* no environment kept */
-		return 0;
+	if (err)
+		goto out;
+
+	if (mib[2] == KERN_PROC_NARGV || mib[2] == KERN_PROC_NENV) {
+		struct { uint64_t argv; int argc; uint64_t envp; int envc; } ps;
+		int n = env ? 0 : argc;
+
+		if (live && args_read(p, PS_STRINGS, &ps, sizeof(ps)) == 0)
+			n = env ? ps.envc : ps.argc;
+		if (uold != NULL && *oldlen < sizeof(n))
+			err = ENOMEM;
+		else if (uold != NULL)
+			err = copyout(&n, uold, sizeof(n));
+		*oldlen = sizeof(n);
+		goto out;
 	}
+
 	ptrs = (argc + 1) * sizeof(char *);
-	need = ptrs + argslen;
-	if (uold == NULL) {
+	room = uold == NULL ? ARG_MAX : MIN(*oldlen, 2 * ARG_MAX);
+	buf = malloc(MAX(room, ptrs + argslen), M_TEMP, M_WAITOK);
+	err = live ? args_live(p, env, buf, room, uold, &need) : EFAULT;
+	if (err == EFAULT) {
+		/* a kernel thread, a zombie, or it is just starting */
+		err = 0;
+		need = env ? 0 : ptrs + argslen;
+		if (!env) {
+			char **v = (char **)buf, *q = buf + ptrs;
+
+			memcpy(q, args, argslen);
+			for (int i = 0; i < argc; i++) {
+				v[i] = (char *)uold + (q - buf);
+				q += strlen(q) + 1;
+			}
+			v[argc] = NULL;
+			if (uold != NULL && need > room)
+				err = ENOMEM;
+		}
+	}
+	if (err == 0) {
+		if (uold != NULL && need > 0)
+			err = copyout(buf, uold, need);
 		*oldlen = need;
-		return 0;
 	}
-	if (*oldlen < need)
-		return ENOMEM;
-	buf = malloc(need, M_TEMP, M_WAITOK);
-	char **v = (char **)buf, *q = buf + ptrs;
-	memcpy(q, args, argslen);
-	for (int i = 0; i < argc; i++) {
-		v[i] = (char *)uold + (q - buf);
-		q += strlen(q) + 1;
-	}
-	v[argc] = NULL;
-	err = copyout(buf, uold, need);
-	free(buf, M_TEMP, need);
-	*oldlen = need;
+	free(buf, M_TEMP, MAX(room, ptrs + argslen));
+out:
+	process_rele(p);
 	return err;
 }

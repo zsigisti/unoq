@@ -22,6 +22,7 @@
 #include <sys/stat.h>
 #include <sys/fcntl.h>
 #include <machine/cpu.h>
+#include <machine/cpufunc.h>
 
 static struct disk *disks[MAXDISKS];
 static int ndisks;
@@ -161,9 +162,84 @@ disk_busy_exit(struct disk *dk)
 	mtx_leave(&disk_busy_mtx);
 }
 
+int
+disk_count(void)
+{
+	return __atomic_load_n(&ndisks, __ATOMIC_ACQUIRE);
+}
+
+/* "sd0:0123456789abcdef,sd1:": the names and their labels' DUIDs */
+int
+disk_names(char *buf, size_t len)
+{
+	size_t o = 0;
+
+	buf[0] = 0;
+	for (int i = 0; i < disk_count() && o + 40 < len; i++) {
+		struct disk *dk = disks[i];
+		u_char uid[8];
+		int set = 0;
+
+		mtx_enter(&dk->dk_mtx);
+		memcpy(uid, dk->dk_label.d_uid, sizeof(uid));
+		mtx_leave(&dk->dk_mtx);
+		o += snprintf(buf + o, len - o, "%s%s%d:", i ? "," : "",
+		    dk->dk_name, dk->dk_unit);
+		for (int j = 0; j < 8; j++)
+			set |= uid[j];
+		for (int j = 0; set && j < 8; j++)
+			o += snprintf(buf + o, len - o, "%02x", uid[j]);
+	}
+	return (int)o;
+}
+
+int
+disk_stats(struct diskstats *ds, int max)
+{
+	uint64_t hz_ = READ_SPECIALREG(cntfrq_el0);
+	int n = MIN(disk_count(), max);
+
+	memset(ds, 0, n * sizeof(*ds));
+	for (int i = 0; i < n; i++, ds++) {
+		struct disk *dk = disks[i];
+		uint64_t t = dk->dk_time;
+
+		snprintf(ds->ds_name, sizeof(ds->ds_name), "%s%d",
+		    dk->dk_name, dk->dk_unit);
+		ds->ds_busy = dk->dk_busy || dk->dk_nq > 0;
+		ds->ds_rxfer = dk->dk_xfers[0];
+		ds->ds_wxfer = dk->dk_xfers[1];
+		ds->ds_seek = ds->ds_rxfer + ds->ds_wxfer;
+		ds->ds_rbytes = dk->dk_bytes[0];
+		ds->ds_wbytes = dk->dk_bytes[1];
+		ds->ds_time.tv_sec = t / hz_;
+		ds->ds_time.tv_usec = t % hz_ * 1000000 / hz_;
+	}
+	return n;
+}
+
+static void	disk_run(struct disk *, struct buf **, int);
+
 /* Requests to the driver: n adjacent buffers, all reads or all writes. */
 static void
 disk_dostrategyv(struct disk *dk, struct buf **bufs, int n)
+{
+	int wr = (bufs[0]->b_flags & B_READ) == 0;
+	uint64_t bytes = 0, t0;
+
+	for (int i = 0; i < n; i++)
+		bytes += bufs[i]->b_bcount;
+	t0 = READ_SPECIALREG(cntvct_el0);
+	disk_run(dk, bufs, n);
+	/* overlapping requests each count their time: close enough */
+	__atomic_add_fetch(&dk->dk_time, READ_SPECIALREG(cntvct_el0) - t0,
+	    __ATOMIC_RELAXED);
+	__atomic_add_fetch(&dk->dk_xfers[wr], 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&dk->dk_bytes[wr], bytes, __ATOMIC_RELAXED);
+}
+
+static void
+disk_run(struct disk *dk, struct buf **bufs, int n)
 {
 	int rd = (bufs[0]->b_flags & B_READ) != 0;
 

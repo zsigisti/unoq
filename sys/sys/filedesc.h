@@ -42,6 +42,7 @@ void		 fd_setslot(struct filedesc *, int fd, struct file *, int flags);
 void		 fdcloseabove(struct proc *, int fd);
 int		 fd_install(struct proc *, struct file *, int *fdp, int flags);
 int		 fdclose(struct proc *, int fd);
+int		 fd_dupopen(struct proc *, int fd, int old, int fflags, int flags);
 int		 fd_dup(struct proc *, int old, int new, int flags, int dup2,
 		    int *result);
 

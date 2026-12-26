@@ -212,3 +212,34 @@ ipi_handler(int ipi, struct trapframe *tf)
 			wfi();
 	}
 }
+
+/*
+ * AT_HWCAP for programs (HWCAP_* in OpenBSD's machine/elf.h, Linux's
+ * numbers).  The CPUs are all the same.
+ */
+uint64_t
+cpu_hwcap(void)
+{
+	uint64_t isar0 = READ_SPECIALREG(id_aa64isar0_el1);
+	uint64_t pfr0 = READ_SPECIALREG(id_aa64pfr0_el1), h = 0;
+
+#define FIELD(r, s)	((r) >> (s) & 15)
+	if (FIELD(pfr0, 16) != 15)
+		h |= 0x1;			/* FP */
+	if (FIELD(pfr0, 20) != 15)
+		h |= 0x2;			/* ASIMD */
+	if (FIELD(isar0, 4) >= 1)
+		h |= 0x8;			/* AES */
+	if (FIELD(isar0, 4) >= 2)
+		h |= 0x10;			/* PMULL */
+	if (FIELD(isar0, 8) >= 1)
+		h |= 0x20;			/* SHA1 */
+	if (FIELD(isar0, 12) >= 1)
+		h |= 0x40;			/* SHA2 */
+	if (FIELD(isar0, 16) >= 1)
+		h |= 0x80;			/* CRC32 */
+	if (FIELD(isar0, 20) >= 2)
+		h |= 0x100;			/* ATOMICS */
+#undef FIELD
+	return h;
+}

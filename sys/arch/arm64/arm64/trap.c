@@ -114,7 +114,7 @@ trap_el0_sync(struct trapframe *tf)
 		int bad;
 		bad = uvm_fault_trap(tf, 1);
 		if (bad)
-			trapsignal_fault(tf, 11 /* SIGSEGV */, 0);
+			trapsignal_fault(tf, bad, 0);
 		break;
 	}
 	case EC_PC_ALIGN:

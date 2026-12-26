@@ -141,6 +141,7 @@ struct loadinfo {
 	char	interp[MAXPATHLEN];	/* PT_INTERP, "" if static */
 	vaddr_t	ldbase, ldentry;	/* where the interpreter went */
 	int	linux;			/* Linux binary: use linux_sysent */
+	int	wxneeded;		/* PT_OPENBSD_WXNEEDED: may break W^X */
 };
 
 static int
@@ -211,6 +212,7 @@ elf_load(struct vmspace *vm, struct vnode *vp, Elf64_Ehdr *eh,
 	li->dataend = 0;
 	li->interp[0] = 0;
 	li->linux = 0;
+	li->wxneeded = 0;
 	for (int i = 0; i < eh->e_phnum; i++) {
 		if (ph[i].p_type == PT_INTERP) {
 			/* dynamically linked: the path of its ld.so */
@@ -230,6 +232,8 @@ elf_load(struct vmspace *vm, struct vnode *vp, Elf64_Ehdr *eh,
 		}
 		if (ph[i].p_type == PT_NOTE && note_is_gnu(vp, &ph[i]))
 			li->linux = 1;
+		if (ph[i].p_type == PT_OPENBSD_WXNEEDED)
+			li->wxneeded = 1;
 		if (ph[i].p_type == PT_PHDR)
 			li->phdr = ph[i].p_vaddr + base;
 	}
@@ -238,7 +242,8 @@ elf_load(struct vmspace *vm, struct vnode *vp, Elf64_Ehdr *eh,
 	 * OpenBSD toolchain produces carries ELFOSABI_OPENBSD, while
 	 * Linux objects are SYSV (0) or GNU/Linux (3).
 	 */
-	if (!li->linux && eh->e_ident[EI_OSABI] != ELFOSABI_OPENBSD &&
+	if (!li->linux && strcmp(li->interp, "/usr/libexec/ld.so") != 0 &&
+	    eh->e_ident[EI_OSABI] != ELFOSABI_OPENBSD &&
 	    (eh->e_ident[EI_OSABI] == ELFOSABI_SYSV ||
 	    eh->e_ident[EI_OSABI] == ELFOSABI_LINUX))
 		li->linux = 1;
@@ -351,6 +356,7 @@ copyargs(struct proc *p, struct execargs *ea, struct loadinfo *li,
 		AUX_base, li->ldbase, AUX_flags, 0, AUX_entry, li->entry,
 		AUX_sun_uid, p->p_ucred->cr_uid, AUX_sun_ruid, p->p_ucred->cr_ruid,
 		AUX_sun_gid, p->p_ucred->cr_gid, AUX_sun_rgid, p->p_ucred->cr_rgid,
+		AUX_hwcap, cpu_hwcap(),
 		AUX_openbsd_timekeep, SIGCODE_VA + SIGCODE_TK,
 		AUX_openbsd_execpath, 0,
 		AUX_null, 0,
@@ -498,7 +504,12 @@ again:
 	vm = uvmspace_alloc();
 	if ((err = elf_load(vm, vp, (Elf64_Ehdr *)hdr, &li, ET_DYN_BASE)) != 0)
 		goto bad;
-	li.ldbase = li.ldentry = 0;
+	/*
+	 * AUX_base: a static PIE relocates itself from it, so without an
+	 * interpreter it is where the program is (as OpenBSD has it).
+	 */
+	li.ldbase = li.linux ? 0 : li.base;
+	li.ldentry = 0;
 	if (li.interp[0] && (err = load_interp(p, vm, &li)) != 0)
 		goto bad;
 	/* promises for the next program (pledge's second argument) bind it */
@@ -540,7 +551,18 @@ again:
 	vm = NULL;
 	uvmspace_free(oldvm);
 
-	/* setuid/setgid */
+	/*
+	 * setuid/setgid.  issetugid(2) is about this program: what "su" or
+	 * "doas" start with one identity throughout is not set-id.
+	 */
+	PSFLAG_CLR(p->p_p, PS_SUGID | PS_WXNEEDED);
+	/*
+	 * Linked with -z wxneeded: JIT compilers (node, java, erlang).  OpenBSD
+	 * also wants the file system mounted wxallowed, which its installer
+	 * sets on /usr/local; here packages share the root partition.
+	 */
+	if (li.wxneeded)
+		PSFLAG_SET(p->p_p, PS_WXNEEDED);
 	if ((va.va_mode & (S_ISUID | S_ISGID)) &&
 	    !(p->p_p->ps_flags & PS_TRACED)) {
 		struct ucred *cr = crdup(p->p_ucred);
@@ -549,8 +571,10 @@ again:
 		if (va.va_mode & S_ISGID)
 			cr->cr_gid = va.va_gid;
 		proc_setcred(p, cr);
-		PSFLAG_SET(p->p_p, PS_SUGID);
 	}
+	if (p->p_ucred->cr_uid != p->p_ucred->cr_ruid ||
+	    p->p_ucred->cr_gid != p->p_ucred->cr_rgid)
+		PSFLAG_SET(p->p_p, PS_SUGID);
 	if (p->p_ucred->cr_svuid != p->p_ucred->cr_uid ||
 	    p->p_ucred->cr_svgid != p->p_ucred->cr_gid) {
 		struct ucred *cr = crdup(p->p_ucred);

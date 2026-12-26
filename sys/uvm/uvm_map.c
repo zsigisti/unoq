@@ -277,6 +277,8 @@ static void
 e_vref(struct vm_map_entry *e)
 {
 	vref(e->e_vp);
+	if (e->e_flags & ME_SHFILE)
+		uvn_attach(e->e_vp);
 	if (e->e_flags & ME_TEXT) {
 		/* a copy of a text mapping: exec's check already passed */
 		mtx_enter(&e->e_vp->v_mtx);
@@ -296,6 +298,8 @@ entry_free(struct vm_map_entry *e)
 	if (e->e_vp) {
 		if (e->e_flags & ME_TEXT)
 			vn_text_put(e->e_vp);
+		if (e->e_flags & ME_SHFILE)
+			uvn_detach(e->e_vp);
 		vrele_deferred(e->e_vp);
 	}
 	free(e, M_DEVBUF, sizeof(*e));
@@ -625,7 +629,8 @@ uvm_map_locked(struct vmspace *vm, vaddr_t *vap, size_t len, int prot, int flags
 	n->e_maxprot = PROT_READ | PROT_WRITE | PROT_EXEC;
 	n->e_flags = flags;
 	n->e_vp = vp;
-	if (vp && (prot & PROT_EXEC))
+	/* code written through a second, shared mapping is not a program */
+	if (vp && (prot & PROT_EXEC) && !(flags & ME_SHFILE))
 		n->e_flags |= ME_TEXT;
 	if (vp)
 		e_vref(n);
@@ -654,6 +659,9 @@ uvm_protect_locked(struct vmspace *vm, vaddr_t s, vaddr_t e, int prot)
 		if (ent->e_end > s && ent->e_start < e &&
 		    (ent->e_flags & ME_IMMUTABLE))
 			return EPERM;
+		else if (ent->e_end > s && ent->e_start < e &&
+		    (prot & PROT_WRITE) && (ent->e_flags & ME_NOWRITE))
+			return EACCES;	/* the file is open read-only */
 	vm->vm_gen++;
 	vm->vm_hint = NULL;
 	clip(vm, s);
@@ -1020,6 +1028,70 @@ huge_fault(struct vmspace *vm, struct vm_map_entry *e, vaddr_t va)
 	return 0;
 }
 
+/*
+ * A page of a file mapped MAP_SHARED, which is not there or is written
+ * for the first time: the file's shared page (uvm_vnode.c), and the ones
+ * after it that are in memory too.
+ */
+static int
+shfile_fault(struct vmspace *vm, struct vm_map_entry *e, vaddr_t va, int write)
+{
+	pmap_t pm = vm->vm_pmap;
+	struct vnode *vp = e->e_vp;
+	off_t off = e->e_off + (off_t)(va - e->e_start);
+	u_int gen = vm->vm_gen;
+	paddr_t pas[FA_PAGES], pa;
+	uint64_t *pte, skipped = 0;
+	int n, max, err;
+
+	max = MIN(FA_PAGES - (int)((va >> PAGE_SHIFT) & (FA_PAGES - 1)),
+	    (e->e_end - va) >> PAGE_SHIFT);
+	n = uvn_lookup(vp, off, write ? 1 : max, write, pas);
+	if (n == 0) {
+		vref(vp);
+		/* may let go of the address-space lock, and e go away */
+		pa = uvm_fault_page_alloc(vm, 0);
+		if (pa == 0)
+			err = ENOMEM;
+		else if (vm->vm_gen != gen) {
+			uvm_page_free_pa(pa);
+			vrele_deferred(vp);
+			return 0;
+		} else
+			err = uvn_pagein(vp, off, max, pa);
+		if (err == 0)
+			n = uvn_lookup(vp, off, write ? 1 : max, write, pas);
+		vrele_deferred(vp);
+		if (err || n == 0)
+			return err;	/* 0: gone again, retry the access */
+	}
+	pmap_prepare(pm, va);
+	spin_lock(&pm->pm_lock);
+	pte = pmap_pte_raw(pm, va);
+	if (*pte & 1) {
+		/* the first write, or another thread was here */
+		if (write || (*pte & ATTR_ADDR_MASK) != pas[0]) {
+			pa = *pte & ATTR_ADDR_MASK;
+			pmap_enter(pm, va, pas[0], e->e_prot,
+			    write ? 0 : PMAP_FCLEAN);
+			spin_unlock(&pm->pm_lock);
+			uvm_page_unref(pa);
+			skipped = ~1ULL;
+		} else {
+			spin_unlock(&pm->pm_lock);
+			skipped = ~0ULL;
+		}
+	} else {
+		vm->vm_rss += pmap_enter_new(pm, va, pas, n, e->e_prot,
+		    write ? 0 : PMAP_FCLEAN, &skipped);
+		spin_unlock(&pm->pm_lock);
+	}
+	for (int i = 0; i < n; i++)
+		if (skipped & (1ULL << i))
+			uvm_page_unref(pas[i]);
+	return 0;
+}
+
 static int
 fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
 {
@@ -1070,6 +1142,12 @@ fault_locked(struct vmspace *vm, vaddr_t va, int write, int exec)
 		pmap_unshare(vm->vm_pmap, va, 1);
 	}
 	pte = pmap_pte_raw(vm->vm_pmap, va);
+	if (e->e_flags & ME_SHFILE) {
+		uint64_t v = pte ? __atomic_load_n(pte, __ATOMIC_RELAXED) : 0;
+
+		if (!(v & 1) || (write && (v & ATTR_SW_FCLEAN)))
+			return shfile_fault(vm, e, va, write);
+	}
 	if (pte && IS_SWP(*pte))
 		return uvm_swap_in(vm, va, e, *pte);
 	if (pte && (*pte & 1)) {
@@ -1248,7 +1326,7 @@ static int
 all_private(struct vm_map_entry *e, vaddr_t base)
 {
 	struct vm_map_entry *o;
-	const int special = ME_SHARED | ME_SIGCODE;
+	const int special = ME_SHARED | ME_SHFILE | ME_SIGCODE;
 
 	for (o = e; o != NULL && o->e_end > base;
 	    o = TAILQ_PREV(o, entrylist, e_list))
@@ -1259,6 +1337,36 @@ all_private(struct vm_map_entry *e, vaddr_t base)
 		if (o->e_flags & special)
 			return 0;
 	return 1;
+}
+
+/* The child gets what the parent has of a shared file mapped. */
+static void
+fork_shfile(pmap_t opm, pmap_t npm, struct vm_map_entry *e)
+{
+	for (vaddr_t va = e->e_start; va < e->e_end;) {
+		vaddr_t next = (va | L2_OFFSET) + 1;
+		uint64_t *ot, *nt = NULL;
+
+		if (next > e->e_end || next == 0)
+			next = e->e_end;
+		pmap_unshare(opm, va, 1);
+		if ((ot = pmap_l3_table(opm, va, 0)) == NULL) {
+			va = next;
+			continue;
+		}
+		for (; va < next; va += PAGE_SIZE) {
+			unsigned i = (va >> L3_SHIFT) & Ln_ADDR_MASK;
+			uint64_t v = ot[i];
+
+			if ((v & ATTR_DESCR_MASK) != L3_PAGE)
+				continue;
+			uvm_page_ref(v & ATTR_ADDR_MASK);
+			if (nt == NULL)
+				nt = pmap_l3_table(npm, va, 1);
+			nt[i] = v;
+		}
+	}
+	dsb_ish();
 }
 
 /* Returns 1 if the parent's TLB still has to be flushed. */
@@ -1379,6 +1487,10 @@ uvmspace_fork(struct vmspace *old)
 			}
 			continue;
 		}
+		if (e->e_flags & ME_SHFILE) {
+			fork_shfile(old->vm_pmap, vm->vm_pmap, e);
+			continue;
+		}
 		flush |= fork_private(old->vm_pmap, vm->vm_pmap, e);
 	}
 	/* the parent's other threads may write through their TLBs till here */
@@ -1414,7 +1526,7 @@ uvmspace_free(struct vmspace *vm)
 
 /*
  * Kernel-mode fault on a user address (copyin/copyout through
- * ldtr/sttr).  Returns 0 if resolved.
+ * ldtr/sttr).  Returns 0 if resolved, or the signal a user program gets.
  */
 int
 uvm_fault_trap(struct trapframe *tf, int user)
@@ -1426,7 +1538,7 @@ uvm_fault_trap(struct trapframe *tf, int user)
 	    !(esr & (1 << 8) /* cache maintenance */);
 	int exec = (ec == 0x20 || ec == 0x21);
 	vaddr_t far = tf->tf_far;
-	int err;
+	int err = EFAULT;
 
 	if (p == NULL || (p->p_flag & P_SYSTEM) || p->p_vmspace == NULL ||
 	    far >= VM_MAXUSER_ADDRESS)
@@ -1441,5 +1553,6 @@ bad:
 		tf->tf_x[0] = EFAULT;
 		return 0;
 	}
-	return -1;
+	/* past the end of a mapped file, or it can't be read */
+	return err == ENXIO || err == EIO ? SIGBUS : SIGSEGV;
 }

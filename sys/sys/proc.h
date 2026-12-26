@@ -261,6 +261,7 @@ struct proc {
 #define PS_CONTINUED	0x20000000	/* continued, not yet waited for */
 #define PS_STOPPED	0x40000000	/* stopped by a signal */
 #define PS_PLEDGE	0x00100000	/* called pledge(2) */
+#define PS_WXNEEDED	0x00200000	/* may map memory writable and executable */
 #define PS_EXECPLEDGE	0x00400000	/* so will the next program */
 #define PS_LINUX	0x00000080	/* Linux binary: linux_sysent ABI */
 

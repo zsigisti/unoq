@@ -377,6 +377,35 @@ fd_falloc(struct proc *p, struct file **fpp, int *fdp)
 	return 0;
 }
 
+/*
+ * fd(4): an open of /dev/fd/<old> is a dup of old into the slot the open
+ * reserved, if old allows what is asked for.  As in OpenBSD, not for
+ * set-id programs, whose caller chose the file name.
+ */
+int
+fd_dupopen(struct proc *p, int fd, int old, int fflags, int flags)
+{
+	struct filedesc *fdp = p->p_fd;
+	struct file *fp;
+	int err = 0;
+
+	fdplock(fdp);
+	fp = fd_slot(fdp, old);
+	if (p->p_p->ps_flags & PS_SUGID)
+		err = EPERM;
+	else if (fp == NULL || (fp->f_iflags & FIF_LARVAL))
+		err = EBADF;
+	else if ((fflags & (FREAD | FWRITE)) & ~fp->f_flag)
+		err = EACCES;
+	if (err == 0) {
+		fhold(fp);
+		fd_setslot(fdp, fd, fp, flags);
+	} else
+		fdremove(fdp, fd);
+	fdpunlock(fdp);
+	return err;
+}
+
 /* fdplock held */
 void
 fdinsert(struct filedesc *fdp, int fd, int flags, struct file *fp)

@@ -173,6 +173,15 @@ vfs_init_root(void)
 	make_node("/dev/zero", VCHR, 0666, makedev(CDEV_MEM, 12));
 	make_node("/dev/crash", VCHR, 0200, makedev(CDEV_MEM, 3));
 	make_node("/dev/kprof", VCHR, 0600, makedev(CDEV_MEM, 4));
+	make_node("/dev/fd", VDIR, 0555, 0);
+	for (int i = 0; i < 64; i++) {
+		char path[16];
+		snprintf(path, sizeof(path), "/dev/fd/%d", i);
+		make_node(path, VCHR, 0666, makedev(CDEV_FD, i));
+	}
+	make_node("/dev/stdin", VCHR, 0666, makedev(CDEV_FD, 0));
+	make_node("/dev/stdout", VCHR, 0666, makedev(CDEV_FD, 1));
+	make_node("/dev/stderr", VCHR, 0666, makedev(CDEV_FD, 2));
 	make_node("/dev/random", VCHR, 0644, makedev(CDEV_RANDOM, 0));
 	make_node("/dev/urandom", VCHR, 0644, makedev(CDEV_RANDOM, 0));
 	make_node("/dev/arandom", VCHR, 0644, makedev(CDEV_RANDOM, 0));
@@ -377,6 +386,7 @@ main(void)
 	}
 	syncer_start();
 	vrele_init();
+	uvn_init();
 	{
 		extern void memstat_start(void);
 		memstat_start();	/* boot option memstat=<secs> */

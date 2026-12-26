@@ -9,7 +9,9 @@
 #include <sys/unoq_sysctl.h>
 #include <sys/memstat.h>
 #include <sys/buf.h>
+#include <sys/disk.h>
 #include <machine/cpu.h>
+#include <machine/cpufunc.h>
 #include <uvm/uvm_page.h>
 #include <uvm/uvm_extern.h>
 #include <uvm/uvmexp.h>
@@ -43,6 +45,23 @@
 #define KERN_SECURELVL	9
 #define KERN_CPTIME	40
 #define KERN_CPUSTATS	85
+#define KERN_CPTIME2	71
+#define KERN_MAXVNODES	5
+#define KERN_HOSTID	11
+#define KERN_POSIX1	17
+#define KERN_JOB_CONTROL 19
+#define KERN_MAXTHREAD	25
+#define KERN_NTHREADS	26
+#define KERN_SOMAXCONN	28
+#define KERN_SOMINCONN	29
+#define KERN_NOSUIDCOREDUMP 32
+#define KERN_FSYNC	33
+#define KERN_SYSVMSG	34
+#define KERN_SYSVSEM	35
+#define KERN_SYSVSHM	36
+#define KERN_NPROCS	47
+#define KERN_NFILES	56
+#define KERN_WXABORT	74
 #define KERN_MAXCLUSTERS 67
 #define KERN_CONSDEV	75
 #define VM_LOADAVG	2
@@ -57,6 +76,14 @@
 #define HW_PHYSMEM64	19
 #define HW_USERMEM64	20
 #define HW_NCPUONLINE	25
+#define HW_DISKNAMES	8
+#define HW_DISKSTATS	9
+#define HW_SENSORS	11
+#define HW_DISKCOUNT	10
+#define HW_VENDOR	14
+#define HW_PRODUCT	15
+#define HW_NCPUFOUND	21
+#define HW_SMT		24
 
 #define OSRELEASE	"0.1"
 
@@ -281,6 +308,64 @@ do_sysctl(SYSARGS)
 			err = out_data(uold, &oldlen, t, sizeof(t));
 			break;
 		}
+		case KERN_CPTIME2: {	/* long[6] of one CPU */
+			long t[6];
+
+			if (namelen != 3 || mib[2] < 0 || mib[2] >= ncpus) {
+				err = ENOENT;
+				break;
+			}
+			for (int j = 0; j < 6; j++)
+				t[j] = cpu_info[mib[2]].ci_cp_time[j];
+			err = out_data(uold, &oldlen, t, sizeof(t));
+			break;
+		}
+		case KERN_NPROCS: {
+			struct process *pr;
+			int n = 0;
+
+			PROCTREE_LOCK();
+			LIST_FOREACH(pr, &allprocess, ps_list)
+				n++;
+			PROCTREE_UNLOCK();
+			err = out_int(uold, &oldlen, n);
+			break;
+		}
+		case KERN_NTHREADS: {
+			extern int nprocs;	/* of threads, in fact */
+			err = out_int(uold, &oldlen, nprocs);
+			break;
+		}
+		case KERN_MAXTHREAD:
+			err = out_int(uold, &oldlen, 1000);
+			break;
+		case KERN_NFILES: {
+			extern int numfiles;
+			err = out_int(uold, &oldlen, numfiles);
+			break;
+		}
+		case KERN_SOMAXCONN:
+		case KERN_SOMINCONN: {
+			extern int somaxconn, sominconn;
+			err = out_int(uold, &oldlen, mib[1] == KERN_SOMAXCONN ?
+			    somaxconn : sominconn);
+			break;
+		}
+		case KERN_POSIX1:
+			err = out_int(uold, &oldlen, 200809);
+			break;
+		case KERN_JOB_CONTROL:
+		case KERN_FSYNC:
+		case KERN_SYSVMSG:
+		case KERN_SYSVSEM:
+		case KERN_SYSVSHM:
+		case KERN_NOSUIDCOREDUMP:
+			err = out_int(uold, &oldlen, 1);
+			break;
+		case KERN_HOSTID:
+		case KERN_WXABORT:
+			err = out_int(uold, &oldlen, 0);
+			break;
 		case KERN_CPUSTATS: {	/* kern.cpustats.N: struct cpustats */
 			struct { uint64_t cs_time[6]; uint64_t cs_flags; } cs;
 
@@ -397,8 +482,45 @@ do_sysctl(SYSARGS)
 			break;
 		case HW_NCPU:
 		case HW_NCPUONLINE:
+		case HW_NCPUFOUND:
 			err = out_int(uold, &oldlen, ncpus);
 			break;
+		case HW_SMT:
+			err = out_int(uold, &oldlen, 0);
+			break;
+		case HW_VENDOR:
+			/* "Arduino UNO Q": the first word */
+			for (char *c = model; *c; c++)
+				if (*c == ' ' || *c == ',')
+					*c = 0;
+			err = out_str(uold, &oldlen, model);
+			break;
+		case HW_PRODUCT:
+			err = out_str(uold, &oldlen, model);
+			break;
+		case HW_DISKCOUNT:
+			err = out_int(uold, &oldlen, disk_count());
+			break;
+		case HW_DISKNAMES: {
+			char names[MAXDISKS * 32];
+
+			disk_names(names, sizeof(names));
+			err = out_str(uold, &oldlen, names);
+			break;
+		}
+		case HW_SENSORS:
+			/* none; btop counts up until it hears this */
+			err = ENOENT;
+			break;
+		case HW_DISKSTATS: {
+			struct diskstats *ds = malloc(MAXDISKS * sizeof(*ds),
+			    M_TEMP, M_WAITOK);
+			int n = disk_stats(ds, MAXDISKS);
+
+			err = out_data(uold, &oldlen, ds, n * sizeof(*ds));
+			free(ds, M_TEMP, MAXDISKS * sizeof(*ds));
+			break;
+		}
 		case HW_BYTEORDER:
 			err = out_int(uold, &oldlen, 1234);
 			break;
@@ -423,6 +545,23 @@ do_sysctl(SYSARGS)
 		default:
 			err = EOPNOTSUPP;
 		}
+		break;
+	}
+	case 7: {	/* CTL_MACHDEP: what the CPU can do, for libcrypto */
+		uint64_t v;
+
+		switch (mib[1]) {
+		case 2: v = READ_SPECIALREG(id_aa64isar0_el1); break;
+		case 3: v = READ_SPECIALREG(id_aa64isar1_el1); break;
+		case 5: v = READ_SPECIALREG(id_aa64mmfr0_el1); break;
+		case 6: v = READ_SPECIALREG(id_aa64mmfr1_el1); break;
+		case 8: v = READ_SPECIALREG(id_aa64pfr0_el1); break;
+		case 9: v = READ_SPECIALREG(id_aa64pfr1_el1); break;
+		case 4: case 7: case 10: case 11: v = 0; break;
+		default: v = 0; err = EOPNOTSUPP;
+		}
+		if (err == 0)
+			err = out_data(uold, &oldlen, &v, sizeof(v));
 		break;
 	}
 	case CTL_NET: {			/* wave1-net */
@@ -461,10 +600,31 @@ do_sysctl(SYSARGS)
 			ux.pageshift = PAGE_SHIFT;
 			ux.npages = physmem;
 			ux.free = (int)uvm_page_nfree();
-			/* no active/inactive queues: every used page is active */
-			ux.active = ux.npages - ux.free;
+			/*
+			 * Wired: the buffer cache, as OpenBSD counts it (htop
+			 * subtracts one from the other), and RAM that is not
+			 * ours.  No queues: every other used page is active.
+			 */
+			int64_t nb, bpages, bdirty;
+			void buf_bcstats(int64_t *, int64_t *, int64_t *);
+
+			buf_bcstats(&nb, &bpages, &bdirty);
+			ux.wired = (int)bpages + (physmem - (int)total);
+			ux.active = MAX(ux.npages - ux.free - ux.wired, 0);
 			uvm_swap_counts(&ux.swpages, &ux.swpginuse);
 			err = out_data(uold, &oldlen, &ux, sizeof(ux));
+		} else if (mib[1] == 1 /* VM_METER */) {
+			struct {		/* struct vmtotal */
+				uint16_t rq, dw, pw, sl, sw;
+				uint32_t vm, avm, rm, arm;
+				uint32_t vmshr, avmshr, rmshr, armshr;
+				uint32_t free;
+			} vt;
+
+			memset(&vt, 0, sizeof(vt));
+			vt.free = freep;
+			vt.vm = vt.avm = vt.rm = vt.arm = total - freep;
+			err = out_data(uold, &oldlen, &vt, sizeof(vt));
 		} else if (mib[1] == VM_LOADAVG) {
 			struct { uint32_t ldavg[3]; long fscale; } la =
 			    { { sched_loadavg[0], sched_loadavg[1],

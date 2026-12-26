@@ -29,6 +29,7 @@
 #include <sys/vnode.h>
 #include <sys/uio.h>
 #include <machine/cpu.h>
+#include <uvm/uvm_vnode.h>
 
 #define LK_SH	0
 #define LK_EX	1
@@ -217,7 +218,8 @@ vopw_read(struct vnode *vp, struct uio *uio, int ioflag)
 	if (VSPECIAL(vp))
 		return vp->v_op->vop_read(vp, uio, ioflag);
 	mp = fs_lock(vp, LK_SH);
-	err = vp->v_op->vop_read(vp, uio, ioflag);
+	err = vp->v_uvn != NULL ? uvn_read(vp, uio, ioflag) :
+	    vp->v_op->vop_read(vp, uio, ioflag);
 	fs_unlock(mp);
 	return err;
 }
@@ -282,8 +284,13 @@ vopw_write(struct vnode *vp, struct uio *uio, int ioflag)
 	if (VSPECIAL(vp))
 		return vp->v_op->vop_write(vp, uio, ioflag);
 	if (uio->uio_segflg != UIO_USERSPACE || vp->v_mount == NULL) {
+		size_t resid = uio->uio_resid, done;
+
 		mp = fs_lock(vp, LK_EX);
 		err = vp->v_op->vop_write(vp, uio, ioflag);
+		done = resid - uio->uio_resid;
+		if (vp->v_uvn != NULL)
+			uvn_wrote(vp, uio->uio_offset - done, done);
 		fs_unlock(mp);
 		return err;
 	}
@@ -307,8 +314,10 @@ vopw_write(struct vnode *vp, struct uio *uio, int ioflag)
 		k.uio_procp = uio->uio_procp;
 		mp = fs_lock(vp, LK_EX);
 		err = vp->v_op->vop_write(vp, &k, ioflag);
-		fs_unlock(mp);
 		done = n - k.uio_resid;
+		if (vp->v_uvn != NULL)
+			uvn_wrote(vp, k.uio_offset - done, done);
+		fs_unlock(mp);
 		uio_skip(uio, done);
 		uio->uio_offset = k.uio_offset;	/* O_APPEND moved it */
 		if (err || k.uio_resid)
@@ -335,6 +344,8 @@ vopw_setattr(struct vnode *vp, struct vattr *va)
 	struct mount *mp = fs_lock(vp, LK_EX);
 	int err = vp->v_op->vop_setattr(vp, va);
 
+	if (err == 0 && va->va_size != VNOVAL && vp->v_uvn != NULL)
+		uvn_truncated(vp, va->va_size);
 	fs_unlock(mp);
 	return err;
 }
@@ -401,10 +412,49 @@ vopw_poll(struct vnode *vp, int events, struct proc *p)
 int
 vopw_fsync(struct vnode *vp)
 {
+	char *buf = vp->v_uvn != NULL ?
+	    malloc(PAGE_SIZE, M_TEMP, M_WAITOK) : NULL;
 	struct mount *mp = fs_lock(vp, LK_EX);
-	int err = vp->v_op->vop_fsync(vp);
+	int err = 0, err2;
 
+	if (buf != NULL)
+		err = uvn_flush(vp, 0, INT64_MAX, buf);
+	err2 = vp->v_op->vop_fsync(vp);
 	fs_unlock(mp);
+	if (buf != NULL)
+		free(buf, M_TEMP, PAGE_SIZE);
+	return err ? err : err2;
+}
+
+/* What was changed through shared mappings goes to the file. */
+int
+vopw_flushpages(struct vnode *vp, off_t from, off_t to, char *buf)
+{
+	struct mount *mp = fs_lock(vp, LK_EX);
+	struct vattr va;
+	int err;
+
+	/* a removed file only the pages themselves refer to: no use */
+	if (__atomic_load_n(&vp->v_usecount, __ATOMIC_ACQUIRE) == 1 &&
+	    vp->v_op->vop_getattr(vp, &va) == 0 && va.va_nlink == 0)
+		err = ENOENT;
+	else
+		err = uvn_flush(vp, from, to, buf);
+	fs_unlock(mp);
+	return err;
+}
+
+int
+vopw_pagein(struct vnode *vp, off_t off, int n, paddr_t pa)
+{
+	struct mount *mp;
+	int err;
+
+	curproc->p_faultio++;
+	mp = fs_lock(vp, LK_SH);
+	err = uvn_fill(vp, off, n, pa);
+	fs_unlock(mp);
+	curproc->p_faultio--;
 	return err;
 }
 
@@ -423,7 +473,8 @@ int
 vopw_getpages(struct vnode *vp, off_t off, int n, paddr_t *pa)
 {
 	struct mount *mp = fs_lock(vp, LK_SH);
-	int got = vp->v_op->vop_getpages(vp, off, n, pa);
+	/* changed through a mapping: only a read sees that (uvn_read) */
+	int got = uvn_changed(vp) ? 0 : vp->v_op->vop_getpages(vp, off, n, pa);
 
 	fs_unlock(mp);
 	return got;

@@ -3,6 +3,7 @@
 #include <sys/proc.h>
 #include <sys/reboot.h>
 #include <sys/vnode.h>
+#include <uvm/uvm_vnode.h>
 #include <machine/cpu.h>
 #include <machine/cpufunc.h>
 
@@ -83,6 +84,7 @@ sys_reboot(SYSARGS)
 		return err;
 	if (!(opt & RB_NOSYNC)) {
 		/* held for good, as the mount locks below: no more mounts */
+		uvn_sync(NULL);		/* mapped files; takes the mount locks */
 		srw_enter(&vfs_mountlock);
 		TAILQ_FOREACH(mp, &mountlist, mnt_list) {
 			/* for good: other threads stay out of it now */

@@ -6,6 +6,7 @@
 #include <machine/pmap.h>
 #include <uvm/uvm_page.h>
 #include <uvm/uvm_swap.h>
+#include <uvm/uvm_vnode.h>
 
 struct vnode;
 struct proc;
@@ -40,6 +41,8 @@ struct vm_map_entry {
 #define ME_SIGCODE	0x08		/* global page, never freed */
 #define ME_GUARD	0x10
 #define ME_TEXT		0x20		/* file mapped executable: counted in v_textcount */
+#define ME_SHFILE	0x40		/* MAP_SHARED of a file: uvm_vnode.c */
+#define ME_NOWRITE	0x80		/* ... opened read-only */
 
 /*
  * The address-space lock: map entries, page tables (PTEs, pm_resident)
@@ -105,6 +108,7 @@ int		 uvm_protect(struct vmspace *, vaddr_t, vaddr_t, int prot);
 int		 uvm_fault(struct vmspace *, vaddr_t, int write, int exec);
 paddr_t		 uvm_fault_page_alloc(struct vmspace *, int flags);
 struct vm_map_entry *uvm_lookup(struct vmspace *, vaddr_t);
+int		 uvm_wxbad(struct proc *, int prot);
 void		 uvm_init(void);
 vaddr_t		 uvm_sigcode_map(struct vmspace *);
 

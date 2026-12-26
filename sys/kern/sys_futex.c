@@ -26,6 +26,7 @@ struct futex {
 	struct process		*ft_ps;		/* NULL: shared memory key */
 	uintptr_t		 ft_off;	/* va, or pa for shared */
 	struct proc		*ft_proc;	/* NULL once woken */
+	paddr_t			 ft_pa;		/* shared: a reference, or 0 */
 };
 
 static TAILQ_HEAD(, futex) futexq = TAILQ_HEAD_INITIALIZER(futexq);
@@ -33,8 +34,10 @@ static struct rwlock ftlock = RWLOCK_INITIALIZER("futex");
 
 /*
  * Private futexes (all librthread uses) are keyed by process and
- * address.  A shared futex in a MAP_SHARED anonymous mapping is keyed by
- * the physical address, so processes that share the frame meet.
+ * address.  A shared futex in a MAP_SHARED mapping is keyed by the
+ * physical address, so processes that share the frame meet.  The key has
+ * a reference to it (futex_unkey): a file's page could otherwise be
+ * written back while everybody sleeps, and be another frame afterwards.
  */
 static int
 futex_key(struct proc *p, uint32_t *uaddr, int flags, struct futex *f)
@@ -48,11 +51,12 @@ futex_key(struct proc *p, uint32_t *uaddr, int flags, struct futex *f)
 		return EINVAL;
 	f->ft_ps = p->p_p;
 	f->ft_off = va;
+	f->ft_pa = 0;
 	if (flags & FUTEX_PRIVATE_FLAG)
 		return 0;
 	vm_lock(vm);
 	e = uvm_lookup(vm, va);
-	if (e == NULL || !(e->e_flags & ME_SHARED)) {
+	if (e == NULL || !(e->e_flags & (ME_SHARED | ME_SHFILE))) {
 		vm_unlock(vm);
 		return 0;
 	}
@@ -63,10 +67,20 @@ futex_key(struct proc *p, uint32_t *uaddr, int flags, struct futex *f)
 			return EFAULT;
 		}
 	}
+	f->ft_pa = trunc_page(pa);
+	uvm_page_ref(f->ft_pa);
 	vm_unlock(vm);
 	f->ft_ps = NULL;
 	f->ft_off = trunc_page(pa) | (va & PAGE_MASK);
 	return 0;
+}
+
+static void
+futex_unkey(struct futex *f)
+{
+	if (f->ft_pa != 0)
+		uvm_page_unref(f->ft_pa);
+	f->ft_pa = 0;
 }
 
 static inline int
@@ -138,6 +152,7 @@ futex_wait(struct proc *p, uint32_t *uaddr, uint32_t val,
 		err = 0;
 out:
 	rw_exit_write(&ftlock);
+	futex_unkey(&f);
 	return err;
 }
 
@@ -147,14 +162,16 @@ futex_wake(struct proc *p, uint32_t *uaddr, uint32_t n, uint32_t *uaddr2,
     uint32_t m, int flags, register_t *retval)
 {
 	struct futex key, nkey, *f, *nf;
-	uint32_t count = 0;
+	uint32_t count = 0, m0 = m;
 	int err;
 
 	if ((err = futex_key(p, uaddr, flags, &key)) != 0)
 		return err;
 	if (uaddr2 != NULL && m > 0 &&
-	    (err = futex_key(p, uaddr2, flags, &nkey)) != 0)
+	    (err = futex_key(p, uaddr2, flags, &nkey)) != 0) {
+		futex_unkey(&key);
 		return err;
+	}
 	rw_enter_write(&ftlock);
 	for (f = TAILQ_FIRST(&futexq); f != NULL; f = nf) {
 		nf = TAILQ_NEXT(f, ft_entry);
@@ -168,11 +185,17 @@ futex_wake(struct proc *p, uint32_t *uaddr, uint32_t n, uint32_t *uaddr2,
 		} else if (uaddr2 != NULL && m > 0) {
 			f->ft_ps = nkey.ft_ps;
 			f->ft_off = nkey.ft_off;
+			futex_unkey(f);
+			if ((f->ft_pa = nkey.ft_pa) != 0)
+				uvm_page_ref(f->ft_pa);
 			m--;
 		} else
 			break;
 	}
 	rw_exit_write(&ftlock);
+	futex_unkey(&key);
+	if (uaddr2 != NULL && m0 > 0)
+		futex_unkey(&nkey);
 	retval[0] = count;
 	return 0;
 }
