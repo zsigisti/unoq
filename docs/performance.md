@@ -23,7 +23,7 @@ run on Linux, and by small C programs that isolate one path (examples below).
 
 ## unoq and Linux today: crux (2026-12-24)
 
-Same board, same day, the same freshly trimmed eMMC. unoq is `62cb936`, the default build, three
+Same board, same day, the same freshly trimmed eMMC. unoq is `56c9363`, the default build, three
 full runs of `crux unoq --peer` after the programs below. Linux is Arduino's own kernel
 (7.0.0-g122c2c22d838), booted once from a RAM-only root by `tools/linux-bench.sh`, two runs,
 also after the programs. The median comes first and the range in brackets. Under 3 % is a tie,
@@ -295,8 +295,8 @@ board's ANX7625 (no OCM firmware), see `known-issues.md`.
 
 ## Without the giant lock (2026-12-21)
 
-Same board and evening, `crux unoq --peer` twice each: master `be1234b` against `nogiant`
-`2f5518e`. The Linux column is from 2026-12-20.
+Same board and evening, `crux unoq --peer` twice each: master `2ed8396` against `nogiant`
+`f49db13`. The Linux column is from 2026-12-20.
 
 | Measurement | master | nogiant | Linux |
 |---|---|---|---|
@@ -330,7 +330,7 @@ The benchmark found three bugs, all fixed on the branch:
 
 ## Storage (2026-12-21)
 
-Before is `2f5518e`, after is the storage change on top of it; same board, `crux unoq`
+Before is `f49db13`, after is the storage change on top of it; same board, `crux unoq`
 twice before and three times after, the file read and the `sync` with `dd` (128 MiB,
 /home unmounted and mounted again before the read).
 
@@ -363,7 +363,7 @@ Bugs found on the way (`tests/fs/storetest` covers the first three):
 
 ## fork and memory (2026-12-22)
 
-Before is `4255e6e`. Same board, `crux unoq`; one full run after. Linux is the 2026-12-20 run.
+Before is `787152a`. Same board, `crux unoq`; one full run after. Linux is the 2026-12-20 run.
 
 | Measurement | before | after | Linux |
 |---|---|---|---|
@@ -393,7 +393,7 @@ the usual copy per page.
 
 Two bugs, one old and one new:
 - Old: a page that was read-only at fork and made writable later with `mprotect` was shared
-  between parent and child for writing. `tests/mem/forktest` fails on `4255e6e` for it.
+  between parent and child for writing. `tests/mem/forktest` fails on `787152a` for it.
 - New, fixed before the commit: a fault looked up its PTE before the table was unshared.
   When the child exited in between, the pointer led into another process's table. It crashed
   one `glocktest` run in QEMU and then none of 6. With random delays in that window it
@@ -444,7 +444,7 @@ was free before it took the address-space lock, and mapped it afterwards. Anothe
 `mmap` could get the range in between, and its memory was then thrown away. OpenBSD's
 `realloc()` grows blocks that way, so threads lost each other's data: about 8 % of
 `git pack-objects` runs crashed or read a wrong object. The check has been racy since `mmap`
-left the giant lock. Fixed in `d780c60` (122 runs without a failure); `tests/mem/thrmemtest`
+left the giant lock. Fixed in `4e67c1e` (122 runs without a failure); `tests/mem/thrmemtest`
 fails on the old kernel within seconds.
 
 ## Landed 2026-12-21 (buffer cache, exact sleeps)

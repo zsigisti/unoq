@@ -1,7 +1,7 @@
 # unoq and Linux
 
 Where unoq stands next to the Linux that Arduino ships for the same board, as of **2026-12-26**
-(unoq `21cad07`).
+(unoq `f67b6af`).
 
 - **Speed: ahead or level everywhere we measured.** 70 measurements on the same board: unoq is
   ahead in 55, level in 15 and behind in 0.
@@ -51,7 +51,7 @@ What to know before quoting this:
   save power. A program can turn that off (`PR_SET_TIMERSLACK`); we did not measure it that way.
 - **There is a newer Arduino kernel.** The image of 2026-11-09 has 7.2.11. These numbers are
   for 7.0.
-- **The measured unoq is `62cb936`,** five commits before the one above. Those fix a lost
+- **The measured unoq is `56c9363`,** five commits before the one above. Those fix a lost
   `SIGKILL` and add tests, memory statistics and these docs; the benchmarks were not run again.
 - **Not measured on both:** Wi-Fi, power use, boot time, memory use after boot, long uptimes.
 

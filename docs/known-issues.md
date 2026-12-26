@@ -25,7 +25,7 @@ first within each section.
   giant-lock hang report), mutex spin report, loader log in \EFI\unoq\efiboot.log,
   loader claims /reserved-memory from UEFI.
 - Usable RAM on the board dropped from 1777 to 1639 MiB with the bigger
-  kernel/ramdisk image. Mostly the ramdisk: since 24cbaee its frames go
+  kernel/ramdisk image. Mostly the ramdisk: since a0cc52d its frames go
   back to the pool once root is up (board 1757 -> 1800 MiB).
 
 ## Hardware ports in progress
@@ -94,14 +94,14 @@ first within each section.
   Tested by switching the PC's USB port off (sysfs, `portN/disable`).
 - Internet downloads (2026-12-24, 20-30 MB from two servers): 11-15 MB/s
   over Wi-Fi, 15-20 MB/s through the PC's bridge. The 2-2.5 MB/s seen before
-  do not happen any more; the likely cure is the TCP window fix (b7b2172).
+  do not happen any more; the likely cure is the TCP window fix (1939866).
 - USB link is CDC-NCM since 2026-11-21 (was ECM): Windows has a driver
   for it. Measured on the board with Linux cdc_ncm, 50 MiB nc with
   matching hashes: host->board 23.9 MiB/s (ECM ~20), board->host
   11.7 MiB/s (ECM 14-19). Blocks are 16 KiB to the host, 4 KiB from it
   (a 16 KiB limit halved board->host: Linux holds the ACKs back); host
   cdc_ncm tx_timer_usecs made no difference. Since 2026-11-28 the NCM
-  endpoints run 16-TRB rings in an uncached page (4400be6): 100 MiB with
+  endpoints run 16-TRB rings in an uncached page (75cef1d): 100 MiB with
   matching hashes, host->board 28.9 MiB/s, board->host 42 MiB/s. The
   rings must stay uncached; four TRBs share a cache line (see dwc3.c).
 - Blocks from the host are 8 KiB with at most 5 frames since
@@ -116,13 +116,13 @@ first within each section.
   16 KiB + cap 10 30.6-31.0 / 37.6-39.2. Windows with the new limits is
   not re-tested.
 - The "NCM collapse" (0.4-1.5 MiB/s and three hangs, seen 2026-12-03 on
-  DEVIN kernels) does not reproduce on master (81a35b0 kernel), tested
+  DEVIN kernels) does not reproduce on master (6ed7b75 kernel), tested
   2026-12-11 on laptop53: direct 10.0.0.x link and duo-netd LAN routing,
   the old usb-bench `nc -l | hassh64` method, after a host-side
   re-enumeration, and 100 MiB each way at once (35 MiB/s combined), no
   hang. DEVIN's own 74e7167 says its uncached NCM data buffers
   (049b335/1cccee3) hung the kernel under NCM load; they never reached
-  master. The slow d6c46a2 run stays unexplained (its
+  master. The slow e875b85 run stays unexplained (its
   build tree is gone, so whether it used another checkout's headers
   through absolute obj/ symlinks can't be checked). Host gotchas
   that look like a dead link: ufw drops the board's inbound connections
@@ -155,7 +155,7 @@ first within each section.
   undocumented power/clock condition. USB2 (HS NCM ~29/42 MiB/s)
   unaffected: D+/D- do not pass through the ANX crossbar.
   TCPC_SWITCH sweep 2026-12-02 (branch DEVIN-usbss, kernel
-  a675528-dirty): bypass attempt — drove all 144 combos of the
+  827e08b-dirty): bypass attempt — drove all 144 combos of the
   crossbar registers TCPC_SWITCH_0/1 (0xB4/0xB5 on the TCPC slave
   0x58) with the `anxswitch` boot flag while the DWC3 SS PHY was up
   (`usbss`), one combo per ~260 ms timeout, watching GDBGLTSSM (SS
@@ -237,9 +237,9 @@ first within each section.
   dhcpleased sends DISCOVERs into a closed link until the host opens it,
   and boot waits the full 5 s whenever the host side has no DHCP server.
 - resolvd and the libevent programs (dhcpleased, tmux) use the kernel's
-  kqueue (OpenBSD kern_event.c, 24da2fb); userland/kqshim is gone.
+  kqueue (OpenBSD kern_event.c, 36d74d7); userland/kqshim is gone.
 - dhcpleased (and any program calling setproctitle) died of SIGSEGV
-  from 2026-12-19 until 87a35df: vm.psstrings pointed at a bare stack
+  from 2026-12-19 until 3d6cb98: vm.psstrings pointed at a bare stack
   top, so rc always used the static fallbacks. Fixed; QEMU leases again.
 - bpf: `/dev/bpf` is a cloning device (spec_open_clone in
   spec_vnops.c, 255 units). There is no vdevgone(): when an interface
@@ -328,7 +328,7 @@ first within each section.
   `sys/dev/qcom/qcwcn_if.c`.
 
 - The board reset itself once during an upgrade (2026-12-23, kernel of
-  a0e0b05), while about 80 MB went to the ESP; it repaired its root and came
+  76a0d86), while about 80 MB went to the ESP; it repaired its root and came
   back on the known-good kernel.  No message was kept.  Not reproduced: six
   rounds of the same load on the next kernel, which also has the execve()
   fix below, were clean.  Whether that was the cause is not known.

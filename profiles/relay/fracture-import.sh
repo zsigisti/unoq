@@ -19,7 +19,7 @@ set -e
 n=$1
 case $n in [1-9]) ;; *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 1;; esac
 EDGE=${EDGE:-fracture-a}
-EDGE_IP=${EDGE_IP:-203.0.113.137}
+EDGE_IP=${EDGE_IP:-$(ssh -G "$EDGE" | sed -n 's/^hostname //p')}
 port=$((51830 + n)) socks=$((1082 + n)) table=$((5100 + n))
 ifn=wgr$n net=10.50.$n
 

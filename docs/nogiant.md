@@ -65,7 +65,7 @@ hour of mixed load, `fsck` of root and /home.
 
 ## Progress
 
-- **Step 1, VM** (39233e6): faults take the address-space lock shared;
+- **Step 1, VM** (c4b8192): faults take the address-space lock shared;
   PTE changes under `pm_lock`; `pmap_prepare()` builds tables before.
 - **Step 2, processes**: `proctree_mtx` (process/thread lists, groups,
   sessions, parent links, tty `t_pgrp`/`t_session`, SIGIO ownership,
@@ -173,7 +173,7 @@ hour of mixed load, `fsck` of root and /home.
   512 MiB guest is marginal (0-9 500 pages actually reach swap, so
   "pages went to swap" fails some runs; its errno is stale); swaptest 420
   passes.  schedtest `scale` fails (4 procs reach 1.8-2.5x): the same on
-  93a0814, so QEMU, not this work.  Don't run swaptest on `/swapfile`
+  c40a384, so QEMU, not this work.  Don't run swaptest on `/swapfile`
   with -m 512M: root is a tmpfs ramdisk, so filling it runs the guest out
   of RAM (processes then die with SIGSEGV, not ENOSPC).
 - **Step 7, drivers**: the disk layer serializes a driver's `dk_ioctl`

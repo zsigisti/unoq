@@ -50,7 +50,7 @@ named) creates files and keeps them, to check the inode cache cap.
 
 ## Findings
 
-- **Loader: 128 MiB lost on every try boot** (85f992a). The loader read
+- **Loader: 128 MiB lost on every try boot** (0d2f427). The loader read
   `unoq.efi` into a buffer it never freed, and the kernel saw it as
   reserved. This was the board's "usable RAM 1777 -> 1639 MiB" drop.
   Takes effect once a fixed loader is `good.efi`.

@@ -76,7 +76,7 @@ What the long ones are:
 
 - **Block I/O is synchronous.** `vioblk` (QEMU) still polls the used
   ring under the lock. `sdhc` (eMMC, the board) sleeps on its interrupt
-  with the giant lock dropped since 44cecee, but the transfer still runs
+  with the giant lock dropped since f5c1450, but the transfer still runs
   in the caller, one request per disk (`dk_busy`), so nothing overlaps.
   Before that it polled the interrupt status for up to 2 s per command
   (`wait_status`). Every `bread`/`bwrite`, and every swap page (two

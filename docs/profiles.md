@@ -93,7 +93,7 @@ Setting one up:
    `rsocks1`, a SOCKS5 lane on 10.40.0.1:1083 for wg1 peers (VPN clients,
    datasaver) that goes out through the relay. OCI's security list must
    also allow UDP 51831 in; that's a console change.
-3. On the relay: `relayctl init 203.0.113.137:51831 <edge key> 10.50.1.2/30
+3. On the relay: `relayctl init <edge IP>:51831 <edge key> 10.50.1.2/30
    10.50.1.1`, as the import script prints it. The private key is made on
    the relay and stays there (`/etc/hostname.wg0`, mode 600). Give the
    printed public key to the import script.
