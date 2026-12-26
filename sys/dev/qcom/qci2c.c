@@ -1051,8 +1051,8 @@ anx7625_probe(void)
 #define GPIO_CTRL_1	0x48
 #define  FLASH_WP_BIT	0x08	/* 1 = WP pin released */
 
-/* The vendor's firmware images (anx7625_ocm_mi2.c) are proprietary and are
- * not in the public repository; weak, so the kernel links without them. */
+/* The vendor's firmware images (anx7625_ocm_mi2.c) are proprietary;
+ * weak, so the kernel links without them, too. */
 #define OCM_IMAGE	__attribute__((weak))
 extern const uint8_t anx7625_ocm_main[] OCM_IMAGE;
 extern const unsigned anx7625_ocm_main_len OCM_IMAGE;

@@ -188,5 +188,6 @@ The images are made by `tools/media/terminal.py` (QEMU recordings) and `tools/me
 
 MIT for unoq's own code, see [LICENSE](LICENSE). Third-party code keeps its own license:
 `contrib/` (OpenBSD's per-file BSD-style licenses, GNU mtools under GPL), files imported
-from OpenBSD that carry their own header. The ANX7625 vendor firmware
-(`sys/dev/qcom/anx7625_ocm_mi2.c`) is not covered and not published; the kernel builds without it.
+from OpenBSD that carry their own header. The ANX7625 firmware
+(`sys/dev/qcom/anx7625_ocm_mi2.c`) is Analogix's and not under the MIT license; the kernel also builds
+without it.
