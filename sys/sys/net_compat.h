@@ -64,7 +64,6 @@ static inline long lmin(long a, long b) { return a < b ? a : b; }
 static inline u_long ulmax(u_long a, u_long b) { return a > b ? a : b; }
 
 /* ---- sys/malloc.h ---- */
-#define M_CANFAIL	0x0004
 #define M_PCB		4
 #define M_RTABLE	5
 #define M_IFADDR	9

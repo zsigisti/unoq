@@ -3,6 +3,7 @@
 #include <sys/types.h>
 #define M_WAITOK	0x0001
 #define M_NOWAIT	0x0002
+#define M_CANFAIL	0x0004	/* with M_WAITOK: NULL, not a panic */
 #define M_ZERO		0x0008
 #define M_DEVBUF	2
 #define M_TEMP		127

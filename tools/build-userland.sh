@@ -224,6 +224,10 @@ extra_filemaptest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/filemaptest tests/mem/filemaptest.c
 }
 
+extra_tmpfstest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/tmpfstest tests/fs/tmpfstest.c
+}
+
 extra_smpstress() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/smpstress tests/smp/smpstress.c -lpthread
 }

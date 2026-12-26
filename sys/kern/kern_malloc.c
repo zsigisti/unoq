@@ -226,7 +226,7 @@ malloc_site(size_t size, int flags, uintptr_t ra)
 			spin_unlock(&mlock);
 			npa = kmem_pages(0, flags);
 			if (npa == 0) {
-				if (flags & M_NOWAIT)
+				if (flags & (M_NOWAIT | M_CANFAIL))
 					return NULL;
 				panic("malloc: out of memory");
 			}
@@ -259,7 +259,7 @@ malloc_site(size_t size, int flags, uintptr_t ra)
 		int o = order_for(need);
 		paddr_t pa = kmem_pages(o, flags);
 		if (pa == 0) {
-			if (flags & M_NOWAIT)
+			if (flags & (M_NOWAIT | M_CANFAIL))
 				return NULL;
 			panic("malloc: out of memory (%zu bytes)", size);
 		}

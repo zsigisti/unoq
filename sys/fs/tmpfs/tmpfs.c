@@ -1,7 +1,8 @@
 /*
  * tmpfs: everything in RAM.  Used for the root file system (populated
- * from the boot ramdisk) and for /tmp.  File data lives in a sparse
- * array of physical pages reached through the DMAP.
+ * from the boot ramdisk) and for /tmp.  File data lives in physical pages
+ * reached through the DMAP: a sparse array for the first 2 MB, then a
+ * table of such arrays, one page each.
  */
 #include <sys/systm.h>
 #include <sys/malloc.h>
@@ -45,13 +46,18 @@ struct tmpnode {
 			int nentries;
 		} dir;
 		struct {
-			paddr_t	*pages;
+			paddr_t	*pages;		/* the first PTAB ones */
 			size_t	 npages;	/* slots in pages[] */
-			size_t	 nused;		/* ... that hold a page */
+			paddr_t	**more;		/* the rest, PTAB each */
+			size_t	 nmore;		/* slots in more[] */
+			size_t	 nused;		/* pages in both */
 		} reg;
 		char	*link;
 	} tn_u;
 };
+
+#define PTAB	(PAGE_SIZE / sizeof(paddr_t))
+#define MAXTAB	(32 * 1024)		/* more[]: files up to 64 GB */
 
 struct tmpmount {
 	ino_t		 tm_nextino;
@@ -63,6 +69,102 @@ struct tmpmount {
 static const struct vops tmpfs_vops;
 extern const struct vops spec_vops;		/* devices on tmpfs */
 static dev_t tmpfs_nextdev = 0x100;
+void	buf_bcstats(int64_t *, int64_t *, int64_t *);
+size_t	tmpfs_avail(void);
+
+/*
+ * Pages a file may still take.  Nothing can take them back but removing the
+ * file, so the last 1/16 of memory stays for programs and for malloc(9),
+ * which panics when there is none.  The buffer cache counts as free: it
+ * shrinks when asked.
+ */
+size_t
+tmpfs_avail(void)
+{
+	int64_t nb, cache, dirty;
+	size_t total, nfree;
+
+	uvm_page_stats(&total, &nfree);
+	buf_bcstats(&nb, &cache, &dirty);
+	nfree += cache;
+	return nfree > total / 16 ? nfree - total / 16 : 0;
+}
+
+static paddr_t
+page_get(void)
+{
+	size_t total, nfree;
+	paddr_t pa;
+
+	uvm_page_stats(&total, &nfree);
+	if (nfree > total / 8 && (pa = uvm_pages_alloc(0, UVM_ZERO)) != 0)
+		return pa;
+	return tmpfs_avail() > 0 ? uvm_page_alloc_wait(UVM_ZERO) : 0;
+}
+
+/* Where page pg of a file is kept; NULL: nowhere yet, a hole. */
+static paddr_t *
+reg_slot(struct tmpnode *tn, size_t pg)
+{
+	if (pg < PTAB)
+		return pg < tn->tn_u.reg.npages ? &tn->tn_u.reg.pages[pg] :
+		    NULL;
+	if (pg / PTAB - 1 >= tn->tn_u.reg.nmore ||
+	    tn->tn_u.reg.more[pg / PTAB - 1] == NULL)
+		return NULL;
+	return &tn->tn_u.reg.more[pg / PTAB - 1][pg % PTAB];
+}
+
+/* arr of *n slots of size sz, made to hold slot want */
+static int
+grow(void **arr, size_t *n, size_t sz, size_t want, size_t min)
+{
+	size_t nn = MAX(min, *n * 2);
+	void *np;
+
+	if (want < *n)
+		return 0;
+	while (nn <= want)
+		nn *= 2;
+	np = malloc(nn * sz, M_DEVBUF, M_WAITOK | M_CANFAIL | M_ZERO);
+	if (np == NULL)
+		return ENOSPC;
+	if (*arr != NULL)
+		memcpy(np, *arr, *n * sz);
+	free(*arr, M_DEVBUF, 0);
+	*arr = np;
+	*n = nn;
+	return 0;
+}
+
+/* reg_slot(), and the slot is made when there is none */
+static int
+reg_mkslot(struct tmpnode *tn, size_t pg, paddr_t **slot)
+{
+	size_t t = pg / PTAB - 1;
+	paddr_t pa;
+	int err;
+
+	if ((*slot = reg_slot(tn, pg)) != NULL)
+		return 0;
+	if (pg < PTAB)
+		err = grow((void **)&tn->tn_u.reg.pages,
+		    &tn->tn_u.reg.npages, sizeof(paddr_t), pg, 16);
+	else if (t >= MAXTAB)
+		err = EFBIG;
+	else
+		err = grow((void **)&tn->tn_u.reg.more, &tn->tn_u.reg.nmore,
+		    sizeof(paddr_t *), t, 16);
+	if (err)
+		return err;
+	if (pg >= PTAB) {
+		if ((pa = page_get()) == 0)
+			return ENOSPC;
+		tn->tn_u.reg.more[t] = (paddr_t *)PHYS_TO_DMAP(pa);
+	}
+	*slot = reg_slot(tn, pg);
+	return 0;
+}
 
 static struct tmpnode *
 node_alloc(struct mount *mp, enum vtype type, mode_t mode, uid_t uid,
@@ -84,23 +186,42 @@ node_alloc(struct mount *mp, enum vtype type, mode_t mode, uid_t uid,
 	return tn;
 }
 
+/* tab[from..n) let go */
+static void
+slots_free(struct tmpnode *tn, paddr_t *tab, size_t from, size_t n)
+{
+	for (size_t i = from; i < n; i++)
+		if (tab[i]) {
+			uvm_page_free_pa(tab[i]);
+			tab[i] = 0;
+			tn->tn_u.reg.nused--;
+		}
+}
+
 static void
 reg_truncate(struct tmpnode *tn, off_t len)
 {
 	size_t keep = howmany(len, PAGE_SIZE);
+	paddr_t *slot;
 
-	for (size_t i = keep; i < tn->tn_u.reg.npages; i++)
-		if (tn->tn_u.reg.pages[i]) {
-			uvm_page_free_pa(tn->tn_u.reg.pages[i]);
-			tn->tn_u.reg.pages[i] = 0;
-			tn->tn_u.reg.nused--;
+	slots_free(tn, tn->tn_u.reg.pages, keep, tn->tn_u.reg.npages);
+	for (size_t t = 0; t < tn->tn_u.reg.nmore; t++) {
+		paddr_t *tab = tn->tn_u.reg.more[t];
+		size_t first = (t + 1) * PTAB;
+
+		if (tab == NULL || keep >= first + PTAB)
+			continue;
+		slots_free(tn, tab, keep > first ? keep - first : 0, PTAB);
+		if (keep <= first) {
+			uvm_page_free_pa(DMAP_TO_PHYS((vaddr_t)tab));
+			tn->tn_u.reg.more[t] = NULL;
 		}
+	}
 	/* zero the tail of the last kept page */
-	if (len % PAGE_SIZE && keep > 0 && keep <= tn->tn_u.reg.npages &&
-	    tn->tn_u.reg.pages[keep - 1]) {
+	if (len % PAGE_SIZE && (slot = reg_slot(tn, keep - 1)) != NULL &&
+	    *slot) {
 		size_t off = len % PAGE_SIZE;
-		memset((char *)PHYS_TO_DMAP(tn->tn_u.reg.pages[keep - 1]) + off,
-		    0, PAGE_SIZE - off);
+		memset((char *)PHYS_TO_DMAP(*slot) + off, 0, PAGE_SIZE - off);
 	}
 	tn->tn_size = len;
 }
@@ -111,6 +232,7 @@ node_free(struct tmpnode *tn)
 	if (tn->tn_type == VREG) {
 		reg_truncate(tn, 0);
 		free(tn->tn_u.reg.pages, M_DEVBUF, 0);
+		free(tn->tn_u.reg.more, M_DEVBUF, 0);
 	} else if (tn->tn_type == VLNK)
 		free(tn->tn_u.link, M_DEVBUF, 0);
 	free(tn, M_DEVBUF, sizeof(*tn));
@@ -221,6 +343,8 @@ tmpfs_create(struct vnode *dvp, struct componentname *cn, struct vattr *va,
 		return ENOENT;
 	if (dir_find(dn, cn))
 		return EEXIST;
+	if (tmpfs_avail() == 0)		/* small, but there can be many */
+		return ENOSPC;
 	tn = node_alloc(dvp->v_mount, va->va_type, va->va_mode,
 	    p->p_ucred->cr_uid, dn->tn_gid);
 	tn->tn_rdev = va->va_rdev == (dev_t)VNOVAL ? 0 : va->va_rdev;
@@ -390,10 +514,11 @@ tmpfs_read(struct vnode *vp, struct uio *uio, int ioflag)
 		size_t pg = uio->uio_offset / PAGE_SIZE;
 		size_t off = uio->uio_offset % PAGE_SIZE;
 		size_t n = MIN(PAGE_SIZE - off, uio->uio_resid);
+		paddr_t *slot = reg_slot(tn, pg);
 		n = MIN(n, (size_t)(tn->tn_size - uio->uio_offset));
-		if (pg < tn->tn_u.reg.npages && tn->tn_u.reg.pages[pg])
-			err = uiomove((char *)PHYS_TO_DMAP(
-			    tn->tn_u.reg.pages[pg]) + off, n, uio);
+		if (slot != NULL && *slot)
+			err = uiomove((char *)PHYS_TO_DMAP(*slot) + off, n,
+			    uio);
 		else
 			err = uiomove((void *)zero, MIN(n, sizeof(zero)), uio);
 		if (err)
@@ -419,28 +544,21 @@ tmpfs_write(struct vnode *vp, struct uio *uio, int ioflag)
 		size_t off = uio->uio_offset % PAGE_SIZE;
 		size_t n = MIN(PAGE_SIZE - off, uio->uio_resid);
 
-		if (pg >= tn->tn_u.reg.npages) {
-			size_t nn = MAX(16, tn->tn_u.reg.npages * 2);
-			while (nn <= pg)
-				nn *= 2;
-			paddr_t *np = malloc(nn * sizeof(paddr_t), M_DEVBUF,
-			    M_WAITOK | M_ZERO);
-			if (tn->tn_u.reg.pages)
-				memcpy(np, tn->tn_u.reg.pages,
-				    tn->tn_u.reg.npages * sizeof(paddr_t));
-			free(tn->tn_u.reg.pages, M_DEVBUF, 0);
-			tn->tn_u.reg.pages = np;
-			tn->tn_u.reg.npages = nn;
-		}
-		if (tn->tn_u.reg.pages[pg] == 0) {
-			paddr_t pa = uvm_pages_alloc(0, UVM_ZERO);
-			if (pa == 0)
-				return ENOSPC;
-			tn->tn_u.reg.pages[pg] = pa;
+		paddr_t *slot;
+
+		if ((err = reg_mkslot(tn, pg, &slot)) != 0)
+			break;
+		if (*slot == 0) {
+			paddr_t pa = page_get();
+
+			if (pa == 0) {
+				err = ENOSPC;
+				break;
+			}
+			*slot = pa;
 			tn->tn_u.reg.nused++;
 		}
-		err = uiomove((char *)PHYS_TO_DMAP(tn->tn_u.reg.pages[pg]) +
-		    off, n, uio);
+		err = uiomove((char *)PHYS_TO_DMAP(*slot) + off, n, uio);
 		if (err)
 			break;
 		if (uio->uio_offset > tn->tn_size)

@@ -1319,6 +1319,8 @@ done:
 #include <sys/statfs.h>
 #include <uvm/uvm_page.h>
 
+size_t	tmpfs_avail(void);
+
 static void
 fill_statfs(struct mount *mp, struct statfs *sf)
 {
@@ -1330,7 +1332,7 @@ fill_statfs(struct mount *mp, struct statfs *sf)
 	sf->f_bsize = sf->f_iosize = PAGE_SIZE;
 	/* memory file systems share RAM: report it */
 	sf->f_blocks = total;
-	sf->f_bfree = sf->f_bavail = freep;
+	sf->f_bfree = sf->f_bavail = tmpfs_avail();
 	sf->f_files = 1 << 20;
 	sf->f_ffree = sf->f_favail = (1 << 20) - 1000;
 	sf->f_fsid[0] = (int32_t)mp->mnt_dev;
