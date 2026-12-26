@@ -61,7 +61,7 @@ partition, and a kernel only becomes the default after it has booted once
 
 **Writing programs.** Build C programs with `tools/xcc`, a cross-compiler wrapper against the
 sysroot. A program written for OpenBSD arm64 runs as it is. Static Linux aarch64 binaries
-also start, through a small syscall translation layer (about 106 calls).
+also start, through a small syscall translation layer (115 calls, one thread).
 
 ## Results
 
@@ -87,11 +87,14 @@ Measured on the board unless it says QEMU.
 ## unoq and Linux
 
 Same board, same day, the same freshly trimmed eMMC, against the Linux that Arduino ships for
-it (kernel 7.0). In 31 kernel measurements and 39 of real programs, unoq is ahead or level
-in every one. **Level** are 15 of the 70: the CPU score, memory bandwidth, zstd -3, Lua, tcc on
+it (kernel 7.0). In 31 kernel measurements and 39 of real programs, unoq is ahead in 55 of 70 and
+behind in none. **Level** are the other 15: the CPU score, memory bandwidth, zstd -3, Lua, tcc on
 one big file and `git status`, where the kernel has little to do, TCP over USB, and `git clone`
-and `gc` on the eMMC. These are the clear wins; every result and what to keep in mind is in
-**[docs/performance.md](docs/performance.md)**.
+and `gc` on the eMMC. These are the clear wins; every result is in [performance.md](docs/performance.md).
+
+That is speed. In drivers, programs and proven reliability Linux is far ahead: unoq has no GPU,
+display, camera, video or USB host support, for a start. **[docs/linux.md](docs/linux.md)** has the
+whole comparison, part by part.
 
 | Real programs | unoq | Linux | |
 |---|---|---|---|
@@ -108,7 +111,7 @@ and `gc` on the eMMC. These are the clear wins; every result and what to keep in
 
 | Kernel | unoq | Linux | |
 |---|---|---|---|
-| Wake up from a 2 ms sleep, late by | 2.6 us | 59 us | **23×** |
+| Wake up from a 2 ms sleep, late by (Linux adds up to 50 us on purpose, [why](docs/linux.md#speed)) | 2.6 us | 59 us | **23×** |
 | Start a program (fork + exec + wait) | 273 us | 1.36 ms | **5.0×** |
 | Fork a process with 256 MiB in use | 0.17 ms | 0.64 ms | **3.7×** |
 | 4 processes touching new memory | 9562/s | 2744/s | **3.5×** |
@@ -129,7 +132,7 @@ and `gc` on the eMMC. These are the clear wins; every result and what to keep in
 ## Design
 
 ```
-sys/            kernel (about 154k lines, most of it the imported OpenBSD network stack)
+sys/            kernel (about 233k lines, more than half of it OpenBSD's network and Wi-Fi stack)
   arch/arm64    boot, MMU, exceptions, syscall entry
   kern, uvm     processes, VFS, VM with swap, linuxulator (sys_linux.c)
   dev/          qcom (clocks, regulators, GENI UART/I2C, eMMC), usb (dwc3), virtio
@@ -173,7 +176,8 @@ The images are made by `tools/media/terminal.py` (QEMU recordings) and `tools/me
 
 | | |
 |---|---|
-| [performance.md](docs/performance.md) | every measurement, how to repeat it, the comparison with Linux |
+| [linux.md](docs/linux.md) | unoq next to Linux: speed, hardware, features, security, reliability |
+| [performance.md](docs/performance.md) | every measurement and how to repeat it |
 | [known-issues.md](docs/known-issues.md) | what does not work, kept current |
 | [profiles.md](docs/profiles.md) | the base, relay and infer images |
 | [netport.md](docs/netport.md) | how OpenBSD's network stack was ported |

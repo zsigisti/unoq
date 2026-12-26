@@ -1,6 +1,7 @@
 # Performance
 
-The tables compare unoq with the Linux that Arduino ships, losses included.
+The tables compare unoq with the Linux that Arduino ships, losses included. Hardware, features,
+security and reliability are compared in [linux.md](linux.md).
 
 Everything here was measured on the board (Arduino UNO Q: Qualcomm QRB2210, 4 × Cortex-A53,
 2 GB RAM, eMMC, USB 2.0 to a Linux host) unless it says QEMU. Each section says how to
@@ -68,6 +69,9 @@ Read these with care:
   answering for those without reading its flash. For blocks with data it is 178 us on unoq and
   211 us on Linux, **1.19×**. Linux takes 211 us for free ones, too: the limit is in its driver
   (`docs/perf-data/rand4k.txt`).
+- **2 ms sleep wakes late.** By default Linux lets ordinary threads sleep up to 50 us longer
+  (timer slack, to save power), so most of its 59 us is a setting. A program can change it with
+  `PR_SET_TIMERSLACK`; crux does not, and it was not measured that way.
 - **TCP over USB, board to host** is at the limit of the USB 2.0 link on both.
 - **The CPU score and STREAM** measure the processor and the memory. A kernel can only get in
   the way there, and neither does.
