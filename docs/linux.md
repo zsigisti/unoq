@@ -128,9 +128,9 @@ unoq speaks OpenBSD's arm64 system call interface: 211 of its 220 calls exist. T
 | | unoq | Linux |
 |---|---|---|
 | On the board | about 200 programs: OpenBSD's base tools, `ksh`, `vi`, `mg`, `tmux`, `top`, `ssh`, `tcpdump`, and our tests | a full Debian |
-| Getting more | cross-compile it on a PC with `tools/xcc`, or Rust with `tools/rust/build.sh` | `apt` |
-| Known to work | git, SQLite, Redis, Lua, tcc, zstd, dash ([the benchmark](performance.md#real-programs-2026-12-24)) | everything packaged |
-| Not on the board | a compiler, Python, `awk`, `curl`, a package manager, anything graphical | |
+| Getting more | [`pkg install`](packages.md): OpenBSD's packages, about 12 900. Or cross-compile on a PC with `tools/xcc`, Rust with `tools/rust/build.sh` | `apt` |
+| Known to work | about 50 packages tried, among them Python, Node.js, Go, Java, gcc, PostgreSQL, nginx, ffmpeg ([the list](packages.md#what-was-tried)) | everything packaged |
+| Not in the image | a compiler, Python, `curl`: one `pkg` command each. Nothing graphical | |
 | The other system's programs | static Linux programs with one thread, through 115 translated calls. musl works, Debian's glibc crashes at start | none of unoq's |
 
 ## Security

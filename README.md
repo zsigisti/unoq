@@ -59,6 +59,9 @@ partition, and a kernel only becomes the default after it has booted once
 (`good.efi`). Boot options (`msgbuf=`, `qcuart`, `qcrpm`, `usbss`, ...) are listed in the
 [documentation](#documentation).
 
+**Installing programs.** `pkg install git python%3` on the board: OpenBSD's own arm64 packages run
+unchanged, and `pkg setup comp` brings a C and C++ compiler ([packages.md](docs/packages.md)).
+
 **Writing programs.** Build C programs with `tools/xcc`, a cross-compiler wrapper against the
 sysroot. A program written for OpenBSD arm64 runs as it is. Static Linux aarch64 binaries
 also start, through a small syscall translation layer (115 calls, one thread).
@@ -177,6 +180,7 @@ The images are made by `tools/media/terminal.py` (QEMU recordings) and `tools/me
 | | |
 |---|---|
 | [linux.md](docs/linux.md) | unoq next to Linux: speed, hardware, features, security, reliability |
+| [packages.md](docs/packages.md) | installing programs, and which ones were tried |
 | [performance.md](docs/performance.md) | every measurement and how to repeat it |
 | [known-issues.md](docs/known-issues.md) | what does not work, kept current |
 | [profiles.md](docs/profiles.md) | the base, relay and infer images |

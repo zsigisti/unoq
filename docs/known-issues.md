@@ -286,6 +286,13 @@ first within each section.
   LC_CTYPE and fall back to ASCII.
 - sysv_test prints `signal 11` on purpose (the SHM_RDONLY write test).
 
+## Packages (2026-12-26, [packages.md](packages.md))
+- Not tried: anything graphical, `rcctl` with a service that needs a login
+  class of its own, and moving to the next OpenBSD release (that needs its
+  `libc` in contrib/ first; `/usr/share/pkg/release` follows the libc).
+- All test groups of `pkgtest.sh` at once need more than the 3.5 GB root.
+- `pkg remove` cannot take out what `pkg setup comp` brought (620 MB).
+
 ## Kernel
 - top(1)'s memory line has no active/inactive split (there are no page
   queues): every used page counts as active. CPU states come from the
@@ -294,10 +301,19 @@ first within each section.
   (docs/nogiant.md has the lock map). Board-only drivers (qcuart, gpio,
   SPMI RTC, qcgcc, qcrpm) were checked by reading, not tested on SMP
   hardware yet. kqueue, ptrace and ktrace are implemented.
-- No page cache: the pagedaemon drops clean file pages (read back on the
-  next touch) instead of sharing them. A private mapping of a non-executable
+- Shared file mappings have one set of pages per file since 2026-12-26
+  (sys/uvm/uvm_vnode.c), which read(2) and write(2) see too; before, each
+  process had its own snapshot. Private mappings still have no page cache:
+  the pagedaemon drops clean file pages (read back on the next touch)
+  instead of sharing them. A private mapping of a non-executable
   file sees later changes to the file in the pages it had dropped.
   Executable mappings are protected by ETXTBSY instead.
+- Fixed 2026-12-26: any user could panic the kernel by writing past 1 GB
+  into a file in /tmp (its page table needed 8 MB in one piece, more than
+  the allocator has), and filling /tmp left malloc(9) nothing. Now files go
+  to 64 GB, and a tmpfs is full (ENOSPC, and df says so) while 1/16 of
+  memory is still free. Test: `tmpfstest`.
+- No `hw.sensors`: btop and others show no temperature.
 
 - Static Linux binaries linked with Debian's glibc crash at start in the Linux
   translation layer (null pointer). set_robust_list and rseq are not
