@@ -1,0 +1,22 @@
+# "pkg setup comp", from the base set: clang, the linker, binutils and what
+# every program is linked with.
+./usr/lib/*crt*.o
+./usr/lib/libcompiler_rt.a
+./usr/lib/libLLVM.so.*
+./usr/bin/c++
+./usr/bin/cc
+./usr/bin/clang
+./usr/bin/clang++
+./usr/bin/clang-cpp
+./usr/bin/cpp
+./usr/bin/ld*
+./usr/bin/ar
+./usr/bin/nm
+./usr/bin/objcopy
+./usr/bin/size
+./usr/bin/strings
+./usr/bin/strip
+./usr/bin/mkdep
+./usr/bin/tsort
+./usr/libdata/perl5/LT
+./usr/libdata/perl5/LT.pm

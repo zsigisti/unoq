@@ -4,8 +4,19 @@
 # /etc/rc.conf.local (local, kept across upgrades).
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export PATH
+# rcctl(8) writes what it sets without quotes ("pkg_scripts=redis nginx"),
+# and rc.subr takes the line as it is, up to a comment; so do we
+rcctl_vars='pkg_scripts|[A-Za-z0-9_]+_(class|execdir|flags|logger|rtable|timeout|user)'
 for f in /etc/rc.conf /etc/rc.conf.profile /etc/rc.conf.local; do
-	[ -f $f ] && . $f
+	[ -f $f ] && if [ -x /usr/sbin/rcctl ]; then
+		eval "$(sed -E "/^($rcctl_vars)=[^\"']/{
+			s/[[:blank:]]*#.*//
+			s/'/'\\\\''/g
+			s/^([^=]*)=(.*)\$/\1='\2'/
+		}" $f)"
+	else
+		. $f
+	fi
 done
 yes() { case $1 in [Yy][Ee][Ss]) return 0;; esac; return 1; }
 
@@ -23,6 +34,9 @@ clock_save() {
 # reboot(8) and halt run "rc shutdown"
 if [ "$1" = shutdown ]; then
 	[ -x /etc/rc.shutdown ] && . /etc/rc.shutdown
+	# packages' services, last started first
+	r=; for s in $pkg_scripts; do r="$s $r"; done
+	for s in $r; do [ -x /etc/rc.d/$s ] && /etc/rc.d/$s stop; done
 	clock_save
 	[ -d /var/crash ] && : > /var/crash/clean
 	exit 0
@@ -337,6 +351,13 @@ if yes "$bluetooth" && [ -x /usr/sbin/btd ] && [ -c /dev/ttyQ2 ]; then
 	btd >/dev/null 2>/var/log/btd &		# takes 1.5 s, nobody waits
 fi
 yes "$duo" && [ -x /usr/local/duo/autostart ] && /usr/local/duo/autostart
+# packages (pkg(8)): where their libraries are, then the services that
+# "rcctl enable" chose, in the background because some take seconds
+[ -f /etc/shells ] || printf '/bin/sh\n/bin/ksh\n' > /etc/shells
+[ -x /sbin/ldconfig ] && ldconfig /usr/local/lib /usr/X11R6/lib 2>/dev/null
+[ -n "$pkg_scripts" ] && for s in $pkg_scripts; do
+	[ -x /etc/rc.d/$s ] && /etc/rc.d/$s start
+done &
 [ -f /etc/rc.local ] && . /etc/rc.local
 # last: from here on gpio(4) only reaches the gpio_pins above
 [ "${securelevel:-0}" -gt 0 ] && [ -x /sbin/sysctl ] &&

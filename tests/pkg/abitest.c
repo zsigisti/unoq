@@ -1,0 +1,233 @@
+/*
+ * abitest: what OpenBSD's packages need from the kernel, beyond what the
+ * base programs use.  Each check was a package that failed.
+ *
+ *   /dev/fd/N, /dev/stdin		pkg_add, shells' <(...)
+ *   issetugid(2)			programs started by su and doas
+ *   W^X, and the wxneeded mark		node, java, erlang
+ *   setproctitle(3) in KERN_PROC_ARGS	rcctl check (nginx, redis)
+ *   KERN_PROC_ENV, long arguments	ps -e, java's command line
+ *   kern.cp_time2, hw.diskstats, ...	htop, btop (hw.sensors must end)
+ *   AT_HWCAP				openssl and other CPU dispatch
+ *
+ * abitest-wx is the same program linked with -z wxneeded.
+ */
+#include <sys/types.h>
+#include <sys/time.h>
+#include <sys/disk.h>
+#include <sys/mman.h>
+#include <sys/sched.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/wait.h>
+#include <uvm/uvmexp.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <unistd.h>
+
+static int passed, failed;
+
+#define CHECK(name, cond, ...) do {					\
+	if (cond) {							\
+		printf("PASS %s\n", name);				\
+		passed++;						\
+	} else {							\
+		printf("FAIL %s: ", name);				\
+		printf(__VA_ARGS__);					\
+		printf("\n");						\
+		failed++;						\
+	}								\
+	fflush(stdout);							\
+} while (0)
+
+static int
+wx(void)
+{
+	void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+	    MAP_PRIVATE | MAP_ANON, -1, 0);
+	unsigned int *w = p;
+
+	if (p == MAP_FAILED)
+		return errno;
+	w[0] = 0x528000e0;	/* mov w0, #7 */
+	w[1] = 0xd65f03c0;	/* ret */
+	__builtin___clear_cache((char *)w, (char *)(w + 2));
+	return ((int (*)(void))p)() == 7 ? 0 : -1;
+}
+
+/* argv or environment of pid as one line; how many through *np */
+static char *
+args(pid_t pid, int what, int *np)
+{
+	static char buf[128 * 1024], out[64 * 1024];
+	int mib[4] = { CTL_KERN, KERN_PROC_ARGS, pid, what };
+	size_t len = sizeof(buf);
+	char **v = (char **)buf;
+
+	out[0] = 0;
+	*np = 0;
+	if (sysctl(mib, 4, buf, &len, NULL, 0) == -1)
+		return out;
+	for (; *v != NULL; v++, (*np)++) {
+		if (*np)
+			strlcat(out, " ", sizeof(out));
+		strlcat(out, *v, sizeof(out));
+	}
+	return out;
+}
+
+static void
+devfd(void)
+{
+	int p[2], fd;
+	char path[32], c[8];
+	struct stat a, b;
+
+	pipe(p);
+	write(p[1], "abc", 3);
+	snprintf(path, sizeof(path), "/dev/fd/%d", p[0]);
+	fd = open(path, O_RDONLY);
+	CHECK("/dev/fd/N of a pipe", fd != -1 && read(fd, c, 8) == 3,
+	    "fd %d errno %d", fd, errno);
+	CHECK("... the same object", fstat(p[0], &a) == 0 &&
+	    fstat(fd, &b) == 0 && a.st_ino == b.st_ino, "differs");
+	close(fd);
+	close(p[0]);
+	close(p[1]);
+	fd = open(path, O_RDONLY);
+	CHECK("... closed: EBADF", fd == -1 && errno == EBADF,
+	    "%d errno %d", fd, errno);
+	fd = open("/dev/stdout", O_WRONLY);
+	CHECK("/dev/stdout", fd != -1, "errno %d", errno);
+	close(fd);
+}
+
+static void
+titles(void)
+{
+	char big[2000], *av[] = { NULL, "20", NULL }, *s;
+	char *ev[] = { "ABITEST=yes", "B=2", NULL };
+	int p[2], n, st;
+	pid_t pid;
+
+	pipe(p);
+	if ((pid = fork()) == 0) {
+		setproctitle("a title %d", 42);
+		write(p[1], "x", 1);
+		pause();
+		_exit(0);
+	}
+	read(p[0], big, 1);
+	s = args(pid, KERN_PROC_ARGV, &n);
+	CHECK("setproctitle", n == 1 && strstr(s, ": a title 42") != NULL,
+	    "%d \"%s\"", n, s);
+	kill(pid, SIGKILL);
+	waitpid(pid, &st, 0);
+	memset(big, 'v', sizeof(big) - 1);
+	big[sizeof(big) - 1] = 0;
+	av[0] = big;
+	if ((pid = fork()) == 0) {
+		execve("/bin/sleep", av, ev);
+		_exit(1);
+	}
+	usleep(300000);
+	s = args(pid, KERN_PROC_ARGV, &n);
+	CHECK("2000 byte arguments", n == 2 && strlen(s) == strlen(big) + 3,
+	    "%d args, %zu bytes", n, strlen(s));
+	s = args(pid, KERN_PROC_ENV, &n);
+	CHECK("another process's environment", n == 2 &&
+	    strcmp(s, "ABITEST=yes B=2") == 0, "%d \"%s\"", n, s);
+	kill(pid, SIGKILL);
+	waitpid(pid, &st, 0);
+	s = args(1, KERN_PROC_ARGV, &n);
+	CHECK("init's arguments", n >= 1 && strstr(s, "init") != NULL,
+	    "%d \"%s\"", n, s);
+}
+
+static int
+get(int a, int b, void *p, size_t len)
+{
+	int mib[2] = { a, b };
+
+	return sysctl(mib, 2, p, &len, NULL, 0);
+}
+
+static void
+numbers(void)
+{
+	int mib[3] = { CTL_KERN, KERN_CPTIME2, 0 }, n = 0, v;
+	uint64_t t[CPUSTATES], sum = 0;
+	size_t len = sizeof(t);
+	struct diskstats ds[8];
+	struct uvmexp ux;
+	char names[512];
+	unsigned long cap = 0;
+
+	if (sysctl(mib, 3, t, &len, NULL, 0) == 0)
+		for (int i = 0; i < CPUSTATES; i++)
+			sum += t[i];
+	CHECK("kern.cp_time2", sum > 0, "errno %d", errno);
+	CHECK("hw.disknames, diskcount, diskstats",
+	    get(CTL_HW, HW_DISKNAMES, names, sizeof(names)) == 0 &&
+	    get(CTL_HW, HW_DISKCOUNT, &n, sizeof(n)) == 0 && n > 0 && n <= 8 &&
+	    get(CTL_HW, HW_DISKSTATS, ds, n * sizeof(*ds)) == 0 &&
+	    strncmp(names, ds[0].ds_name, strlen(ds[0].ds_name)) == 0,
+	    "%d disks, \"%s\", errno %d", n, names, errno);
+	{
+		int sm[3] = { CTL_HW, HW_SENSORS, 1000 };
+		char sd[256];
+
+		len = sizeof(sd);
+		CHECK("hw.sensors ends", sysctl(sm, 3, sd, &len, NULL, 0) ==
+		    -1 && errno == ENOENT, "errno %d", errno);
+	}
+	v = 0;
+	CHECK("kern.nprocs", get(CTL_KERN, KERN_NPROCS, &v, sizeof(v)) == 0 &&
+	    v > 1, "%d", v);
+	CHECK("vm.uvmexp adds up", get(CTL_VM, VM_UVMEXP, &ux,
+	    sizeof(ux)) == 0 && ux.wired > 0 &&
+	    ux.active + ux.wired + ux.free <= ux.npages + 256,
+	    "active %d wired %d free %d of %d", ux.active, ux.wired, ux.free,
+	    ux.npages);
+	CHECK("AT_HWCAP", elf_aux_info(AT_HWCAP, &cap, sizeof(cap)) == 0 &&
+	    (cap & 3) == 3, "%#lx", cap);
+}
+
+int
+main(int argc, char **argv)
+{
+	int r, st;
+
+	if (argc > 1 && strcmp(argv[1], "wx") == 0)
+		return wx();
+	if (argc > 1 && strcmp(argv[1], "sugid") == 0)
+		return issetugid();
+	devfd();
+	r = wx();
+	CHECK("W^X", r == ENOTSUP, "%d", r);
+	if (fork() == 0) {
+		execl("/usr/bin/abitest-wx", "abitest-wx", "wx", NULL);
+		_exit(99);
+	}
+	wait(&st);
+	CHECK("wxneeded program", st == 0, "status %#x", st);
+	if (getuid() == 0) {
+		if (fork() == 0) {
+			setresgid(32767, 32767, 32767);
+			setresuid(32767, 32767, 32767);
+			execl("/usr/bin/abitest", "abitest", "sugid", NULL);
+			_exit(99);
+		}
+		wait(&st);
+		CHECK("not set-id after su", st == 0, "status %#x", st);
+	}
+	titles();
+	numbers();
+	printf("abitest: %d passed, %d failed\n", passed, failed);
+	return failed != 0;
+}

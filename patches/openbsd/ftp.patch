@@ -1,0 +1,81 @@
+--- a/usr.bin/ftp/fetch.c
++++ b/usr.bin/ftp/fetch.c
+@@ -86,8 +86,10 @@
+ static int	proxy_connect(int, char *, char *);
+ static int	stdio_tls_write_wrapper(void *, const char *, int);
+ static int	stdio_tls_read_wrapper(void *, char *, int);
++static time_t	uptime(void);
+ #endif /* !NOSSL */
+ 
++#define	STALL_TIMEOUT	60	/* unoq: seconds without data */
+ #define	FTP_URL		"ftp://"	/* ftp URL prefix */
+ #define	HTTP_URL	"http://"	/* http URL prefix */
+ #define	HTTPS_URL	"https://"	/* https URL prefix */
+@@ -630,9 +632,18 @@
+ 		goto cleanup_url_get;
+ 	}
+ 
++	/* unoq: a connection that died quietly must not hang pkg_add */
++	{
++		struct timeval stall = { STALL_TIMEOUT, 0 };
++
++		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &stall, sizeof(stall));
++	}
++
+ #ifndef NOSSL
+ 	if (ishttpsurl) {
+ 		ssize_t ret;
++		time_t began = uptime();
++
+ 		if (proxyenv && sslpath) {
+ 			ishttpsurl = 0;
+ 			proxyurl = NULL;
+@@ -657,7 +668,9 @@
+ 		}
+ 		do {
+ 			ret = tls_handshake(tls);
+-		} while (ret == TLS_WANT_POLLIN || ret == TLS_WANT_POLLOUT);
++		} while ((ret == TLS_WANT_POLLIN &&
++		    uptime() - began < STALL_TIMEOUT - 1) ||
++		    ret == TLS_WANT_POLLOUT);
+ 		if (ret != 0) {
+ 			warnx("TLS handshake failure: %s", tls_error(tls));
+ 			goto cleanup_url_get;
+@@ -1769,15 +1782,36 @@
+ 	return ret;
+ }
+ 
++/*
++ * The socket is blocking: a read asks to be called again when it timed out,
++ * or, at once, after a TLS message that carried no data.
++ */
++static time_t
++uptime(void)
++{
++	struct timespec now;
++
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return now.tv_sec;
++}
++
+ static int
+ stdio_tls_read_wrapper(void *arg, char *buf, int len)
+ {
+ 	struct tls *tls = arg;
+ 	ssize_t ret;
++	time_t began = uptime();
+ 
+ 	do {
+ 		ret = tls_read(tls, buf, len);
+-	} while (ret == TLS_WANT_POLLIN || ret == TLS_WANT_POLLOUT);
++	} while ((ret == TLS_WANT_POLLIN &&
++		    uptime() - began < STALL_TIMEOUT - 1) ||
++	    ret == TLS_WANT_POLLOUT);
++	if (ret == TLS_WANT_POLLIN) {
++		warnx("no data for %d seconds, giving up", STALL_TIMEOUT);
++		errno = ETIMEDOUT;
++		ret = -1;
++	}
+ 
+ 	return ret;
+ }

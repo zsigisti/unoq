@@ -16,6 +16,7 @@ fcntltest 2>&1 | tail -1
 clocktest 2>&1 | grep -E 'FAIL|clocktest:'
 strtest 2>&1 | tail -1
 dyntest 2>&1 | tail -2
+abitest 2>&1 | grep -v ^PASS
 pledgetest /home 2>&1 | grep -v 'pledge "'
 pledgetest-dyn /tmp 2>&1 | grep -v 'pledge "'
 sh /usr/tests/smoke.sh /home

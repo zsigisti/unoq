@@ -1,0 +1,21 @@
+# "pkg setup comp", from the comp set: headers and static libraries for
+# compiling on the board (the profiling libraries, *_p.a, are left out).
+./usr/include
+./usr/lib/lib*.a
+./usr/lib/clang
+./usr/lib/pkgconfig
+./usr/share/mk
+./usr/bin/yacc
+./usr/bin/flex*
+./usr/bin/lorder
+./usr/bin/mkdep
+./usr/bin/rpcgen
+./usr/bin/llvm-objdump
+./usr/bin/llvm-readelf
+./usr/bin/objdump
+./usr/bin/readelf
+./usr/bin/ranlib
+./usr/bin/libtool
+./usr/bin/addr2line
+./usr/bin/c++filt
+./usr/bin/lldb*

@@ -1,0 +1,8 @@
+# X11's libraries: ffmpeg, ImageMagick and others are linked against them,
+# with or without a screen.
+./usr/X11R6/lib/lib*.so.*
+./usr/X11R6/bin/fc-*
+./usr/X11R6/bin/mkfont*
+./usr/X11R6/share/X11/locale
+./usr/X11R6/share/fontconfig
+./etc/fonts

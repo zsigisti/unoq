@@ -184,6 +184,9 @@ extra_dynlink() {
 	ln -sf libc.so.104.0 $L/libc.so
 	mkdir -p $R/usr/lib
 	cp $L/libc.so.104.0 $R/usr/lib/
+	# also ours: it allocates the struct pthread that malloc.patch extends
+	$B shlib lib/librthread >/dev/null || return 1
+	cp $L/libpthread.so.28.1 $R/usr/lib/
 	RES=$(clang -print-resource-dir)
 	clang --target=aarch64-unknown-openbsd -nostdinc \
 	    -isystem obj/sysroot/usr/include -idirafter $RES/include -O2 -fPIC \
@@ -196,6 +199,17 @@ extra_dynlink() {
 		    -L $L -o $R/usr/bin/$i $L/crt0.o $L/crtbegin.o \
 		    obj/build/$i.o -lc -lcompiler_rt $L/crtend.o || return 1
 	done
+}
+# pkg(8): OpenBSD's packages.  signify and a small ftp(1) get and check
+# OpenBSD's release sets; everything else comes from those, on the board.
+extra_pkg() {
+	$B prog usr.bin/signify --out $R/usr/bin/signify >/dev/null 2>&1 &&
+	$B prog usr.bin/ftp -D COPTS=-DSMALL -D 'LDADD=-ltls -lssl -lcrypto' \
+	    --hard --out $R/usr/bin/ftp >/dev/null 2>&1 || return 1
+	mkdir -p $R/etc/signify $R/usr/share/pkg
+	cp contrib/openbsd/etc/signify/*.pub $R/etc/signify/
+	cp userland/pkg/release userland/pkg/*.list $R/usr/share/pkg/
+	install -m 755 userland/pkg/pkg.sh $R/usr/sbin/pkg
 }
 # ptrace(2): exec/step/memory/signals/attach/breakpoints (tests/ptrace)
 extra_pttest() {
@@ -224,8 +238,19 @@ extra_filemaptest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/filemaptest tests/mem/filemaptest.c
 }
 
+# MAP_SHARED files: one set of pages for all; see tests/mem/sharemaptest.c
+extra_sharemaptest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/sharemaptest tests/mem/sharemaptest.c
+}
+
 extra_tmpfstest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/tmpfstest tests/fs/tmpfstest.c
+}
+
+# what packages need from the kernel; see tests/pkg/abitest.c
+extra_abitest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/abitest tests/pkg/abitest.c &&
+	tools/xcc -O2 -Wall -Wl,-z,wxneeded -o $R/usr/bin/abitest-wx tests/pkg/abitest.c
 }
 
 extra_smpstress() {
@@ -375,16 +400,16 @@ install -m 755 etc/verify.sh $R/usr/sbin/unoq-verify
 
 # manifest for unoq-verify: hassh64 of every file, from a host build
 rm -f $R/etc/unoq.manifest
-(cd $R && find . -type f ! -path "./var/*" ! -path "./root/*" ! -path ./etc/master.passwd ! -path ./etc/group | sort | while read f; do
+(cd $R && find . -type f ! -path "./var/*" ! -path "./root/*" ! -path ./etc/master.passwd ! -path ./etc/group ! -path ./etc/shells | sort | while read f; do
 	echo "$(../../host/hassh64 -f "$f" | cut -d' ' -f1) ${f#.}"
 done) > $O/unoq.manifest
 mv $O/unoq.manifest $R/etc/unoq.manifest
 (cd $R && find . | bsdcpio -o --format newc -R 0:0 > ../ramdisk.cpio 2>/dev/null)
 # the same tree as an OpenBSD-style set, to install or update a disk root
 # (no GNU sparse entries: OpenBSD tar unpacks those as GNUSparseFile.0/);
-# local state and settings (accounts, *.local, hostname.*, keys) stay as
+# local state and settings (accounts, shells, *.local, hostname.*, keys) stay as
 # they are on an upgrade
 bsdtar -C $R --uid 0 --gid 0 --uname root --gname wheel --no-read-sparse \
     --exclude ./var --exclude ./root --exclude ./etc/master.passwd \
-    --exclude ./etc/group --exclude './etc/*.local' -czf $O/base.tgz .
+    --exclude ./etc/group --exclude ./etc/shells --exclude './etc/*.local' -czf $O/base.tgz .
 echo "$P: ramdisk $(du -h $O/ramdisk.cpio | cut -f1), base.tgz $(du -h $O/base.tgz | cut -f1)"
