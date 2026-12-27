@@ -1,0 +1,73 @@
+# Publishes what build.yml made from a push to main: one release per commit,
+# named like the artifact (unoq-base-<commit>), no version numbers.
+#
+# A build from before this file existed:  gh workflow run release.yml -f run=ID
+name: release
+
+on:
+  workflow_run:
+    workflows: [build]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run:
+        description: "id of a finished build run of main"
+        required: true
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  release:
+    # workflow_run fires for pull requests too, forks included
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id || inputs.run }}
+    steps:
+      - name: Release the artifact
+        run: |
+          set -eu
+          case $RUN in ''|*[!0-9]*) echo "::error::not a run id: $RUN"; exit 1 ;; esac
+          # only a green build of a push to main, whoever asks
+          sha=$(gh api "repos/$GH_REPO/actions/runs/$RUN" -q 'select(
+              .path == ".github/workflows/build.yml" and .event == "push" and
+              .head_branch == "main" and .conclusion == "success") | .head_sha')
+          [ -n "$sha" ] || { echo "::error::run $RUN is not a green build of main"; exit 1; }
+          name=unoq-base-$sha
+          if gh release view "$name" >/dev/null 2>&1; then
+            echo "$name is already released"; exit 0
+          fi
+
+          id=$(gh api "repos/$GH_REPO/actions/runs/$RUN/artifacts" \
+              -q ".artifacts[] | select(.name == \"$name\" and (.expired | not)) | .id")
+          [ -n "$id" ] || { echo "::error::run $RUN has no artifact $name (any more)"; exit 1; }
+          gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > "$name.zip"
+          unzip -t "$name.zip"
+
+          {
+            gh api "repos/$GH_REPO/commits/$sha" -q '.commit.message | split("\n")[0]'
+            echo
+            echo "Built by GitHub Actions from $sha. Not tested on a board."
+            echo
+            echo "- \`efiboot.efi\`: the kernel and its loader, with a ramdisk"
+            echo "- \`base.tgz\`: the programs, for the root file system"
+            echo "- \`buildid.c\`: the name \`uname -v\` prints"
+            echo
+            echo "Qualcomm's Wi-Fi and Bluetooth firmware is not in it."
+            echo
+            echo "AI-generated hobby project: expect bugs."
+          } > notes.md
+
+          latest=false
+          [ "$(gh api "repos/$GH_REPO/commits/main" -q .sha)" != "$sha" ] || latest=true
+          gh release create "$name" "$name.zip" --target "$sha" --title "$name" \
+              --notes-file notes.md --latest=$latest

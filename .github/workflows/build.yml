@@ -1,7 +1,7 @@
-# Build check: kernel + EFI loader + userland for every profile, from a clean
-# checkout.  No QEMU or board tests here (run those locally); the images are
-# kept for 7 days as run artifacts, so a green build can go straight to
-# tools/board.sh without rebuilding.
+# Build check: kernel + EFI loader + userland of the base profile, from a
+# clean checkout.  No QEMU or board tests here (run those locally).  The image
+# is kept for 7 days as a run artifact; release.yml publishes it when the
+# build was of a push to main.
 name: build
 
 on:
@@ -12,22 +12,19 @@ on:
 
 concurrency:
   group: build-${{ github.ref }}
-  cancel-in-progress: true
+  # every push to main gets its release
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: ${{ matrix.profile }}
+    name: base
     runs-on: ubuntu-latest
     # Arch: the same LLVM (clang/lld 23) and bmake the project is developed with
     container: archlinux:base-devel
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        profile: [base, relay]
     steps:
       - name: Toolchain
         run: |
@@ -43,15 +40,15 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Userland
-        run: tools/build-userland.sh ${{ matrix.profile }} 2>&1 | tee userland.log
+        run: tools/build-userland.sh base 2>&1 | tee userland.log
 
       - name: Kernel and loader
-        run: make -j"$(nproc)" PROFILE=${{ matrix.profile }} 2>&1 | tee kernel.log
+        run: make -j"$(nproc)" PROFILE=base 2>&1 | tee kernel.log
 
       - name: Summary
         if: always()
         run: |
-          P=${{ matrix.profile }}
+          P=base
           {
             echo "### ${P}"
             echo
@@ -67,10 +64,10 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: unoq-${{ matrix.profile }}-${{ github.sha }}
+          name: unoq-base-${{ github.sha }}
           path: |
-            obj/${{ matrix.profile }}/efiboot.efi
-            obj/${{ matrix.profile }}/base.tgz
-            obj/${{ matrix.profile }}/buildid.c
+            obj/base/efiboot.efi
+            obj/base/base.tgz
+            obj/base/buildid.c
           retention-days: 7
           if-no-files-found: error
