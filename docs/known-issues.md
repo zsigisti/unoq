@@ -198,6 +198,26 @@ first within each section.
   Not tried: a cable known to be SuperSpeed, a powered USB 3 hub under stock
   Linux.  unoq has no USB host mode, so a hub does nothing under it today.
   Sources: ../resources/usb3-anx7625/2026-12-23.
+  MEASURED 2026-12-27 with a multimeter, board powered over USB: AVDD3P0V
+  2.99 V (U3004 pin 5), AVDD1P8V 1.80 V (R3010, chip side) and AVDD1P0V
+  within 0.95-1.05 V (R3011, chip side) are all good, so a missing analog
+  rail is ruled out.  Left: the chip itself or crystal Y3001 (0.64 V DC on
+  XTAL_OUT; its frequency can't be read with this meter, the UT61E+ needs
+  1 Vrms above 1 MHz).
+  REGISTER TEST 2026-12-27: the chip's own registers are faulty.  Of the
+  32 bytes of its flash write buffer (7e:11-30), 11 don't keep what is
+  written, the same 11 at every I2C speed from 2.5 to 185 kHz.  Its product
+  ID reads d000 instead of 7625, five of its seven register blocks read
+  zero, and no flash command moves a status bit.  A dead crystal alone
+  doesn't explain bytes that fail by address, so the chip itself is the
+  main suspect.  The vendor firmware, disassembled, uses the same flash
+  registers as qci2c.c (33/36/38), and no way to load it over I2C was
+  found, so there is no known software fix.  Link R3009, which feeds the
+  chip's digital 1.0 V (underside, between the first two 0524P parts under
+  JMEDIA, see img/underside/combined.jpg), measures 0.07 ohm, so it is
+  intact and every supply reaches the chip.  Verdict: the ANX7625 is
+  faulty; this board won't do SuperSpeed.  No healthy chip was available
+  for comparison.
 
   Recovery recipe (tested 2026-12-19): full eMMC user-area backup =
   `dd if=/dev/rsd0c | nc` to the host (../backup/full-*/
