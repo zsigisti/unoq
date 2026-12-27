@@ -2,6 +2,7 @@
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/srwlock.h>
+#include <sys/waitstat.h>
 #include <sys/witness.h>
 #include <machine/cpu.h>
 
@@ -41,6 +42,7 @@ void
 srw_enter(struct srwlock *l)
 {
 	struct proc *p = curproc;
+	uint64_t since;
 
 	if (srw_slot(p, l) >= 0)
 		panic("srw_enter %s: exclusive asked while holding it shared",
@@ -54,10 +56,12 @@ srw_enter(struct srwlock *l)
 	}
 	while (l->sl_owner != NULL || l->sl_readers != 0) {
 		l->sl_wwaiting++;
+		since = READ_SPECIALREG(cntvct_el0);
 		sleep_interlocked(l, 0, l->sl_name, 0, srw_unlock_spin,
 		    &l->sl_spin);
 		spin_lock(&l->sl_spin);
 		l->sl_wwaiting--;
+		waitstat_lock(WS_SRWLOCK, l->sl_name, since);
 	}
 	l->sl_owner = p;
 	l->sl_depth = 1;
@@ -94,6 +98,7 @@ srw_shared(struct srwlock *l, int fair)
 {
 	struct proc *p = curproc;
 	int i = srw_slot(p, l);
+	uint64_t since;
 
 	if (i >= 0) {			/* nested: never waits */
 		p->p_srln[i]++;
@@ -110,10 +115,12 @@ srw_shared(struct srwlock *l, int fair)
 	/* queued writers go first, so a stream of readers can't starve them */
 	while (l->sl_owner != NULL || (fair && l->sl_wwaiting != 0)) {
 		l->sl_waiters++;
+		since = READ_SPECIALREG(cntvct_el0);
 		sleep_interlocked(l, 0, l->sl_name, 0, srw_unlock_spin,
 		    &l->sl_spin);
 		spin_lock(&l->sl_spin);
 		l->sl_waiters--;
+		waitstat_lock(WS_SRWLOCK, l->sl_name, since);
 	}
 	l->sl_readers++;
 	spin_unlock(&l->sl_spin);

@@ -324,7 +324,8 @@ first within each section.
 - An idle CPU has no clock tick since 2026-12-27. CPU 0 keeps the time, and
   while all four are idle it sleeps until the next timeout, for a second at
   most. The boot option `idletick` brings the old 1000 ticks a second back, to
-  compare or to rule this out when something about time looks wrong.
+  compare or to rule this out when something about time looks wrong. It is no
+  cooler this way: the idle board has 39 C with and without the ticks.
 - Cores can lose their power while idle (PSCI state from the device tree, after
   5 ms without work; CPU 0 stays on, because it keeps the time). It works: 10 000
   times off and on with nothing lost (`idletest stress`). But it is off: over

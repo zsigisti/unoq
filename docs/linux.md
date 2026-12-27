@@ -99,7 +99,7 @@ Wi-Fi, Bluetooth and the modem processor need Qualcomm's firmware on both system
 | Containers | no | namespaces and cgroups |
 | Virtual machines | no | KVM is built in, but this board's firmware starts the kernel at EL1, where it cannot run |
 | Loadable drivers | no | yes |
-| Looking inside | `ktrace`, `ptrace`, a tick profiler (`/dev/kprof`), `kmemstat` | `perf`, eBPF, `strace`, `gdb` |
+| Looking inside | `ktrace`, `ptrace`, a tick profiler (`/dev/kprof`), `vmstat`, `kmemstat`, `waitstat` (time lost waiting for a CPU or a lock) | `perf`, eBPF, `strace`, `gdb` |
 
 ### Storage
 

@@ -10,6 +10,7 @@
 #include <sys/malloc.h>
 #include <sys/time.h>
 #include <sys/unoq_sysctl.h>
+#include <sys/waitstat.h>
 #include <sys/memstat.h>
 #include <sys/buf.h>
 #include <sys/disk.h>
@@ -216,6 +217,15 @@ do_sysctl(SYSARGS)
 				memset(&faultprof, 0, sizeof(faultprof));
 				faultprof.fp_on = (uint64_t)v;
 			}
+			break;
+		}
+		if (mib[1] == KERN_WAITSTAT) {
+			struct waitinfo *wi = malloc(sizeof(*wi), M_TEMP,
+			    M_WAITOK);
+
+			waitstat_get(wi);
+			err = out_data(uold, &oldlen, wi, sizeof(*wi));
+			free(wi, M_TEMP, sizeof(*wi));
 			break;
 		}
 		if (mib[1] == KERN_DEEPIDLE && unew == NULL) {

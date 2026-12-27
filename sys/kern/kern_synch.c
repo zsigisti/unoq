@@ -42,6 +42,7 @@
  */
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include <sys/waitstat.h>
 #include <sys/witness.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -487,6 +488,7 @@ sched_add(struct proc *p)
 	if (!p->p_onrq)
 		enqueue_entity(p);
 	p->p_stat = SRUN;
+	p->p_woken = READ_SPECIALREG(cntvct_el0);
 	runq_insert(p);
 	for (int i = 0; i < ncpus; i++) {
 		struct cpu_info *ci = &cpu_info[i];
@@ -664,6 +666,10 @@ mi_switch(void)
 		new = ci->ci_idleproc;
 	ci->ci_want_resched = ci->ci_kicked = 0;
 	new->p_exec_start = now;
+	if (new->p_woken != 0) {
+		waitstat_woken(new->p_woken, READ_SPECIALREG(cntvct_el0));
+		new->p_woken = 0;
+	}
 	if (new == old) {
 		old->p_stat = SONPROC;
 		return;

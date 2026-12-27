@@ -135,6 +135,10 @@ extra_leaksoak() {
 extra_kmemstat() {
 	tools/xcc -O2 -Wall -o $R/usr/sbin/kmemstat userland/kmemstat/kmemstat.c
 }
+# time lost waiting for a CPU and for locks (kern.1006)
+extra_waitstat() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/waitstat userland/waitstat/waitstat.c
+}
 # GNU mtools (contrib/mtools-*, from the signed GNU tarball): the EFI
 # partition; board.sh upgrades go through it
 extra_mtools() {

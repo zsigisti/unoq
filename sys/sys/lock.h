@@ -11,14 +11,14 @@ struct spinlock {
 	int			owner;
 };
 
+void	spin_lock_wait(struct spinlock *);	/* kern_waitstat.c */
+
 static inline void
 spin_lock(struct spinlock *l)
 {
 	uint64_t daif = intr_disable();
-	while (__atomic_exchange_n(&l->locked, 1, __ATOMIC_ACQUIRE)) {
-		while (l->locked)
-			__asm volatile("yield");
-	}
+	if (__atomic_exchange_n(&l->locked, 1, __ATOMIC_ACQUIRE))
+		spin_lock_wait(l);
 	l->saved_daif = daif;
 	l->owner = cpu_number();
 }

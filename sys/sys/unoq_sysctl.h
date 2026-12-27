@@ -12,6 +12,7 @@
 #define KERN_FAULTPROF		1003	/* struct faultprof; write 1/0 to turn on/off (resets) */
 
 #define KERN_DEEPIDLE		1005	/* struct deepidle per CPU; write 1/0: on/off */
+/*	KERN_WAITSTAT		1006	   struct waitinfo (sys/waitstat.h) */
 
 /* what a CPU's power was off for (kern.1005) */
 struct deepidle {

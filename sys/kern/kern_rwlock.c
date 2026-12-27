@@ -15,6 +15,7 @@
 #include <sys/mutex.h>
 #include <sys/rwlock.h>
 #include <sys/refcnt.h>
+#include <sys/waitstat.h>
 #include <sys/witness.h>
 
 /* ---- mutex ---- */
@@ -44,12 +45,14 @@ void
 mtx_enter(struct mutex *m)
 {
 	struct spinlock *l = &m->mtx_lock;
-	uint64_t daif;
+	uint64_t daif, since = 0;
 	unsigned long n = 0;
 
 	KASSERT(!spin_held(l));		/* not recursive */
 	daif = intr_disable();
 	while (__atomic_exchange_n(&l->locked, 1, __ATOMIC_ACQUIRE)) {
+		if (since == 0)
+			since = READ_SPECIALREG(cntvct_el0);
 		while (l->locked) {
 			__asm volatile("yield");
 			if (++n == (1UL << 28))
@@ -61,6 +64,8 @@ mtx_enter(struct mutex *m)
 	}
 	l->saved_daif = daif;
 	l->owner = cpu_number();
+	if (since != 0)
+		waitstat_lock(WS_MUTEX, __builtin_return_address(0), since);
 	m->mtx_caller = __builtin_return_address(0);
 	WITNESS_ACQ(WIT_MUTEX, MTX_WKEY(m), m->mtx_name, 0);
 }
@@ -184,6 +189,7 @@ rw_enter(struct rwlock *rwl, int flags)
 {
 	struct proc *p = curproc;
 	int op = flags & RW_OPMASK, err, wake;
+	uint64_t since;
 
 	spin_lock(&rwl->rwl_spin);
 	for (;;) {
@@ -246,11 +252,14 @@ rw_enter(struct rwlock *rwl, int flags)
 			return EBUSY;
 		}
 		rwl->rwl_waiters++;
+		since = READ_SPECIALREG(cntvct_el0);
 		err = sleep_interlocked(rwl, (flags & RW_INTR) ? PCATCH : 0,
 		    rwl->rwl_name ? rwl->rwl_name : "rwlock", 0,
 		    rw_spin_release, &rwl->rwl_spin);
 		spin_lock(&rwl->rwl_spin);
 		rwl->rwl_waiters--;
+		waitstat_lock(WS_RWLOCK, rwl->rwl_name ? rwl->rwl_name :
+		    "rwlock", since);
 		if (err || (flags & RW_SLEEPFAIL)) {
 			spin_unlock(&rwl->rwl_spin);
 			return err ? err : EAGAIN;

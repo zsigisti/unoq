@@ -19,6 +19,7 @@ reproduce it.
 | `crux peer` | host side of `crux unoq --peer 10.0.0.1:5201` | run on the host; the host needs `10.0.0.1/24` on the `cdc_ncm` interface |
 | `schedtest` | scheduler: latency, pipe round trip, fairness, nice, scaling, load average, UI frames; `-B 0\|1` switches BORE | `tests/sched/schedtest.c`, in the base image |
 | `vmstat` | interrupts, switches, system calls and page faults per second (`-w 1`); `-i` interrupts per CPU and device, `-f` forks | base image, OpenBSD's |
+| `waitstat [command]` | how long woken threads waited for a CPU, and the locks where most time was lost, since the start or while the command ran. `tools/ksym.py` on the build host turns its kernel addresses into functions | base image |
 | `strtest` | libc mem/str functions, every size and alignment (correctness) | base image |
 | `tests/net/ncm-bench.sh [MiB]` | USB NCM throughput with `nc`, sha256 checked both ends | host |
 

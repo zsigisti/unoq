@@ -188,6 +188,7 @@ struct proc {
 	int64_t			p_vlag;		/* lag kept over a sleep */
 	uint64_t		p_vowed;	/* V at which a debt is paid */
 	uint64_t		p_exec_start;	/* nsecuptime() when last charged */
+	uint64_t		p_woken;	/* cntvct: runnable, no CPU yet; or 0 */
 	uint64_t		p_burst;	/* CPU ns since it last slept */
 	uint64_t		p_prevburst;	/* smoothed earlier bursts */
 	uint32_t		p_weight;	/* from nice + burst score */
