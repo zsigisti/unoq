@@ -200,7 +200,12 @@ fdcopy(struct filedesc *old)
 	if (old->fd_nfiles > fdp->fd_nfiles)
 		fd_grow(fdp, old->fd_nfiles - 1);
 	for (int i = 0; i <= old->fd_lastfile; i++) {
+		/*
+		 * A kqueue stays behind: its knotes and kq_fdp belong to the
+		 * old table, which may be gone before the child closes it.
+		 */
 		if (old->fd_ofiles[i] &&
+		    old->fd_ofiles[i]->f_type != DTYPE_KQUEUE &&
 		    !(old->fd_ofiles[i]->f_iflags & FIF_LARVAL)) {
 			fdp->fd_ofiles[i] = old->fd_ofiles[i];
 			fdp->fd_ofileflags[i] = old->fd_ofileflags[i];

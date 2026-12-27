@@ -282,6 +282,21 @@ t_devnull_and_close(void)
 	close(kq);
 }
 
+/* A child gets no kqueue: it would point into the parent's table */
+static void
+t_fork(void)
+{
+	int kq = kqueue(), st = -1;
+	pid_t pid = fork();
+
+	if (pid == 0)
+		_exit(fcntl(kq, F_GETFD) == -1 && errno == EBADF ? 0 : 1);
+	waitpid(pid, &st, 0);
+	CHECK("fork.not_inherited", st == 0, "child status %#x", st);
+	CHECK("fork.parent_keeps", fcntl(kq, F_GETFD) != -1, "lost");
+	close(kq);
+}
+
 int
 main(void)
 {
@@ -290,6 +305,7 @@ main(void)
 	t_socket();
 	t_timer();
 	t_signal();
+	t_fork();
 	t_proc();
 	t_vnode();
 	t_user();

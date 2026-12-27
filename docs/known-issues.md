@@ -369,6 +369,10 @@ first within each section.
   back on the known-good kernel.  No message was kept.  Not reproduced: six
   rounds of the same load on the next kernel, which also has the execve()
   fix below, were clean.  Whether that was the cause is not known.
+- Fixed 2026-12-27: `fork` gave the child its parent's kqueues, which OpenBSD
+  does not. When the parent had exited, closing such a descriptor used freed
+  memory, and any program could do that. It showed as a tmux server that
+  outlived its session and then hung a CPU at reboot. Test: `kqtest`.
 - Fixed 2026-12-23: execve() from a thread that is not the main one freed the
   address space the main thread still pointed to; when the process ended a
   CPU could load the freed page table and panic (thrtest, 1 run in 4-10).
