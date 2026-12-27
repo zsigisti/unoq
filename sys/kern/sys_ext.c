@@ -338,7 +338,8 @@ sys_waitid(SYSARGS)
 					PROCTREE_UNLOCK();
 					return copyout(&si, usi, sizeof(si));
 				}
-				child_usage(qr, pr);
+				struct ownusage own = own_usage(pr);
+				child_usage(qr, pr, &own);
 				process_zap_unlink(pr);
 				PROCTREE_UNLOCK();
 				process_zap_free(pr);

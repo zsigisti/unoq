@@ -721,16 +721,23 @@ rucnt_fill(const struct rucnt *c, struct rusage *ru)
 	ru->ru_minflt = c->nflt;
 }
 
-/* pr is gone: what it and its children used is its parent's children's */
+struct ownusage
+own_usage(const struct process *pr)
+{
+	return (struct ownusage){ pr->ps_uticks, pr->ps_sticks, pr->ps_ru };
+}
+
+/* pr is gone: what it (own) and its children used is its parent's children's */
 void
-child_usage(struct process *parent, const struct process *pr)
+child_usage(struct process *parent, const struct process *pr,
+    const struct ownusage *own)
 {
 	mtx_enter(&parent->ps_mtx);
-	parent->ps_cuticks += pr->ps_uticks + pr->ps_cuticks;
-	parent->ps_csticks += pr->ps_sticks + pr->ps_csticks;
-	parent->ps_cru.nvcsw += pr->ps_ru.nvcsw + pr->ps_cru.nvcsw;
-	parent->ps_cru.nivcsw += pr->ps_ru.nivcsw + pr->ps_cru.nivcsw;
-	parent->ps_cru.nflt += pr->ps_ru.nflt + pr->ps_cru.nflt;
+	parent->ps_cuticks += own->uticks + pr->ps_cuticks;
+	parent->ps_csticks += own->sticks + pr->ps_csticks;
+	parent->ps_cru.nvcsw += own->ru.nvcsw + pr->ps_cru.nvcsw;
+	parent->ps_cru.nivcsw += own->ru.nivcsw + pr->ps_cru.nivcsw;
+	parent->ps_cru.nflt += own->ru.nflt + pr->ps_cru.nflt;
 	mtx_leave(&parent->ps_mtx);
 }
 

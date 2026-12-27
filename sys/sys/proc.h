@@ -75,6 +75,12 @@ struct rucnt {
 	uint64_t	nflt;		/* page faults */
 };
 
+/* What a process used itself, read once: its last thread may still count. */
+struct ownusage {
+	uint64_t	uticks, sticks;
+	struct rucnt	ru;
+};
+
 struct process {
 	struct proc		*ps_mainproc;	/* first thread; exits last */
 	struct ucred		*ps_ucred;	/* threads cache it in p_ucred */
@@ -409,7 +415,9 @@ void	 sched_idle(void) __dead;
 void	 sched_pause(void);
 struct rusage;
 void	 rucnt_fill(const struct rucnt *, struct rusage *);
-void	 child_usage(struct process *, const struct process *);
+struct ownusage own_usage(const struct process *);
+void	 child_usage(struct process *, const struct process *,
+	    const struct ownusage *);
 void	 need_resched(void);
 void	 sched_fork(struct proc *, struct proc *);
 void	 sched_userret(struct proc *);

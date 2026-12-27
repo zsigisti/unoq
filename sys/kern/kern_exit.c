@@ -452,13 +452,14 @@ sys_wait4(struct proc *q, uint64_t *args, register_t *retval)
 			nfound++;
 			if (pr->ps_flags & PS_ZOMBIE) {
 				pid_t rpid = pr->ps_pid;
+				struct ownusage own = own_usage(pr);
 				struct rusage ru;
 
 				st = pr->ps_xstat;
 				memset(&ru, 0, sizeof(ru));
-				ticks2tv(pr->ps_uticks, &ru.ru_utime);
-				ticks2tv(pr->ps_sticks, &ru.ru_stime);
-				rucnt_fill(&pr->ps_ru, &ru);
+				ticks2tv(own.uticks, &ru.ru_utime);
+				ticks2tv(own.sticks, &ru.ru_stime);
+				rucnt_fill(&own.ru, &ru);
 				process_hold(pr);
 				PROCTREE_UNLOCK();
 				err = 0;
@@ -478,7 +479,7 @@ sys_wait4(struct proc *q, uint64_t *args, register_t *retval)
 					PROCTREE_LOCK();
 					break;		/* someone else got it */
 				}
-				child_usage(qr, pr);
+				child_usage(qr, pr, &own);
 				process_zap_unlink(pr);
 				PROCTREE_UNLOCK();
 				process_rele(pr);
