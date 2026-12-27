@@ -1860,7 +1860,19 @@ kqueue_ioctl(struct file *fp, u_long com, void *data, struct proc *p)
 int
 kqueue_poll(struct file *fp, int events, struct proc *p)
 {
-	return (events & (POLLIN | POLLRDNORM));
+	/* unoq: this waits, current OpenBSD's poll is built on kqueue */
+	struct kqueue *kq = fp->f_data;
+	int revents = 0;
+
+	if (events & (POLLIN | POLLRDNORM)) {
+		mtx_enter(&kq->kq_lock);
+		if (kq->kq_count > 0)
+			revents = events & (POLLIN | POLLRDNORM);
+		else
+			selrecord(&kq->kq_klist.kl_sel);
+		mtx_leave(&kq->kq_lock);
+	}
+	return (revents);
 }
 
 int
@@ -1952,6 +1964,7 @@ kqueue_wakeup(struct kqueue *kq)
 		kq->kq_state &= ~KQ_SLEEP;
 		wakeup(kq);
 	}
+	selwakeup(&kq->kq_klist.kl_sel);	/* unoq: poll(2) on the kqueue */
 	if (!klist_empty(&kq->kq_klist)) {
 		/* Defer activation to avoid recursion. */
 		kq->kq_state |= KQ_TASK;

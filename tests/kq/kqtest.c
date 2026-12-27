@@ -275,10 +275,9 @@ t_devnull_and_close(void)
 	CHECK("badfd", add(kq, 999, EVFILT_READ, EV_ADD, 0, 0) == -1 &&
 	    errno == EBADF, "accepted fd 999");
 
-	/* poll/select on the kqueue fd itself must not crash */
+	/* poll on a kqueue nothing is registered with: no event, no crash */
 	struct pollfd pfd = { .fd = kq, .events = POLLIN };
-	CHECK("kq.poll", poll(&pfd, 1, 10) == 1 &&
-	    (pfd.revents & POLLIN), "revents %x", pfd.revents);
+	CHECK("kq.poll", poll(&pfd, 1, 10) == 0, "revents %x", pfd.revents);
 	close(kq);
 }
 
@@ -333,6 +332,34 @@ t_fork(void)
 	close(kq);
 }
 
+/* poll(2) on a kqueue: waits while there is no event, returns when one comes */
+static void
+t_poll(void)
+{
+	int kq = kqueue(), pp[2];
+	struct pollfd pfd = { kq, POLLIN, 0 };
+	struct timespec a, b;
+	pid_t pid;
+
+	pipe(pp);
+	add(kq, pp[0], EVFILT_READ, EV_ADD, 0, 0);
+	CHECK("poll.kqueue_waits", poll(&pfd, 1, 100) == 0, "revents %#x",
+	    pfd.revents);
+	if ((pid = fork()) == 0) {
+		usleep(100000);
+		write(pp[1], "x", 1);
+		_exit(0);
+	}
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	int n = poll(&pfd, 1, 5000);
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+	CHECK("poll.kqueue_wakes", n == 1 && ms >= 90 && ms < 1000,
+	    "%d after %ld ms", n, ms);
+	waitpid(pid, NULL, 0);
+	close(kq); close(pp[0]); close(pp[1]);
+}
+
 int
 main(void)
 {
@@ -343,6 +370,7 @@ main(void)
 	t_exact();
 	t_signal();
 	t_fork();
+	t_poll();
 	t_proc();
 	t_vnode();
 	t_user();
