@@ -71,39 +71,24 @@ extra_fstrim() {
 extra_emmcctl() {
 	tools/xcc -O2 -Wall -I sys/dev/sdmmc -o $R/usr/sbin/emmcctl userland/emmcctl/emmcctl.c
 }
-# Bluetooth: the daemon, its control program and the chip's firmware, which
-# is not ours to put into the repository; linux-firmware has it
+# Qualcomm's firmware for the radios (contrib/firmware/README), as it is and
+# with its license, which has to go along
+firmware() {	# wlan or qca
+	mkdir -p $R/etc/firmware/$1 &&
+	(cd contrib/firmware && sha256sum --quiet -c SHA256) &&
+	install -m 644 contrib/firmware/$1/* $R/etc/firmware/$1/ &&
+	install -m 644 contrib/firmware/LICENSE.* contrib/firmware/NOTICE.* $R/etc/firmware/
+}
+# Bluetooth: the daemon, its control program and the chip's firmware
 extra_btd() {
 	tools/xcc -O2 -Wall -Wextra -o $R/usr/sbin/btd userland/btd/*.c obj/build/hard.o -lcrypto -lutil -lm &&
-	tools/xcc -O2 -Wall -Wextra -o $R/usr/bin/btctl userland/btctl/btctl.c || return 1
-	mkdir -p $R/etc/firmware/qca
-	for f in apbtfw11.tlv apnv11.bin; do
-		for d in ${FIRMWARE:-/usr/lib/firmware /lib/firmware}; do
-			[ -f $d/qca/$f ] && cp $d/qca/$f $R/etc/firmware/qca/ && continue 2
-			[ -f $d/qca/$f.zst ] && zstd -dqf $d/qca/$f.zst -o $R/etc/firmware/qca/$f && continue 2
-			[ -f $d/qca/$f.xz ] && xz -dc $d/qca/$f.xz > $R/etc/firmware/qca/$f && continue 2
-		done
-		echo "no qca/$f on this host (package linux-firmware): Bluetooth will not start" >&2
-	done
-	chmod 644 $R/etc/firmware/qca/* 2>/dev/null
-	return 0
+	tools/xcc -O2 -Wall -Wextra -o $R/usr/bin/btctl userland/btctl/btctl.c &&
+	firmware qca
 }
-# Wi-Fi: modemd starts the modem processor, which runs the Wi-Fi firmware.
-# That is Qualcomm's and not for the repository; linux-firmware has it
+# Wi-Fi: modemd starts the modem processor, which runs the Wi-Fi firmware
 extra_modemd() {
-	tools/xcc -O2 -Wall -Wextra -o $R/usr/sbin/modemd userland/modemd/*.c obj/build/hard.o || return 1
-	mkdir -p $R/etc/firmware/wlan
-	for f in qcom/qcm2290/modem.mbn ath10k/WCN3990/hw1.0/qcm2290/wlanmdsp.mbn \
-	    ath10k/WCN3990/hw1.0/board-2.bin; do
-		o=$R/etc/firmware/wlan/${f##*/}
-		for d in ${FIRMWARE:-/usr/lib/firmware /lib/firmware}; do
-			[ -f $d/$f ] && cp $d/$f $o && continue 2
-			[ -f $d/$f.zst ] && zstd -dqf $d/$f.zst -o $o && continue 2
-			[ -f $d/$f.xz ] && xz -dc $d/$f.xz > $o && continue 2
-		done
-		echo "no $f on this host (linux-firmware, on Arch linux-firmware-qcom; or set FIRMWARE): Wi-Fi needs it on the board" >&2
-	done
-	chmod 644 $R/etc/firmware/wlan/* 2>/dev/null
+	tools/xcc -O2 -Wall -Wextra -o $R/usr/sbin/modemd userland/modemd/*.c obj/build/hard.o &&
+	firmware wlan || return 1
 	install -m 755 etc/wifiwatch.sh $R/usr/sbin/wifiwatch
 	return 0
 }

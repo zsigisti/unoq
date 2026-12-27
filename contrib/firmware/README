@@ -1,0 +1,19 @@
+Firmware for the board's radios.  It is Qualcomm's, not ours, and not under
+unoq's license: binary files that the chips only take as Qualcomm signed them.
+Its license allows passing them on unchanged, for use with Qualcomm's chips,
+together with the license and notice files next to this one.  So those files
+go to /etc/firmware on the board, too.  Don't change or remove any of them.
+
+file              version                              license, notices
+wlan/modem.mbn    MPSS.HA.1.1-00435-KD_ALL_PACK-1      LICENSE.qcom, NOTICE.qcom
+wlan/wlanmdsp.mbn WLAN.HL.3.3.7.c2-00931-QCAHLSWMTPLZ-1
+                                                       LICENSE.qcom, NOTICE.qcom
+wlan/board-2.bin  for the WCN3990                      LICENSE.QualcommAtheros_ath10k
+qca/apbtfw11.tlv  BTFM.CHE.2.1.5.c5-00060-QCACHROMZ-3  LICENSE.qcom, NOTICE.qca
+qca/apnv11.bin    settings for it                      LICENSE.qcom, NOTICE.qca
+
+wlan/ runs on the modem processor and does Wi-Fi (modemd starts it), qca/ on
+the Bluetooth chip (btd loads it).  SHA256 has the checksums.  They are the
+files of the linux-firmware collection's release 20261124, where they are
+qcom/qcm2290/modem.mbn, ath10k/WCN3990/hw1.0/qcm2290/wlanmdsp.mbn,
+ath10k/WCN3990/hw1.0/board-2.bin and qca/*.

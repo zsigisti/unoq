@@ -62,7 +62,12 @@ jobs:
             echo "- \`base.tgz\`: the programs, for the root file system"
             echo "- \`buildid.c\`: the name \`uname -v\` prints"
             echo
-            echo "Qualcomm's Wi-Fi and Bluetooth firmware is not in it."
+            if gh api "repos/$GH_REPO/contents/contrib/firmware?ref=$sha" >/dev/null 2>&1; then
+              echo "Qualcomm's Wi-Fi and Bluetooth firmware is in both, unchanged and under its own"
+              echo "license: https://github.com/$GH_REPO/blob/$sha/contrib/firmware/LICENSE.qcom"
+            else
+              echo "Qualcomm's Wi-Fi and Bluetooth firmware is not in it."
+            fi
             echo
             echo "AI-generated hobby project: expect bugs."
           } > notes.md

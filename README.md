@@ -87,7 +87,7 @@ Measured on the board unless it says QEMU.
 | `gpio(4)` and `GPIOPINBATCH` | n/a | yes (drives duo's SWD flasher) |
 | Bluetooth LE (WCN3988): pairing, terminal over the air, keyboards and mice | n/a | yes, tested against a Linux laptop |
 | Sound: `/dev/audio0`, `play`, `volume`, mixed, to a Bluetooth speaker | mixer only | yes (Sony SRS-XB12); `/dev/audio0` not yet listened to on one |
-| Wi-Fi (WCN3990): WPA2, 2.4 and 5 GHz, station only | n/a | yes, about 20 MB/s, comes back by itself after a firmware crash; needs Qualcomm's firmware from linux-firmware |
+| Wi-Fi (WCN3990): WPA2, 2.4 and 5 GHz, station only | n/a | yes, about 20 MB/s, comes back by itself after a firmware crash; runs Qualcomm's own firmware, which is included |
 | sshd (keys only), ntpd | builds | yes |
 | SuperSpeed USB | n/a | no: the ANX7625 crossbar never loads its firmware |
 
@@ -196,6 +196,8 @@ The images are made by `tools/media/terminal.py` (QEMU recordings) and `tools/me
 
 MIT for unoq's own code, see [LICENSE](LICENSE). Third-party code keeps its own license:
 `contrib/` (OpenBSD's per-file BSD-style licenses, GNU mtools under GPL), files imported
-from OpenBSD that carry their own header. The ANX7625 firmware
+from OpenBSD that carry their own header. The Wi-Fi and Bluetooth firmware (`contrib/firmware`) is
+Qualcomm's, binary only, and may be passed on unchanged with its
+[license](contrib/firmware/LICENSE.qcom). The ANX7625 firmware
 (`sys/dev/qcom/anx7625_ocm_mi2.c`) is Analogix's and not under the MIT license; the kernel also builds
 without it.

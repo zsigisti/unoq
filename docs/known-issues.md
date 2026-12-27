@@ -74,8 +74,9 @@ first within each section.
 - Bluetooth's 2 Mbit/s radio mode does not work on this board: links died
   within a second or crawled at 0.7 kB/s with nearly every long packet
   repeated. btd tells the chip to stay at 1 Mbit/s. Cause not found.
-- The Bluetooth firmware comes from the build host's linux-firmware package
-  (qca/apbtfw11.tlv, apnv11.bin). Without it btd does not start.
+- The Wi-Fi and Bluetooth firmware is Qualcomm's, binary only, and in
+  `contrib/firmware` since 2026-12-27. Nobody but Qualcomm can fix or replace
+  it: the modem processor only starts what they signed.
 
 - gpio(4) (sys/dev/gpio/gpio.c, OpenBSD port; TLMM ops in qctlmm.c):
   /dev/gpio0 + gpioctl(8) work on the board 2026-11-19. Unoq extension
