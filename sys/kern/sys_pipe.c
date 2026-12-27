@@ -6,6 +6,10 @@
  * pipe lock -> address-space lock) and released while waiting for data
  * or room.  It also locks the klist (klist_init_rwlock), so filters run
  * under it, and the reader/writer counts and async flags.
+ *
+ * Whoever is woken needs the lock at once, so the other side is woken after
+ * it is free, and only if somebody sleeps there: a wakeup() costs a trip
+ * through the scheduler's lock even when nobody does.
  */
 #include <sys/systm.h>
 #include <sys/malloc.h>
@@ -37,6 +41,7 @@ struct pipe {
 	char		*buf;
 	size_t		 head, len;	/* read position, bytes queued */
 	int		 readers, writers;
+	int		 rsleep, wsleep; /* asleep, on these addresses */
 	ino_t		 ino;
 	struct timespec	 ctime;
 	struct klist	 klist;		/* kqueue: both ends */
@@ -83,7 +88,7 @@ static int
 pipe_read(struct file *fp, struct uio *uio, int flags)
 {
 	struct pipe *pp = fp->f_data;
-	int err = 0, got = 0;
+	int err = 0, got = 0, wake;
 
 	rw_enter_write(&pp->lock);
 	while (pp->len == 0) {
@@ -93,7 +98,10 @@ pipe_read(struct file *fp, struct uio *uio, int flags)
 			err = EAGAIN;
 			goto out;
 		}
-		if ((err = rwsleep(pp, &pp->lock, PCATCH, "piperd", 0)) != 0)
+		pp->rsleep++;
+		err = rwsleep(&pp->rsleep, &pp->lock, PCATCH, "piperd", 0);
+		pp->rsleep--;
+		if (err != 0)
 			goto out;
 	}
 	while (uio->uio_resid > 0 && pp->len > 0) {
@@ -106,12 +114,14 @@ pipe_read(struct file *fp, struct uio *uio, int flags)
 		got = 1;
 	}
 	if (got) {
-		wakeup(pp);
 		knote_locked(&pp->klist, 0);
 		pipe_notify(pp, PIPE_ASYNC_W, &pp->wsigio);	/* space freed */
 	}
 out:
+	wake = got && pp->wsleep > 0;
 	rw_exit_write(&pp->lock);
+	if (wake)
+		wakeup(&pp->wsleep);
 	return err;
 }
 
@@ -120,7 +130,7 @@ pipe_write(struct file *fp, struct uio *uio, int flags)
 {
 	struct pipe *pp = fp->f_data;
 	size_t orig = uio->uio_resid;
-	int err = 0, sigpipe = 0;
+	int err = 0, sigpipe = 0, wake;
 
 	rw_enter_write(&pp->lock);
 	while (uio->uio_resid > 0) {
@@ -137,9 +147,13 @@ pipe_write(struct file *fp, struct uio *uio, int flags)
 				err = uio->uio_resid == orig ? EAGAIN : 0;
 				break;
 			}
-			wakeup(pp);
-			if ((err = rwsleep(pp, &pp->lock, PCATCH, "pipewr",
-			    0)) != 0) {
+			if (pp->rsleep > 0)
+				wakeup(&pp->rsleep);
+			pp->wsleep++;
+			err = rwsleep(&pp->wsleep, &pp->lock, PCATCH, "pipewr",
+			    0);
+			pp->wsleep--;
+			if (err != 0) {
 				if (uio->uio_resid != orig)
 					err = 0;
 				break;
@@ -152,12 +166,14 @@ pipe_write(struct file *fp, struct uio *uio, int flags)
 		if ((err = uiomove(pp->buf + tail, n, uio)) != 0)
 			break;
 		pp->len += n;
-		wakeup(pp);
 		knote_locked(&pp->klist, 0);
 	}
 	if (uio->uio_resid != orig)
 		pipe_notify(pp, PIPE_ASYNC_R, &pp->rsigio);	/* data arrived */
+	wake = pp->len > 0 && pp->rsleep > 0;
 	rw_exit_write(&pp->lock);
+	if (wake)
+		wakeup(&pp->rsleep);
 	if (sigpipe)
 		ptsignal(curproc, SIGPIPE, STHREAD);
 	return err;
@@ -236,7 +252,8 @@ pipe_close(struct file *fp, struct proc *p)
 		pp->readers--;
 	if (fp->f_flag & FWRITE)
 		pp->writers--;
-	wakeup(pp);
+	wakeup(&pp->rsleep);
+	wakeup(&pp->wsleep);
 	knote_locked(&pp->klist, 0);	/* the other end sees EOF */
 	if (fp->f_flag & FREAD && pp->writers > 0)
 		pipe_notify(pp, PIPE_ASYNC_W, &pp->wsigio);	/* POLLERR */

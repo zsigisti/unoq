@@ -422,6 +422,7 @@ before it.
 | Overlapping reads through the eMMC's command queue | `git grep`, nothing cached 426 → 209 ms |
 | A woken thread does not wait for a clock tick | raw reads next to 8 CPU hogs 158-212 → 263 MB/s |
 | An idle CPU has no clock tick, and `poll`, the terminal thread and the modem thread wait for their event instead of looking 10 to 100 times a second | interrupts on the idle board 4000 → 66 a second |
+| The other end of a pipe is woken once the pipe's lock is free, and only if it sleeps | 8 pipes with 1 KiB writes, 30 MB each, 1.18 → 0.18 s |
 | TCP stops growing its window while our own queue is deep | upload over USB 41.8 → 43.3 MiB/s |
 | Big mappings start on alternating pages | STREAM add 3.45 → 3.69, triad 3.28 → 3.50 GB/s |
 | `fstrim`, once a day | small write after a pause 55-60 → 1-2 ms |

@@ -11,6 +11,7 @@ malloctest 2>&1 | grep -v ^PASS
 MALLOC_OPTIONS=q malloctest 2>&1 | grep -v ^PASS
 sh /usr/tests/ipc/run.sh 2>&1 | grep -E 'ALL PASS|FAIL'
 for i in 1 2 3 4; do (dd if=/dev/zero bs=64k count=200 2>/dev/null | cat | cat | wc -c) & done; wait
+a=$(cksum < /bin/ksh); for bs in 10 1000 4097 20000; do [ "$(dd if=/bin/ksh bs=$bs 2>/dev/null | cat | cksum)" = "$a" ] && echo "PASS pipe in pieces of $bs" || echo "FAIL pipe in pieces of $bs"; done
 glocktest stress 10 2>&1 | grep -E 'FAIL|glocktest:'
 thrtest 2>&1 | tail -1
 flocktest 2>&1 | tail -1
