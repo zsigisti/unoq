@@ -1,10 +1,11 @@
 /*
- * ecm0: the board's USB device-side CDC-ECM link (sys/dev/usb/dwc3.c) as
- * an Ethernet interface.  dwc3 calls ecm_input() from its interrupt with
- * its lock held: copy into an mbuf and queue it for the softnet task, the
- * same way vionet does.  Transmit copies each mbuf into dwc3's 16-frame
- * queue; when it is full the queue goes oactive and dwc3's ecm_txspace
- * hook restarts it once a frame has gone out.
+ * ecm0: the board's USB device-side CDC-NCM link (sys/dev/usb/dwc3.c) as
+ * an Ethernet interface.  The name is from when the link was CDC-ECM.
+ * dwc3 calls ecm_input() from its interrupt with its lock held: copy into
+ * an mbuf and queue it for the softnet task, the same way vionet does.
+ * Transmit copies each mbuf into dwc3's 16-frame queue; when it is full the
+ * queue goes oactive and dwc3's ecm_txspace hook restarts it once a frame
+ * has gone out.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -178,6 +179,6 @@ ecm_attach(void)
 	ecm_input = ecm_rx;
 	timeout_set(&ecm_link_tmo, ecm_link, NULL);
 	ecm_link(NULL);
-	printf("ecm0: USB Ethernet (CDC-ECM), address %s\n",
+	printf("ecm0: USB Ethernet (CDC-NCM), address %s\n",
 	    ether_sprintf(ecm_ac.ac_enaddr));
 }
