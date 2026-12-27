@@ -225,6 +225,11 @@ EEVDF with BORE's burst penalty, written from the papers (`sys/kern/kern_synch.c
   906 MB/s).
 - BORE is what keeps short-running work (a UI, a shell) as fast as on an idle machine. Turn it
   off with the `nobore` boot option or `schedtest -B 0`.
+- With the boot option `preempt` a better thread also gets the CPU while the kernel is busy for
+  somebody else. `preempttest`, all four cores reading `/dev/zero` 32 MB at a time, 2 ms sleeps:
+  late by 3.2 ms in the median and 9.6 ms at worst without it, 0.005 and 0.04 ms with it. crux
+  scores the same either way, except that forking on four cores at once is about 7 % slower. USB
+  throughput is the same too.
 - Before the 4.4BSD scheduler the run queue was one FIFO with a 50 ms quantum (QEMU: 2 ms
   sleeper 68.6 ms late, pipe round trip 131 ms).
 

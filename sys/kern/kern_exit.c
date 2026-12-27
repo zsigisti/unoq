@@ -122,12 +122,15 @@ process_teardown(struct proc *p)
 	if (pr->ps_vmspace) {
 		struct vmspace *vm;
 
-		/* no TTBR0 walks of tables that are about to be freed */
-		cpu_user_detach();
 		mtx_enter(&pr->ps_mtx);	/* ptrace takes references under it */
 		vm = pr->ps_vmspace;
 		pr->ps_vmspace = p->p_vmspace = NULL;
 		mtx_leave(&pr->ps_mtx);
+		/*
+		 * No TTBR0 walks of tables that are about to be freed.  After
+		 * p_vmspace is gone, or a switch would load them again.
+		 */
+		cpu_user_detach();
 		uvmspace_free(vm);
 	}
 

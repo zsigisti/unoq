@@ -646,9 +646,10 @@ userret(struct trapframe *tf)
 {
 	struct proc *p = curproc;
 	struct process *pr = p->p_p;
+	struct cpu_info *ci;
 	int sig;
 
-	sched_userret(p);	/* wake-up boost ends; preemption */
+again:
 	if (pr->ps_single != NULL || (pr->ps_flags & PS_STOPPED) ||
 	    (sigpending_of(p) & ~p->p_sigmask)) {
 		do {
@@ -660,11 +661,20 @@ userret(struct trapframe *tf)
 	/*
 	 * ptrace PT_STEP: MDSCR_EL1.SS arms the step for the eret, but must
 	 * be clear otherwise (an eret with SS armed and SPSR.SS clear traps
-	 * at once).  The kernel doesn't preempt, so nothing runs between
-	 * here and the eret that could change it.  It goes last because a
+	 * at once).  Interrupts stay off from here to the eret, so no other
+	 * thread and no other CPU gets in between.  It goes last because a
 	 * traced thread stops in the signal code above, and the tracer sets
 	 * PT_STEP while it is stopped there.
 	 */
+	intr_off();
+	/* not stuck: a tick rarely lands in a program that only makes calls */
+	ci = curcpu();
+	ci->ci_stall_ticks = 0;
+	if (ci->ci_want_resched) {
+		intr_enable();
+		sched_userret();	/* and who knows what has come since */
+		goto again;
+	}
 	{
 		uint64_t m = READ_SPECIALREG(mdscr_el1);
 		uint64_t want = (tf->tf_spsr >> 21) & 1;

@@ -266,6 +266,10 @@ extra_smpstress() {
 extra_schedtest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/schedtest tests/sched/schedtest.c
 }
+# wakeups while every CPU is inside the kernel (kernel preemption)
+extra_preempttest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/preempttest tests/sched/preempttest.c
+}
 # libc mem/str routines (Arm Optimized Routines) and copyin/copyout (tests/string)
 extra_strtest() {
 	tools/xcc -O2 -fno-builtin -Wall -o $R/usr/bin/strtest tests/string/strtest.c

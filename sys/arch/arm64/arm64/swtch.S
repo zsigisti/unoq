@@ -116,7 +116,8 @@ cpu_powerdown:
 	mrs	x10, daif
 	stp	x9, x10, [sp, #(16 * 8)]
 	mrs	x9, tpidr_el0
-	str	x9, [sp, #(18 * 8)]
+	mrs	x10, sp_el0		/* curproc */
+	stp	x9, x10, [sp, #(18 * 8)]
 	adrp	x9, resume_sp
 	add	x9, x9, :lo12:resume_sp
 	mov	x10, sp
@@ -158,8 +159,9 @@ cpu_resumed:
 	msr	cntkctl_el1, x9
 	isb
 	msr	daif, x10
-	ldr	x9, [sp, #(18 * 8)]
+	ldp	x9, x10, [sp, #(18 * 8)]
 	msr	tpidr_el0, x9
+	msr	sp_el0, x10
 	ldp	x19, x20, [sp, #(0 * 8)]
 	ldp	x21, x22, [sp, #(2 * 8)]
 	ldp	x23, x24, [sp, #(4 * 8)]

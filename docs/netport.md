@@ -42,7 +42,7 @@ Set these feature switches to off: `NPF`, `NBPFILTER` (until phase 5), `NCARP`, 
 | timeout(9) | none; `hardclock` (`kern_time.c`) has ad-hoc hooks | Shim (~200 lines): tick list checked on CPU 0 in `hardclock`, which wakes a `softclock` kthread that runs callbacks under `KERNEL_LOCK`. Everything then behaves like `TIMEOUT_PROC`, so callbacks may take NET_LOCK. Needs `timeout_set_flags` and `timeout_del_barrier`. |
 | task/taskq | `kthread_create` | Shim (~120 lines): a kthread, a TAILQ under a spinlock, and `tsleep`/`wakeup`. `task_add` must be callable from interrupt context; it is, because spinlocks and `wakeup` already are (`ecm_probe.c:probe_input` relies on this). |
 | softnet/netisr | — | Comes from `if.c` (`softnet_init`, `if_input_process`) using the taskq shim. No softintr is needed; `schednetisr` is just a `task_add`. |
-| SMR / SRP | none | `smr_read_enter`/`leave` do nothing (the kernel does not preempt). `smr_call` queues work for a task that runs one tick later. `smr_barrier` yields. SRP is not used by the in-scope files. |
+| SMR / SRP | none | `smr_read_enter`/`leave` count per CPU and keep the thread there (`crit_enter`). `smr_call` queues work for a task that runs one tick later. `smr_barrier` yields. SRP is not used by the in-scope files. |
 | percpu/counters | none | Use OpenBSD's own non-MULTIPROCESSOR `percpu.h` branch. |
 | ifq/ifiq | none | Port `net/ifq.c` as is. It only needs mutex and task. |
 | kstat | none | Off (`NKSTAT`=0). |

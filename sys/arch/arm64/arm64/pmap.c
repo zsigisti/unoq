@@ -901,15 +901,19 @@ pmap_activate(pmap_t pm)
 void
 pmap_deactivate(void)
 {
+	uint64_t s = intr_disable();
 	struct cpu_info *ci = curcpu();
 
 	if (ci->ci_curpm == NULL &&
-	    (READ_SPECIALREG(tcr_el1) & (1ULL << 7)))
+	    (READ_SPECIALREG(tcr_el1) & (1ULL << 7))) {
+		intr_restore(s);
 		return;
+	}
 	spin_lock(&asid_lock);
 	ci->ci_curpm = NULL;
 	WRITE_SPECIALREG(tcr_el1, READ_SPECIALREG(tcr_el1) | (1ULL << 7));
 	WRITE_SPECIALREG(ttbr0_el1, 0);
 	isb();
 	spin_unlock(&asid_lock);
+	intr_restore(s);
 }

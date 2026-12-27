@@ -10,6 +10,7 @@
 #define TF_ESR		(34 * 8)
 #define TF_FAR		(35 * 8)
 #define TF_SIZE		(36 * 8)
+#define CI_CURPROC	16		/* struct cpu_info */
 
 #ifndef __ASSEMBLER__
 #include <sys/param.h>

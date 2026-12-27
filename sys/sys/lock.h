@@ -45,9 +45,20 @@ spin_unlock(struct spinlock *l)
 	intr_restore(daif);
 }
 
+/* By this CPU?  With interrupts off, so that it means us. */
+static inline int
+spin_held_here(struct spinlock *l)
+{
+	return l->locked && l->owner == cpu_number();
+}
+
 static inline int
 spin_held(struct spinlock *l)
 {
-	return l->locked && l->owner == cpu_number();
+	uint64_t daif = intr_disable();
+	int held = spin_held_here(l);
+
+	intr_restore(daif);
+	return held;
 }
 #endif

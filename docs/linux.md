@@ -89,7 +89,7 @@ Wi-Fi, Bluetooth and the modem processor need Qualcomm's firmware on both system
 | | unoq | Linux |
 |---|---|---|
 | Several CPUs in the kernel at once | yes, no giant lock | yes |
-| Kernel code can be interrupted by another thread | no, a thread runs until it sleeps or returns | yes (`PREEMPT`) |
+| Kernel code can be interrupted by another thread | with the boot option `preempt`; without it a thread runs until it sleeps or returns | yes (`PREEMPT`) |
 | Scheduler | EEVDF with BORE, 1000 Hz | EEVDF, 250 Hz |
 | `nice 10` next to `nice 0` | gets 17 % | gets 10 %, as intended |
 | Exact timeouts | `nanosleep`, `poll`, `select` and `kevent`; `EVFILT_TIMER` ends on the 1 ms tick | all of them |

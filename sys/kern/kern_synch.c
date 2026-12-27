@@ -31,11 +31,13 @@
  *    (KERN_SCHED_BORE; `schedtest -B 0`).  Scores change at the next
  *    tick or wakeup.
  *
- * The kernel is not preemptive: a running thread gives up the CPU only
- * by sleeping, or at userret() when a better thread is waiting (its
- * request ran out at a clock tick, or a wakeup preempted it).  A CPU is
- * asked to reschedule by an IPI, which takes effect at its next return
- * to user mode.  The clock ticks at 1000 Hz (1 ms), so a 3 ms slice is
+ * A running thread gives up the CPU by sleeping, or when a better thread
+ * is waiting (its request ran out at a clock tick, or a wakeup preempted
+ * it): at userret(), and with kernel preemption on also inside the kernel,
+ * on the way out of any interrupt (kpreempt).  Spin locks and mutexes keep
+ * interrupts off, so nobody who holds one is stopped; other code that uses
+ * its CPU's data says so with crit_enter().  A CPU is asked to reschedule
+ * by an IPI.  The clock ticks at 1000 Hz (1 ms), so a 3 ms slice is
  * enforced to within a tick.
  * sched_lock is held across cpu_switchto() and released by whichever
  * thread runs next (see sched_trampoline_unlock for new threads).
@@ -61,6 +63,7 @@
 
 int	agtimer_poll(void);
 void	led_rgb(int, int, int);
+extern const char *panicstr;
 
 struct spinlock		sched_lock;
 int			nowake;		/* tsleep ident nobody wakes: a pure sleep */
@@ -81,12 +84,13 @@ slpq(const volatile void *chan)
 
 	return &sleepqs[((c >> 3) ^ (c >> 10) ^ (c >> 17)) & (SLPQ_N - 1)];
 }
+int			kpreempt_mode;	/* KPREEMPT_*, boot option `preempt' */
 int			sched_bore = 1;	/* kern.1002 (KERN_SCHED_BORE) */
 
 /* ---- stall watchdog ---- */
 
 /*
- * Hang report.  The kernel does not preempt kernel code, so a CPU that
+ * Hang report.  Without kernel preemption, or with nobody waiting, a CPU that
  * stays in kernel mode (not idle, not in user mode) for 5 s without
  * passing through mi_switch() is spinning; one whose clock stopped
  * ticking spins with interrupts off.  Every CPU counts its own stall in
@@ -536,16 +540,11 @@ sched_fork(struct proc *parent, struct proc *p)
 
 static void preempt(void);
 
-/* Return to user mode: give the CPU up if asked to.  Called by userret(). */
+/* On the way back to user mode somebody else wants the CPU (userret). */
 void
-sched_userret(struct proc *p)
+sched_userret(void)
 {
-	struct cpu_info *ci = curcpu();
-
-	/* not stuck: a tick rarely lands in a program that only makes calls */
-	ci->ci_stall_ticks = 0;
-	if (ci->ci_want_resched)
-		preempt();
+	preempt();
 }
 
 /*
@@ -630,11 +629,20 @@ sched_start(void)
 		printf("sched: EEVDF without BORE\n");
 	}
 	kthread_create(schedcpu, NULL, "schedcpu");
+	const char *how = cmdline_get("preempt");
+	if (how != NULL) {
+		kpreempt_mode = strncmp(how, "stress", 6) == 0 ?
+		    KPREEMPT_STRESS : KPREEMPT_ON;
+		printf("sched: the kernel is preemptible%s\n",
+		    kpreempt_mode == KPREEMPT_STRESS ? ", all the time" : "");
+	}
 }
 
+/* A new thread starts, with interrupts on. */
 void
 sched_trampoline_unlock(void)
 {
+	sched_lock.saved_daif = 0;
 	spin_unlock(&sched_lock);
 }
 
@@ -648,9 +656,10 @@ mi_switch(void)
 {
 	struct cpu_info *ci = curcpu();
 	struct proc *old = ci->ci_curproc, *new;
-	uint64_t now = nsecuptime();
+	uint64_t now = nsecuptime(), daif;
 
-	KASSERT(spin_held(&sched_lock));
+	KASSERT(spin_held_here(&sched_lock));
+	KASSERT(old->p_crit == 0);
 	ci->ci_nswitch++;		/* progress, for the stall watchdog */
 	if (old != ci->ci_idleproc && old->p_stat != SRUN) {
 		update_curr(old, now);
@@ -660,6 +669,12 @@ mi_switch(void)
 			dequeue_entity(old);
 	}
 	new = runq_pick();
+	if (ci->ci_giveup) {
+		if (new == old)
+			new = NULL;		/* another CPU shall take it */
+		else
+			ci->ci_giveup = 0;
+	}
 	if (new != NULL)
 		runq_remove(new);
 	else
@@ -685,8 +700,13 @@ mi_switch(void)
 		old->p_ru.nvcsw++;
 		old->p_p->ps_ru.nvcsw++;
 	}
+	/*
+	 * Whoever switches back to old has taken sched_lock again, and what
+	 * the lock keeps is its interrupt mask, not old's.
+	 */
+	daif = sched_lock.saved_daif;
 	cpu_switchto(old, new);
-	/* back on old; still holding sched_lock (taken by whoever switched to us) */
+	sched_lock.saved_daif = daif;
 }
 
 /* Put curproc back on the run queue and switch; skip: as sched_yield(2) */
@@ -724,6 +744,56 @@ void
 yield(void)
 {
 	requeue_switch(1);
+}
+
+
+/*
+ * The way out of an interrupt that came while in the kernel, interrupts
+ * still off: let a better thread have the CPU now.  The thread that was
+ * interrupted goes on from here later, maybe on another CPU.
+ *
+ * KPREEMPT_STRESS is for finding code that can't stand that: the thread is
+ * stopped at every interrupt, better one or not, and handed to another CPU,
+ * and the next interrupt follows soon, at a time nobody can guess.  In QEMU
+ * interrupts only come between translated blocks; one instruction per block
+ * (-accel tcg,one-insn-per-tb=on) lets them in everywhere.
+ */
+void
+kpreempt(void)
+{
+	struct cpu_info *ci = curcpu();
+	struct proc *p = curproc;
+
+	if (kpreempt_mode == KPREEMPT_OFF || ci->ci_idepth != 0 || p == NULL ||
+	    p == ci->ci_idleproc || p->p_crit != 0 || panicstr != NULL)
+		return;
+	if (kpreempt_mode == KPREEMPT_STRESS) {
+		uint32_t r = (uint32_t)READ_SPECIALREG(cntvct_el0) *
+		    2654435761U >> 8;
+
+		agtimer_hr_arm(nsecuptime() + 5000 + r % 100000);
+		if (ncpus > 1) {
+			ci->ci_giveup = 1;
+			intr_send_ipi((ci->ci_cpuid + 1 + r % (ncpus - 1)) %
+			    ncpus, IPI_RESCHED);
+		}
+	} else if (!ci->ci_want_resched)
+		return;
+	ci->ci_nkpreempt++;
+	requeue_switch(kpreempt_mode == KPREEMPT_STRESS);
+	if (curcpu() != ci)
+		curcpu()->ci_nkmoved++;
+}
+
+/* The end of a critical section during which somebody asked for the CPU. */
+void
+crit_resched(void)
+{
+	uint64_t s = intr_disable();
+
+	if (!(s & PSR_I))	/* else it's inside a spin lock */
+		kpreempt();
+	intr_restore(s);
 }
 
 /*
@@ -1189,6 +1259,10 @@ sched_idle(void)
 
 	for (;;) {
 		intr_enable();
+		if (ci->ci_giveup) {
+			ci->ci_giveup = 0;
+			delay(20);
+		}
 		spin_lock(&sched_lock);
 		if (nrunq) {
 			mi_switch();

@@ -33,6 +33,9 @@ struct cpu_info {
 	uint64_t	ci_nintr;	/* interrupts from devices */
 	uint64_t	ci_nswtch;	/* switches to another thread */
 	uint64_t	ci_nsyscall;
+	uint64_t	ci_nkpreempt;	/* threads stopped inside the kernel */
+	uint64_t	ci_nkmoved;	/* and gone on here from another CPU */
+	int		ci_giveup;	/* kpreempt_mode stress: not the same again */
 	uint64_t	ci_nfault;	/* page faults */
 	uint64_t	ci_ndeep;	/* times its power was off */
 	uint64_t	ci_deepns;	/* and for how long */
@@ -50,7 +53,34 @@ curcpu(void)
 	return ci;
 }
 
-#define curproc	(curcpu()->ci_curproc)
+_Static_assert(__builtin_offsetof(struct cpu_info, ci_curproc) == CI_CURPROC,
+    "vectors.S");
+
+/*
+ * The running thread, in SP_EL0 while in the kernel.  A thread can be moved
+ * to another CPU at any interrupt (kpreempt), so this has to be a single
+ * instruction, and what curcpu() returns is only good for a hint, or with
+ * interrupts off, or between crit_enter() and crit_exit().
+ */
+static inline struct proc *
+get_curproc(void)
+{
+	struct proc *p;
+	/* not volatile: it is the same all along for whoever asks */
+	__asm("mrs %0, sp_el0" : "=r"(p));
+	return p;
+}
+
+#define curproc	get_curproc()
+
+static inline void
+set_curproc(struct cpu_info *ci, struct proc *p)
+{
+	ci->ci_curproc = p;
+	__asm volatile("msr sp_el0, %0" :: "r"(p) : "memory");
+}
+
+int	in_interrupt(void);
 
 void	ipi_handler(int, struct trapframe *);
 void	cpu_boot_secondaries(void);

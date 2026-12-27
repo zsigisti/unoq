@@ -70,6 +70,7 @@ sys_sigreturn(struct proc *p, uint64_t *args, register_t *retval)
 	struct sigframe *fp = (void *)((char *)scp - SF_SC_OFF);
 	struct trapframe *tf = p->p_tf;
 	struct fpreg fpr;
+	uint64_t s;
 	int err;
 
 	if ((err = copyin(scp, &ksc, sizeof(ksc))) != 0)
@@ -89,8 +90,10 @@ sys_sigreturn(struct proc *p, uint64_t *args, register_t *retval)
 	tf->tf_lr = ksc.sc_lr;
 	tf->tf_elr = ksc.sc_elr;
 	tf->tf_spsr = ksc.sc_spsr;
+	s = intr_disable();	/* a switch in between would save the old ones */
 	p->p_pcb.pcb_fp = fpr;
 	fpu_load(&p->p_pcb.pcb_fp);
+	intr_restore(s);
 	p->p_sigmask = ksc.sc_mask & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
 	if (p->p_sigstk.ss_flags & SS_ONSTACK) {
 		vaddr_t lo = (vaddr_t)p->p_sigstk.ss_sp;

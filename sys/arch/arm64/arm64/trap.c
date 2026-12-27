@@ -90,12 +90,14 @@ void
 trap_irq(struct trapframe *tf)
 {
 	intr_dispatch(tf);
+	kpreempt();
 }
 
 void
 trap_irq_user(struct trapframe *tf)
 {
 	intr_dispatch(tf);
+	intr_enable();
 	userret(tf);
 }
 

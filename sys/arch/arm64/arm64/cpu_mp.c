@@ -38,6 +38,7 @@ cpu_start_secondary(int idx)
 	struct cpu_info *ci = &cpu_info[idx];
 
 	WRITE_SPECIALREG(tpidr_el1, ci);
+	set_curproc(ci, ci->ci_idleproc);
 	/* the identity map was only needed for the MMU switch */
 	WRITE_SPECIALREG(tcr_el1, READ_SPECIALREG(tcr_el1) | (1ULL << 7));
 	WRITE_SPECIALREG(ttbr0_el1, 0);

@@ -28,6 +28,9 @@
 	add	x1, sp, #TF_SIZE	/* kernel: SP before the exception */
 	b	2f
 1:	mrs	x1, sp_el0
+	mrs	x2, tpidr_el1		/* the kernel keeps curproc there */
+	ldr	x2, [x2, #CI_CURPROC]
+	msr	sp_el0, x2
 2:	stp	x30, x1, [sp, #TF_LR]
 	mrs	x1, elr_el1
 	stp	x1, x0, [sp, #TF_ELR]
@@ -41,6 +44,7 @@
 	.text
 exception_return:
 	msr	daifset, #3
+user_return:			/* userret() has left them off */
 	ldp	x0, x1, [sp, #TF_ELR]	/* elr, spsr */
 	msr	elr_el1, x0
 	msr	spsr_el1, x1
@@ -69,14 +73,14 @@ exception_return:
 	dsb	nsh
 	isb
 
-.macro	ENTRY_STUB name handler
+.macro	ENTRY_STUB name handler return
 	.text
 	.balign	16
 \name:
 	SAVE
 	mov	x0, sp
 	bl	\handler
-	b	exception_return
+	b	\return
 .endm
 
 .macro	BAD_STUB name kind
@@ -90,10 +94,10 @@ exception_return:
 	b	.
 .endm
 
-	ENTRY_STUB	el1_sync, trap_el1_sync
-	ENTRY_STUB	el1_irq, trap_irq
-	ENTRY_STUB	el0_sync, trap_el0_sync
-	ENTRY_STUB	el0_irq, trap_irq_user
+	ENTRY_STUB	el1_sync, trap_el1_sync, exception_return
+	ENTRY_STUB	el1_irq, trap_irq, exception_return
+	ENTRY_STUB	el0_sync, trap_el0_sync, user_return
+	ENTRY_STUB	el0_irq, trap_irq_user, user_return
 	BAD_STUB	bad0, 0
 	BAD_STUB	bad1, 1
 	BAD_STUB	bad2, 2

@@ -275,6 +275,17 @@ intr_dispatch(struct trapframe *tf)
 	ci->ci_idepth--;
 }
 
+/* Handlers run with interrupts off, so a thread is never in one. */
+int
+in_interrupt(void)
+{
+	uint64_t s = intr_disable();
+	int in = curcpu()->ci_idepth != 0;
+
+	intr_restore(s);
+	return in;
+}
+
 /* interrupts = <type num flags> for GIC: type 0 SPI, 1 PPI */
 int
 fdt_intr_decode(int node, int idx, int *type)

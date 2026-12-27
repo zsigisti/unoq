@@ -14,8 +14,11 @@ void	arc4random_buf(void *, size_t);
 int
 sys___set_tcb(SYSARGS)
 {
+	uint64_t s = intr_disable();	/* a switch saves the register */
+
 	p->p_tcb = args[0];
 	WRITE_SPECIALREG(tpidr_el0, p->p_tcb);
+	intr_restore(s);
 	return 0;
 }
 

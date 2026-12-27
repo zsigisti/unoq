@@ -277,10 +277,8 @@ disk_dostrategy(struct disk *dk, struct buf *bp)
 int
 disk_io_can_sleep(void)
 {
-	struct cpu_info *ci = curcpu();
-
-	return ci->ci_idepth == 0 && ci->ci_curproc != NULL &&
-	    ci->ci_curproc != ci->ci_idleproc;
+	return !in_interrupt() && curproc != NULL &&
+	    curproc != curcpu()->ci_idleproc;
 }
 
 /* ---- sector I/O used by the label code (bypasses the cache) ---- */

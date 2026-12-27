@@ -21,6 +21,13 @@ intr_restore(uint64_t daif)
 	WRITE_SPECIALREG(daif, daif);
 }
 
+/* when nobody wants to know how it was */
+static inline void
+intr_off(void)
+{
+	__asm volatile("msr daifset, #3" ::: "memory");
+}
+
 static inline void
 intr_enable(void)
 {

@@ -13,6 +13,14 @@
 
 #define KERN_DEEPIDLE		1005	/* struct deepidle per CPU; write 1/0: on/off */
 /*	KERN_WAITSTAT		1006	   struct waitinfo (sys/waitstat.h) */
+#define KERN_KPREEMPT		1007	/* struct kpreemptinfo; write 0-2: the mode */
+
+/* threads stopped inside the kernel, on the way out of an interrupt */
+struct kpreemptinfo {
+	uint64_t	kp_mode;	/* 0 off, 1 on, 2 at every interrupt */
+	uint64_t	kp_count;
+	uint64_t	kp_moved;	/* went on on another CPU */
+};
 
 /* what a CPU's power was off for (kern.1005) */
 struct deepidle {

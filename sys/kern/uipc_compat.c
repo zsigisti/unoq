@@ -11,6 +11,7 @@
 #include <sys/malloc.h>
 #include <sys/pool.h>
 #include <sys/proc.h>
+#include <sys/crit.h>
 #include <sys/time.h>
 #include <sys/percpu.h>
 #include <sys/smr.h>
@@ -445,7 +446,7 @@ counters_zero(struct cpumem *cm, unsigned int n)
  * ---- SMR ----
  * A reader counts its read sections in its CPU's ci_smr_depth and bumps
  * ci_smr_seq when the outermost one ends.  Read sections never sleep and
- * the kernel does not preempt kernel code, so a reader stays on its CPU.
+ * are critical sections (crit_enter), so a reader stays on its CPU.
  * A grace period: after the writer's stores (barrier), every other CPU
  * that is inside a section is waited for until it leaves that section
  * (its depth reaches 0 or its seq moves).  Readers run on every CPU at
@@ -459,9 +460,8 @@ static struct task smr_task = TASK_INITIALIZER(smr_dispatch, NULL);
 void
 smr_read_enter(void)
 {
-	struct cpu_info *ci = curcpu();
-
-	ci->ci_smr_depth++;
+	crit_enter();
+	curcpu()->ci_smr_depth++;
 	__asm volatile("dmb ish" ::: "memory");
 }
 
@@ -474,6 +474,7 @@ smr_read_leave(void)
 	__asm volatile("dmb ish" ::: "memory");
 	if (--ci->ci_smr_depth == 0)
 		ci->ci_smr_seq++;
+	crit_exit();
 }
 
 static void

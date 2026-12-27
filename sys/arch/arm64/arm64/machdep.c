@@ -142,6 +142,7 @@ initarm(paddr_t bi_pa)
 	cpu_info[0].ci_flags = CPUF_PRESENT | CPUF_RUNNING;
 	cpu_info[0].ci_mpidr = READ_SPECIALREG(mpidr_el1) & 0xff00ffffffULL;
 	WRITE_SPECIALREG(tpidr_el1, &cpu_info[0]);
+	set_curproc(&cpu_info[0], NULL);
 
 	if (bi->bi_magic != BOOTINFO_MAGIC)
 		for (;;)

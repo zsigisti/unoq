@@ -326,6 +326,14 @@ first within each section.
   most. The boot option `idletick` brings the old 1000 ticks a second back, to
   compare or to rule this out when something about time looks wrong. It is no
   cooler this way: the idle board has 39 C with and without the ticks.
+- Kernel preemption is off unless the boot option `preempt` is there, or
+  `preempttest on` was run. It has passed everything so far, but only for hours.
+  `preempttest stress` stops threads at every interrupt and hands them to
+  another CPU, to find code that can't stand it. In QEMU that needs
+  `QEMU_EXTRA="-accel tcg,one-insn-per-tb=on"`: otherwise interrupts never come
+  between two instructions of a block, and a kernel with a planted bug passed.
+- `fstrim` holds the file system's lock most of the time. A loop of it makes
+  everybody else on that file system wait: `sharemaptest` took 29 s instead of 7.
 - Cores can lose their power while idle (PSCI state from the device tree, after
   5 ms without work; CPU 0 stays on, because it keeps the time). It works: 10 000
   times off and on with nothing lost (`idletest stress`). But it is off: over

@@ -228,7 +228,7 @@ proc0_init(void)
 	p->p_kstack = (vaddr_t)boot_stack;
 	p->p_sigstk.ss_flags = SS_DISABLE;
 	process_addthread(pr, p);
-	curcpu()->ci_curproc = p;
+	set_curproc(curcpu(), p);
 	curcpu()->ci_idleproc = p;
 }
 

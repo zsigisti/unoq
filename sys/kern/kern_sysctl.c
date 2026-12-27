@@ -228,6 +228,32 @@ do_sysctl(SYSARGS)
 			free(wi, M_TEMP, sizeof(*wi));
 			break;
 		}
+		if (mib[1] == KERN_KPREEMPT) {
+			struct kpreemptinfo kp = { .kp_mode = kpreempt_mode };
+			int v;
+
+			if (unew != NULL) {
+				if (newlen != sizeof(v)) {
+					err = EINVAL;
+					break;
+				}
+				if ((err = suser(p)) != 0 ||
+				    (err = copyin(unew, &v, sizeof(v))) != 0)
+					break;
+				if (v < KPREEMPT_OFF || v > KPREEMPT_STRESS) {
+					err = EINVAL;
+					break;
+				}
+			}
+			for (int i = 0; i < ncpus; i++) {
+				kp.kp_count += cpu_info[i].ci_nkpreempt;
+				kp.kp_moved += cpu_info[i].ci_nkmoved;
+			}
+			err = out_data(uold, &oldlen, &kp, sizeof(kp));
+			if (err == 0 && unew != NULL)
+				kpreempt_mode = v;
+			break;
+		}
 		if (mib[1] == KERN_DEEPIDLE && unew == NULL) {
 			struct deepidle di[MAXCPUS];
 

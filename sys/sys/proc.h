@@ -201,6 +201,7 @@ struct proc {
 	uint32_t		p_lagweight;	/* weight p_vlag was taken at */
 	int			p_bscore;	/* BORE: nice levels added */
 	char			p_onrq;		/* runnable: in V's average */
+	int			p_crit;		/* crit_enter()s: stays on its CPU */
 	char			p_queued;	/* on the run queue */
 	u_int			p_estcpu;	/* ps: the burst score */
 	u_char			p_priority;	/* ps: 50 + 2 * (nice + score) */
@@ -413,6 +414,12 @@ void	 sched_init(void);
 void	 sched_tick(void);
 void	 sched_idle(void) __dead;
 void	 sched_pause(void);
+extern int kpreempt_mode;		/* kern.1007 */
+#define KPREEMPT_OFF	0
+#define KPREEMPT_ON	1
+#define KPREEMPT_STRESS	2		/* at every interrupt, and more of them */
+void	 kpreempt(void);
+void	 crit_resched(void);
 struct rusage;
 void	 rucnt_fill(const struct rucnt *, struct rusage *);
 struct ownusage own_usage(const struct process *);
@@ -420,7 +427,7 @@ void	 child_usage(struct process *, const struct process *,
 	    const struct ownusage *);
 void	 need_resched(void);
 void	 sched_fork(struct proc *, struct proc *);
-void	 sched_userret(struct proc *);
+void	 sched_userret(void);
 void	 sched_start(void);
 void	 sched_setnice(struct process *, int);
 struct sigaction;

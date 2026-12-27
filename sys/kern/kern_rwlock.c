@@ -48,8 +48,8 @@ mtx_enter(struct mutex *m)
 	uint64_t daif, since = 0;
 	unsigned long n = 0;
 
-	KASSERT(!spin_held(l));		/* not recursive */
 	daif = intr_disable();
+	KASSERT(!spin_held_here(l));	/* not recursive */
 	while (__atomic_exchange_n(&l->locked, 1, __ATOMIC_ACQUIRE)) {
 		if (since == 0)
 			since = READ_SPECIALREG(cntvct_el0);
@@ -83,7 +83,7 @@ mtx_enter_try(struct mutex *m)
 void
 mtx_leave(struct mutex *m)
 {
-	KASSERT(spin_held(&m->mtx_lock));
+	KASSERT(spin_held_here(&m->mtx_lock));
 	WITNESS_REL(WIT_MUTEX, MTX_WKEY(m));
 	spin_unlock(&m->mtx_lock);
 }

@@ -143,7 +143,7 @@ wit_name(int c, char *buf, size_t len)
 static int
 wit_usable(struct proc *p)
 {
-	return witness_on && p != NULL && curcpu()->ci_idepth == 0;
+	return witness_on && p != NULL && !in_interrupt();
 }
 
 void

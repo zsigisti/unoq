@@ -29,7 +29,7 @@ cpu_switchto(struct proc *old, struct proc *new)
 		 */
 		old->p_tcb = READ_SPECIALREG(tpidr_el0);
 	}
-	ci->ci_curproc = new;
+	set_curproc(ci, new);
 	new->p_stat = SONPROC;
 	new->p_cpu = ci->ci_cpuid;
 	if (!(new->p_flag & P_SYSTEM)) {
@@ -99,8 +99,10 @@ void
 cpu_exec_setregs(struct proc *p, vaddr_t entry, vaddr_t sp)
 {
 	struct trapframe *tf = p->p_tf;
+	uint64_t s;
 
 	memset(tf, 0, sizeof(*tf));
+	s = intr_disable();	/* a switch in between would save the old ones */
 	memset(&p->p_pcb.pcb_fp, 0, sizeof(p->p_pcb.pcb_fp));
 	if (p == curproc)
 		fpu_load(&p->p_pcb.pcb_fp);
@@ -110,6 +112,7 @@ cpu_exec_setregs(struct proc *p, vaddr_t entry, vaddr_t sp)
 	tf->tf_spsr = PSR_M_EL0t;
 	p->p_tcb = 0;
 	WRITE_SPECIALREG(tpidr_el0, 0);
+	intr_restore(s);
 }
 
 /* The current thread is done with user space (exit). */
