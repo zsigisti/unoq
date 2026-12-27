@@ -50,7 +50,7 @@ jobs:
             there=yes
             [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || {
               echo "$name is already released"; exit 0; }
-            # what is out stays what it was, whatever has been built since
+            # from what is out, whatever has been built since
             gh release download "$name" -p "$name.zip"
           else
             there=
@@ -60,6 +60,12 @@ jobs:
             gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > "$name.zip"
           fi
           unzip -d files "$name.zip"
+          uname=$(sed -n 's/.*"\(.*\)".*/\1/p' files/buildid.c)
+          new=
+          [ -e files/buildid.txt ] || {
+            echo "$uname" > files/buildid.txt
+            zip -j "$name.zip" files/buildid.txt
+            new=yes; }
 
           {
             gh api "repos/$GH_REPO/commits/$sha" -q '.commit.message | split("\n")[0] | "### " + .'
@@ -68,7 +74,7 @@ jobs:
             gh api "repos/$GH_REPO/commits/$sha" -q '.commit.message | split("\n")[1:] | join("\n") |
                 sub("^\\s+"; "") | select(. != "") | "~~~~text\n" + . + "\n~~~~\n"'
             echo "Built by GitHub Actions from $sha. Not tested on a board."
-            echo "\`uname -v\` prints \`$(sed -n 's/.*"\(.*\)".*/\1/p' files/buildid.c)\`."
+            echo "\`uname -v\` prints \`$uname\`."
             echo
             if gh api "repos/$GH_REPO/contents/contrib/firmware?ref=$sha" >/dev/null 2>&1; then
               echo "Qualcomm's Wi-Fi and Bluetooth firmware is included, unchanged and under its own"
@@ -81,12 +87,17 @@ jobs:
           } > notes.md
 
           # file#what the list of assets says
-          set -- "files/efiboot.efi#efiboot.efi: the kernel and its loader, with a ramdisk" \
-              "files/base.tgz#base.tgz: the programs, for the root file system" \
-              "files/buildid.c#buildid.c: the name uname -v prints"
+          txt="files/buildid.txt#buildid.txt: the name uname -v prints"
           if [ -n "$there" ]; then
-            gh release upload "$name" "$@" --clobber
+            [ -z "$new" ] || gh release upload "$name" "$name.zip" --clobber
+            gh release upload "$name" "$txt" --clobber
             gh release edit "$name" --notes-file notes.md
+            # files it had besides these; they are in the zip
+            gh release view "$name" --json assets -q '.assets[].name' | while read -r f; do
+              case $f in "$name.zip"|buildid.txt) ;;
+              efiboot.efi|base.tgz|buildid.c) gh release delete-asset "$name" "$f" --yes ;;
+              *) echo "::warning::$name has a file nobody knows: $f" ;; esac
+            done
             exit 0
           fi
 
@@ -97,5 +108,5 @@ jobs:
           #   git push origin SHA:refs/tags/NAME
           target="--target $sha"
           ! gh api "repos/$GH_REPO/git/ref/tags/$name" >/dev/null 2>&1 || target=
-          gh release create "$name" "$@" "$name.zip#$name.zip: all three" $target \
+          gh release create "$name" "$name.zip" "$txt" $target \
               --title "$name" --notes-file notes.md --latest=$latest
