@@ -325,6 +325,13 @@ first within each section.
   while all four are idle it sleeps until the next timeout, for a second at
   most. The boot option `idletick` brings the old 1000 ticks a second back, to
   compare or to rule this out when something about time looks wrong.
+- Cores can lose their power while idle (PSCI state from the device tree, after
+  5 ms without work; CPU 0 stays on, because it keeps the time). It works: 10 000
+  times off and on with nothing lost (`idletest stress`). But it is off: over
+  3 minutes each, twice, the idle board had 39.4 and 39.1 C without it and 39.2
+  and 39.2 C with it, and waking a thread on such a core takes 0.11 ms instead
+  of 0.003. Boot option `deepidle`, or `idletest on` while it runs. QEMU has no
+  such state, so only the board tests this.
 - No giant lock since nogiant step 9: every subsystem has its own locks
   (docs/nogiant.md has the lock map). Board-only drivers (qcuart, gpio,
   SPMI RTC, qcgcc, qcrpm) were checked by reading, not tested on SMP

@@ -17,10 +17,13 @@
 #include <uvm/uvm_extern.h>
 
 extern uint64_t	mp_ttbr0, mp_ttbr1, mp_stack[MAXCPUS];
-extern char	mpentry[];
+extern char	mpentry[], mpresume[];
 extern struct bootinfo *bootinfo;
 int		psci_cpu_on(uint64_t mpidr, paddr_t entry, uint64_t ctx);
 void		agtimer_init_secondary(void);
+void		gic_cpu_regs(void);
+int		psci_uses_hvc(void);
+int		cpu_powerdown(uint64_t, paddr_t, uint64_t, int);
 
 static paddr_t
 kva_to_pa(vaddr_t va)
@@ -45,6 +48,54 @@ cpu_start_secondary(int idx)
 	ci->ci_flags |= CPUF_RUNNING;
 	__atomic_store_n(&ci->ci_running, 1, __ATOMIC_RELEASE);
 	sched_idle();
+}
+
+/*
+ * Deep idle.  The device tree names a PSCI state in which a core loses its
+ * power, and how long it has to stay there to be worth it.  Waking a thread
+ * there takes 0.11 ms on the UNO Q instead of 0.003, so only a CPU that has
+ * been left alone for a while goes there (agtimer.c), and only when asked to
+ * (deepidle): the idle board got no cooler from it.
+ */
+uint64_t	deep_after;
+int		deep_on;
+static uint32_t	deep_state;
+
+static int
+deep_state_cb(int node, void *arg)
+{
+	uint32_t st = OF_getpropint(node, "arm,psci-suspend-param", 0);
+	uint64_t us = OF_getpropint(node, "min-residency-us", 0);
+
+	/* bit 30: the context is lost, which is what mpresume is for */
+	if (deep_state != 0 || !(st & (1U << 30)))
+		return 0;
+	deep_state = st;
+	deep_after = MAX(4 * us, 5000) * 1000;
+	deep_on = cmdline_get("deepidle") != NULL;
+	printf("smp: idle state %#x, after %llu us%s\n", st, deep_after / 1000,
+	    deep_on ? "" : ", off");
+	return 1;
+}
+
+void
+cpu_deep_idle(void)
+{
+	struct cpu_info *ci = curcpu();
+	uint64_t t = nsecuptime();
+	int r = cpu_powerdown(deep_state, kva_to_pa((vaddr_t)mpresume),
+	    ci->ci_cpuid, psci_uses_hvc());
+
+	if (r > 0) {
+		gic_cpu_regs();
+		ci->ci_ndeep++;
+		ci->ci_deepns += nsecuptime() - t;
+	} else if (r < 0) {
+		/* not a state this firmware knows: never again */
+		deep_after = 0;
+		printf("cpu%d: firmware refuses idle state %#x\n",
+		    ci->ci_cpuid, deep_state);
+	}
 }
 
 static int
@@ -124,4 +175,5 @@ cpu_boot_secondaries(void)
 	for (int i = 1; i < found; i++)
 		up += cpu_info[i].ci_running != 0;
 	printf("smp: %d of %d CPUs running\n", up, found);
+	fdt_foreach("arm,idle-state", deep_state_cb, NULL);
 }

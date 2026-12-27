@@ -158,6 +158,9 @@ extra_thrtest() {
 extra_malloctest() {
 	tools/xcc -O2 -Wall -Wno-free-nonheap-object -o $R/usr/bin/malloctest tests/malloc/malloctest.c -lpthread
 }
+extra_idletest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/idletest tests/idle/idletest.c -lpthread
+}
 extra_polltest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/polltest tests/poll/polltest.c -lpthread -lutil
 }

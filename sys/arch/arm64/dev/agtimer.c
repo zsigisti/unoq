@@ -19,6 +19,7 @@ static int	timer_irq = 27;
 void	hardclock(struct trapframe *);
 uint64_t sched_next_tick(void);
 void	sched_loadskip(uint64_t);
+void	sched_hrmove(int, int);
 
 uint64_t
 nsecuptime(void)
@@ -100,6 +101,10 @@ agtimer_hr_arm(uint64_t deadline_ns)
  *  - A CPU that leaves idle meanwhile brings `ticks' up to date before it
  *    does anything else, and wakes CPU 0, which then ticks again.
  *
+ *  - A CPU that nobody has wanted for deep_after ns goes further: its
+ *    power is switched off (cpu_deep_idle).  Its own timer stops with it,
+ *    so CPU 0 takes over the deadlines of those who fell asleep there.
+ *
  * ci_idle and tick_off are each written before the other is read, so when
  * a CPU wakes just as CPU 0 goes to sleep, one of them notices.
  */
@@ -107,6 +112,9 @@ static volatile int	tick_off;	/* CPU 0 is skipping ticks */
 static int		cpu_off[MAXCPUS];	/* this CPU's tick is stopped */
 static struct spinlock	tick_lock;	/* ticks, next_tick[0] while tick_off */
 static uint32_t		idle_seq[MAXCPUS];	/* odd: cpu is counting */
+static uint64_t		idle_since[MAXCPUS];	/* counter; ... */
+static uint64_t		idle_nswtch[MAXCPUS];	/* ... and ci_nswtch then */
+static volatile int	hr_moved;	/* CPU 0 has deadlines to take over */
 
 /* Ticks CPU c has slept through; the next one is in the future again. */
 static uint64_t
@@ -146,18 +154,62 @@ tick_catchup(uint64_t now)
 	sched_loadskip(n - 1);
 }
 
-/* About to wait for an interrupt; interrupts are off. */
-void
+/*
+ * Is it time for this CPU (not CPU 0) to lose its power?  If not yet, *cval
+ * becomes the moment to ask again.
+ */
+static int
+go_deep(int c, uint64_t *cval)
+{
+	uint64_t now = READ_SPECIALREG(cntvct_el0), after;
+
+	if (deep_after == 0 || !deep_on)
+		return 0;
+	after = ns_to_cnt(deep_after);
+	if (idle_since[c] == 0 || idle_nswtch[c] != curcpu()->ci_nswtch) {
+		idle_nswtch[c] = curcpu()->ci_nswtch;
+		idle_since[c] = now;
+	}
+	if (now - idle_since[c] < after) {
+		*cval = idle_since[c] + after;
+		return 0;
+	}
+	if (hr_next[c] != 0) {
+		if (hr_next[c] < now + after)
+			return 0;		/* it wakes up for that one */
+		sched_hrmove(c, 0);
+		hr_next[c] = 0;
+		__atomic_store_n(&hr_moved, 1, __ATOMIC_SEQ_CST);
+		intr_send_ipi(0, IPI_RESCHED);
+	}
+	return 1;
+}
+
+/* CPU 0: the deadlines of the CPUs that have gone deep are mine now. */
+static void
+hr_takeover(void)
+{
+	if (!hr_moved || !__atomic_exchange_n(&hr_moved, 0, __ATOMIC_SEQ_CST))
+		return;
+	uint64_t n = sched_hrexpire(nsecuptime(), 0);
+	hr_next[0] = n ? ns_to_cnt(n) : 0;
+}
+
+/*
+ * About to wait for an interrupt; interrupts are off.  Returns 1 if the
+ * CPU's power may go meanwhile.
+ */
+int
 agtimer_idle_enter(void)
 {
 	static int keep = -1;
-	int c = cpu_number();
+	int c = cpu_number(), deep = 0;
 	uint64_t cval = 0, until;
 
 	if (keep < 0)
 		keep = cmdline_get("idletick") != NULL;
 	if (keep || agtimer_virt_irqs == 0 || interval == 0)
-		return;
+		return 0;
 	__atomic_store_n(&curcpu()->ci_idle, 1, __ATOMIC_SEQ_CST);
 	if (c == 0) {
 		__atomic_store_n(&tick_off, 1, __ATOMIC_SEQ_CST);
@@ -176,11 +228,12 @@ agtimer_idle_enter(void)
 			tick_catchup(READ_SPECIALREG(cntvct_el0));
 			__atomic_store_n(&tick_off, 0, __ATOMIC_SEQ_CST);
 			spin_unlock(&tick_lock);
-			return;
+			return 0;
 		}
 		cval = next_tick[0] + (until - ticks - 1) * interval;
 		spin_unlock(&tick_lock);
-	}
+	} else
+		deep = go_deep(c, &cval);
 	cpu_off[c] = 1;
 	if (hr_next[c] != 0 && (cval == 0 || hr_next[c] < cval))
 		cval = hr_next[c];
@@ -188,6 +241,7 @@ agtimer_idle_enter(void)
 		WRITE_SPECIALREG(cntv_cval_el0, cval);
 	WRITE_SPECIALREG(cntv_ctl_el0, cval != 0);
 	isb();
+	return deep;
 }
 
 /* Woken, interrupts still off: nothing has run on this CPU yet. */
@@ -216,6 +270,7 @@ agtimer_idle_exit(void)
 		tick_catchup(now);
 		__atomic_store_n(&tick_off, 0, __ATOMIC_SEQ_CST);
 		spin_unlock(&tick_lock);
+		hr_takeover();
 	} else {
 		__atomic_fetch_add(&idle_seq[c], 1, __ATOMIC_ACQ_REL);
 		cpu_off[c] = 0;
@@ -272,6 +327,8 @@ agtimer_intr(void *arg, struct trapframe *tf)
 		uint64_t now = READ_SPECIALREG(cntvct_el0);
 
 		agtimer_virt_irqs++;
+		if (c == 0)
+			hr_takeover();
 		if (hr_next[c] != 0 && now >= hr_next[c]) {
 			uint64_t n = sched_hrexpire(nsecuptime(), c);
 			hr_next[c] = n ? ns_to_cnt(n) : 0;

@@ -123,9 +123,14 @@ boot_stack_top:
  * tables recorded in mp_ttbr0/mp_ttbr1, then jump high.
  */
 	.section .text.boot, "ax"
+	.globl	mpresume
+mpresume:				/* cpu_powerdown() is over; x0: CPU */
+	ldr	x20, =cpu_resumed
+	b	2f
 	.globl	mpentry
 mpentry:
-	mov	x19, x0
+	ldr	x20, =mp_virtual
+2:	mov	x19, x0
 	mrs	x1, CurrentEL
 	lsr	x1, x1, #2
 	cmp	x1, #2
@@ -178,8 +183,7 @@ mpentry:
 		    SCTLR_EL0)
 	msr	sctlr_el1, x2
 	isb
-	ldr	x2, =mp_virtual
-	br	x2
+	br	x20
 
 	.text
 mp_virtual:

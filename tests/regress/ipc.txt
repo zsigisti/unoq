@@ -4,6 +4,8 @@ kqtest 2>&1 | tail -1
 devkqtest 2>&1 | tail -1
 sigiotest 2>&1 | tail -1
 polltest 2>&1 | grep -v ^PASS
+idletest 3 2>&1 | grep -v ^PASS
+idletest stress 5 2>&1 | grep -v ^PASS
 audiotest
 malloctest 2>&1 | grep -v ^PASS
 MALLOC_OPTIONS=q malloctest 2>&1 | grep -v ^PASS

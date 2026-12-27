@@ -218,9 +218,21 @@ do_sysctl(SYSARGS)
 			}
 			break;
 		}
-		if (mib[1] == KERN_SCHED_BORE || mib[1] == KERN_HUGEFAULTS) {
+		if (mib[1] == KERN_DEEPIDLE && unew == NULL) {
+			struct deepidle di[MAXCPUS];
+
+			for (int i = 0; i < ncpus; i++) {
+				di[i].di_count = cpu_info[i].ci_ndeep;
+				di[i].di_ns = cpu_info[i].ci_deepns;
+			}
+			err = out_data(uold, &oldlen, di, ncpus * sizeof(di[0]));
+			break;
+		}
+		if (mib[1] == KERN_SCHED_BORE || mib[1] == KERN_HUGEFAULTS ||
+		    mib[1] == KERN_DEEPIDLE) {
 			extern int sched_bore, huge_faults_on;
 			int *on = mib[1] == KERN_SCHED_BORE ? &sched_bore :
+			    mib[1] == KERN_DEEPIDLE ? &deep_on :
 			    &huge_faults_on;
 			int v = 0;
 			if (unew != NULL && newlen > 0) {

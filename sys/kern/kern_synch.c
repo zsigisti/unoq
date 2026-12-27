@@ -59,8 +59,6 @@
 #define FSCALE		(1 << FSHIFT)
 
 int	agtimer_poll(void);
-void	agtimer_idle_enter(void);
-void	agtimer_idle_exit(void);
 void	led_rgb(int, int, int);
 
 struct spinlock		sched_lock;
@@ -1165,6 +1163,19 @@ sched_next_tick(void)
 	return next;
 }
 
+/* CPU from can't keep its exact deadlines any longer: they are CPU to's. */
+void
+sched_hrmove(int from, int to)
+{
+	struct proc *q;
+
+	spin_lock(&sched_lock);
+	TAILQ_FOREACH(q, &tmoq, p_tmoq)
+		if (q->p_sleepns != 0 && q->p_hrcpu == from)
+			q->p_hrcpu = to;
+	spin_unlock(&sched_lock);
+}
+
 void
 sched_idle(void)
 {
@@ -1193,8 +1204,10 @@ sched_idle(void)
 		/* masked, so that an IPI from now on ends the wfi */
 		intr_disable();
 		if (!ci->ci_want_resched) {
-			agtimer_idle_enter();
-			wfi();
+			if (agtimer_idle_enter())
+				cpu_deep_idle();
+			else
+				wfi();
 			agtimer_idle_exit();
 		}
 		ci->ci_want_resched = 0;

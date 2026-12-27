@@ -56,6 +56,12 @@ psci_init(void)
 }
 
 int
+psci_uses_hvc(void)
+{
+	return use_hvc;
+}
+
+int
 psci_cpu_on(uint64_t mpidr, paddr_t entry, uint64_t ctx)
 {
 	return (int)psci_call(PSCI_CPU_ON, mpidr, entry, ctx);

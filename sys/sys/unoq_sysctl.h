@@ -11,6 +11,14 @@
 #define KERN_HUGEFAULTS		1004	/* int: 1 back big anonymous memory with 2 MiB pages */
 #define KERN_FAULTPROF		1003	/* struct faultprof; write 1/0 to turn on/off (resets) */
 
+#define KERN_DEEPIDLE		1005	/* struct deepidle per CPU; write 1/0: on/off */
+
+/* what a CPU's power was off for (kern.1005) */
+struct deepidle {
+	uint64_t	di_count;
+	uint64_t	di_ns;
+};
+
 /* page-fault phase profile (kern.1003), counter ticks summed over faults */
 struct faultprof {
 	uint64_t	fp_on;

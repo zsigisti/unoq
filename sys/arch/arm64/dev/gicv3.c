@@ -78,6 +78,21 @@ gicr_find(uint64_t mpidr)
 	return 0;
 }
 
+/* The CPU interface: system registers, gone after a power-down. */
+void
+gic_cpu_regs(void)
+{
+	uint64_t sre;
+
+	__asm volatile("mrs %0, S3_0_C12_C12_5" : "=r"(sre));	/* ICC_SRE_EL1 */
+	sre |= 1;
+	__asm volatile("msr S3_0_C12_C12_5, %0; isb" :: "r"(sre));
+	__asm volatile("msr S3_0_C4_C6_0, %0" :: "r"(0xf0ULL));	/* ICC_PMR */
+	__asm volatile("msr S3_0_C12_C12_3, %0" :: "r"(0ULL));	/* ICC_BPR1 */
+	__asm volatile("msr S3_0_C12_C12_4, %0" :: "r"(0ULL));	/* ICC_CTLR: EOImode 0 */
+	__asm volatile("msr S3_0_C12_C12_7, %0; isb" :: "r"(1ULL)); /* IGRPEN1 */
+}
+
 static void
 gic_cpu_setup(void)
 {
@@ -100,16 +115,7 @@ gic_cpu_setup(void)
 		mmio_write32(r + GICR_IPRIORITYR(i), 0xa0a0a0a0);
 	mmio_write32(r + GICR_ICENABLER0, 0xffff0000);	/* PPIs off */
 	mmio_write32(r + GICR_ISENABLER0, 0x0000ffff);	/* SGIs on */
-
-	/* CPU interface: system registers */
-	uint64_t sre;
-	__asm volatile("mrs %0, S3_0_C12_C12_5" : "=r"(sre));	/* ICC_SRE_EL1 */
-	sre |= 1;
-	__asm volatile("msr S3_0_C12_C12_5, %0; isb" :: "r"(sre));
-	__asm volatile("msr S3_0_C4_C6_0, %0" :: "r"(0xf0ULL));	/* ICC_PMR */
-	__asm volatile("msr S3_0_C12_C12_3, %0" :: "r"(0ULL));	/* ICC_BPR1 */
-	__asm volatile("msr S3_0_C12_C12_4, %0" :: "r"(0ULL));	/* ICC_CTLR: EOImode 0 */
-	__asm volatile("msr S3_0_C12_C12_7, %0; isb" :: "r"(1ULL)); /* IGRPEN1 */
+	gic_cpu_regs();
 }
 
 void

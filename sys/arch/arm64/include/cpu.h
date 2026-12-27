@@ -34,6 +34,8 @@ struct cpu_info {
 	uint64_t	ci_nswtch;	/* switches to another thread */
 	uint64_t	ci_nsyscall;
 	uint64_t	ci_nfault;	/* page faults */
+	uint64_t	ci_ndeep;	/* times its power was off */
+	uint64_t	ci_deepns;	/* and for how long */
 };
 #define CPUF_PRESENT	0x1
 #define CPUF_RUNNING	0x2
@@ -53,6 +55,11 @@ curcpu(void)
 void	ipi_handler(int, struct trapframe *);
 void	cpu_boot_secondaries(void);
 void	cpu_idle(void);
+extern uint64_t	deep_after;	/* idle for so many ns: power off; 0 never */
+extern int	deep_on;	/* kern.1005 */
+int	agtimer_idle_enter(void);
+void	agtimer_idle_exit(void);
+void	cpu_deep_idle(void);
 void	cpu_times(int, uint64_t [6]);
 uint64_t cpu_hwcap(void);
 #endif
