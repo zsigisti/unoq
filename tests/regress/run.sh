@@ -17,10 +17,10 @@ for p in $P; do
 	# the console echoes each command, sometimes before the prompt: keep only
 	# what the tests printed
 	tr -d '\r' < $W/$p.log | grep -a -v 'unoq:[^ ]*#\|LOGIN FAILURE\|BdsDxe\|checking on\|^cmdline:\|| grep\|echo ["'\'']*\(PASS\|FAIL\)' |
-	    grep -a -E '^PASS|FAIL|PASS|passed|failed|panic|KASSERT|witness|lock order|stall|hang: |UNREF|INCORRECT|files,|^ALLDONE|not found' |
+	    grep -a -E '^PASS|FAIL|PASS|passed|failed|panic|KASSERT|witness|lock order|stall|hang: |UNREF|INCORRECT|files,|^ALLDONE|not found|^(Segmentation fault|Bus error|Illegal instruction|Abort trap)' |
 	    tee $W/$p.sum | grep -a -v '^PASS '
 	grep -q '^ALLDONE' $W/$p.sum || { echo "BAD $p: did not finish"; rc=1; }
-	grep -E 'FAIL|[1-9][0-9]* failed|panic|KASSERT|witness|lock order|stall|hang: |UNREF|INCORRECT|not found' $W/$p.sum && rc=1
+	grep -E 'FAIL|[1-9][0-9]* failed|panic|KASSERT|witness|lock order|stall|hang: |UNREF|INCORRECT|not found|^(Segmentation fault|Bus error|Illegal instruction|Abort trap)' $W/$p.sum && rc=1
 	echo "$(grep -c '^PASS ' $W/$p.sum) PASS lines"
 done
 rm -f $W/*.img; [ $rc = 0 ] && echo "regress: OK" || echo "regress: PROBLEMS (logs in $W)"; exit $rc

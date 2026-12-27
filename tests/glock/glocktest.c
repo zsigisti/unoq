@@ -132,6 +132,37 @@ churn_worker(void *arg)
 /* ---- stress: copyout faults in lock-free syscalls ---- */
 
 /* failures by kind: fresh page, read-only page, PROT_NONE page */
+/*
+ * libc reads the clock without a system call, and a bad pointer then ends the
+ * program.  Here it is the kernel that has to get along with it.
+ */
+static int
+kcall2(uint64_t num, uint64_t a0, void *a1)
+{
+	register uint64_t x8 __asm("x8") = num, x0 __asm("x0") = a0;
+	register void *x1 __asm("x1") = a1;
+	uint64_t failed;
+
+	__asm volatile("svc 0\n\tdsb nsh\n\tisb\n\tcset %1, cs"
+	    : "+r"(x0), "=r"(failed), "+r"(x1) : "r"(x8) : "memory", "cc");
+	if (!failed)
+		return 0;
+	errno = (int)x0;
+	return -1;
+}
+
+static int
+k_clock_gettime(clockid_t c, struct timespec *ts)
+{
+	return kcall2(SYS_clock_gettime, c, ts);
+}
+
+static int
+k_gettimeofday(struct timeval *tv)
+{
+	return kcall2(SYS_gettimeofday, (uint64_t)tv, NULL);
+}
+
 static atomic_int faultbad[3];
 
 static void *
@@ -152,19 +183,19 @@ fault_worker(void *arg)
 		struct timeval *tv = (void *)(m + 2 * pg + 16);
 		struct timespec ref;
 		clock_gettime(CLOCK_MONOTONIC, &ref);
-		if (clock_gettime(CLOCK_MONOTONIC, ts) != 0 ||
+		if (k_clock_gettime(CLOCK_MONOTONIC, ts) != 0 ||
 		    ts->tv_sec < ref.tv_sec)
 			atomic_fetch_add(&faultbad[0], 1);
-		if (gettimeofday(tv, NULL) != 0 || tv->tv_sec < 1000000000)
+		if (k_gettimeofday(tv) != 0 || tv->tv_sec < 1000000000)
 			atomic_fetch_add(&faultbad[0], 1);
 		/* read-only page: EFAULT, not a panic or a hang */
 		if (mprotect(m + 3 * pg, pg, PROT_READ) == 0 &&
-		    (clock_gettime(CLOCK_REALTIME, (void *)(m + 3 * pg)) != -1 ||
+		    (k_clock_gettime(CLOCK_REALTIME, (void *)(m + 3 * pg)) != -1 ||
 		    errno != EFAULT))
 			atomic_fetch_add(&faultbad[1], 1);
 		munmap(m, 4 * pg);
 		if (none != MAP_FAILED &&
-		    (clock_gettime(CLOCK_REALTIME, (void *)none) != -1 ||
+		    (k_clock_gettime(CLOCK_REALTIME, (void *)none) != -1 ||
 		    errno != EFAULT))
 			atomic_fetch_add(&faultbad[2], 1);
 	}
@@ -192,7 +223,7 @@ cow_check(void)
 		ts->tv_nsec = 42;
 		pid_t c = fork();
 		if (c == 0) {
-			if (clock_gettime(CLOCK_MONOTONIC, ts) != 0)
+			if (k_clock_gettime(CLOCK_MONOTONIC, ts) != 0)
 				_exit(1);
 			_exit(ts->tv_sec < 0 ? 2 : 0);
 		}
