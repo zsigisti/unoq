@@ -343,9 +343,12 @@ first within each section.
   implemented; the cause is not confirmed. musl binaries work.
 - The first duo_call after a boot timed out once ("MCU did not answer",
   2026-12-22, /dev/ttyQ1); every later call worked. Not reproduced.
-- The hang detector reports "in the kernel without switching for 5 s" when one
-  process flushes a file of several hundred MB in QEMU with the other CPUs
-  idle. The flush finishes and nothing else waits for it.
+- Fixed 2026-12-27: the hang detector reported "in the kernel without switching
+  for 5 s" in QEMU while a file of several hundred MB was written. Half of it was
+  a false alarm: a program that makes one call after another was hardly ever seen
+  outside the kernel. The other half was the flush itself, which now lets others
+  run (`sched_pause`). The regression tests look for these reports now; before,
+  they searched for the wrong word.
 - Wi-Fi (`wcn0`): when the modem processor or its Wi-Fi firmware crashes,
   `modemd` stops it and starts it again; the link is back after about 17 s
   and `wcn0` keeps its settings (since 2026-12-24, tested with a forced

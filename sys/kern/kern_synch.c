@@ -538,7 +538,11 @@ static void preempt(void);
 void
 sched_userret(struct proc *p)
 {
-	if (curcpu()->ci_want_resched)
+	struct cpu_info *ci = curcpu();
+
+	/* not stuck: a tick rarely lands in a program that only makes calls */
+	ci->ci_stall_ticks = 0;
+	if (ci->ci_want_resched)
 		preempt();
 }
 
@@ -696,6 +700,20 @@ void
 yield(void)
 {
 	requeue_switch(1);
+}
+
+/*
+ * For long loops in the kernel, where they hold no spin lock: let whoever
+ * should run now have the CPU.  After 10 ms go through the scheduler in any
+ * case, so that the watchdog sees a loop that gets on with its work.
+ */
+void
+sched_pause(void)
+{
+	struct cpu_info *ci = curcpu();
+
+	if (ci->ci_want_resched || ci->ci_stall_ticks > (uint64_t)hz / 100)
+		preempt();
 }
 
 void

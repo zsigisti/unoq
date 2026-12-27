@@ -22,5 +22,5 @@ pledgetest-dyn /tmp 2>&1 | grep -v 'pledge "'
 sh /usr/tests/smoke.sh /home
 (echo sockmsg | nc -lU /home/x.sock > /home/x.out &) ; sleep 1; echo hello | nc -NU /home/x.sock | grep sockmsg && ls -l /home/x.sock | grep -q ^s && echo "PASS socket on FFS" || echo "FAIL socket on FFS"; rm -f /home/x.sock /home/x.out
 cd /; sync; umount /home && echo UMOUNTED; fsck_ffs -fn /dev/rvd0c 2>&1 | grep -v '^\*\*'
-dmesg | grep -i -E "witness:|panic|lock order|KASSERT|stall" | grep -v "checking on" | tail -8
+dmesg | grep -i -E "witness:|panic|lock order|KASSERT|stall|hang: " | grep -v "checking on" | tail -8
 echo ALLDONE; reboot

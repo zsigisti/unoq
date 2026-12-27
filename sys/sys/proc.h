@@ -392,6 +392,7 @@ void	 yield(void);
 void	 sched_init(void);
 void	 sched_tick(void);
 void	 sched_idle(void) __dead;
+void	 sched_pause(void);
 void	 need_resched(void);
 void	 sched_fork(struct proc *, struct proc *);
 void	 sched_userret(struct proc *);

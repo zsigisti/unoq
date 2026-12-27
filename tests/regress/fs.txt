@@ -17,6 +17,6 @@ tmpfstest /tmp 2>&1 | grep -v ^PASS
 touch /tmp/trimstop; until [ -f /tmp/trimdone ]; do sleep .2; done; pax -rw -pe /bin /sbin /home; sync; fstrim -v -m 0 -a | grep "MiB free"
 umount /home; mount /dev/vd0c /home; for d in bin sbin; do diff -r /$d /home/$d > /tmp/k 2>&1 && echo PASS trimmed $d || { head -3 /tmp/k; echo FAIL trimmed $d; }; done
 cd /; sync; umount /home && echo UMOUNTED; fsck_ffs -fn /dev/rvd0c 2>&1 | grep -v '^\*\*'
-dmesg | grep -i -E "witness:|panic|lock order|KASSERT|stall" | grep -v "checking on" | tail -8
+dmesg | grep -i -E "witness:|panic|lock order|KASSERT|stall|hang: " | grep -v "checking on" | tail -8
 rawtest /dev/rvd0c | grep -E 'FAIL|rawtest:'
 echo ALLDONE; reboot

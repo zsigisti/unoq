@@ -6,5 +6,5 @@ hugetest 2>&1 | grep -v ^PASS
 reaptest 2>&1 | tail -2
 stopkill 8 2>&1 | grep -v ^worker
 cd /; sync; umount /home && echo UMOUNTED; fsck_ffs -fn /dev/rvd0c 2>&1 | grep -v '^\*\*'
-dmesg | grep -i -E "witness:|panic|lock order|KASSERT|stall" | grep -v "checking on" | tail -8
+dmesg | grep -i -E "witness:|panic|lock order|KASSERT|stall|hang: " | grep -v "checking on" | tail -8
 echo ALLDONE; reboot

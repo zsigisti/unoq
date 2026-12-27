@@ -324,6 +324,7 @@ getnewbuf(size_t size)
 
 			mtx_leave(&bcache_mtx);
 			bwrite_run(run, n);	/* releases them; try again */
+			sched_pause();
 			mtx_enter(&bcache_mtx);
 			continue;
 		}
@@ -867,6 +868,7 @@ bflush1(dev_t dev, int lazytoo)
 		mtx_leave(&bcache_mtx);
 		if ((e = bwrite_run(run, n)) != 0)
 			err = e;
+		sched_pause();
 		mtx_enter(&bcache_mtx);
 	}
 	mtx_leave(&bcache_mtx);
