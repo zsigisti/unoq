@@ -1,7 +1,7 @@
 /*
  * polltest: poll(2) and select(2) wake because of the event itself.  The
- * kernel also looks again every 100 ms, which would hide a lost wakeup as a
- * slow one: every event here must arrive well under that, many times over.
+ * kernel also looks again every 5 s, which would hide a lost wakeup as a slow
+ * one: every event here must arrive well under that, many times over.
  */
 #include <sys/types.h>
 #include <sys/select.h>

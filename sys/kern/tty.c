@@ -31,7 +31,9 @@
 
 static struct tty *ttys[8];
 static int nttys;
-static int ttyd_chan;
+
+/* Hardware ttys: their raw input is moved by the ttyd thread. */
+static int ttyd_work;		/* there may be some; ttyd sleeps on it */
 static int lbolt_chan;
 
 static int
@@ -90,13 +92,19 @@ tty_setup(struct tty *tp, const char *name, void (*oproc)(struct tty *, int))
 
 uint64_t	tk_nin, tk_nout;	/* characters in and out, all ttys (kern.tty) */
 
-/* Hardware ttys: their raw input is moved by the ttyd thread. */
 /* somebody may go on: a sleeper on chan, and whoever polls the terminal */
 void
 ttywakeup(struct tty *tp, const volatile void *chan)
 {
 	wakeup(chan);
 	selwakeup(&tp->t_sel);
+}
+
+static void
+ttyd_wakeup(void)
+{
+	__atomic_store_n(&ttyd_work, 1, __ATOMIC_RELEASE);
+	wakeup(&ttyd_work);
 }
 
 void
@@ -127,7 +135,8 @@ ttyflush(struct tty *tp, int rw)
 			spin_lock(&tp->t_rawlock);
 			tp->t_rawq.head = tp->t_rawq.tail;
 			spin_unlock(&tp->t_rawlock);
-		}
+		} else
+			ttyd_wakeup();		/* room for held-back input */
 		ttywakeup(tp, &tp->t_rawq);
 		pkt |= TIOCPKT_FLUSHREAD;
 	}
@@ -184,7 +193,7 @@ tty_rint(struct tty *tp, int c)
 	spin_lock(&tp->t_rawlock);
 	r = q_put(&tp->t_rawq, c);
 	spin_unlock(&tp->t_rawlock);
-	wakeup(&ttyd_chan);
+	ttyd_wakeup();
 	return r;
 }
 
@@ -405,17 +414,25 @@ tty_process_input(struct tty *tp)
 	srw_exit(&tp->t_lock);
 }
 
+static int
+ttyd_ready(const void *arg)
+{
+	return __atomic_load_n(&ttyd_work, __ATOMIC_ACQUIRE);
+}
+
 static void
 ttyd(void *arg)
 {
 	(void)arg;
 	/* tty_process_input takes each tty's t_lock */
 	for (;;) {
+		/* before the look: input from now on makes for another round */
+		__atomic_exchange_n(&ttyd_work, 0, __ATOMIC_ACQ_REL);
 		int n = __atomic_load_n(&nttys, __ATOMIC_ACQUIRE);
 
 		for (int i = 0; i < n; i++)
 			tty_process_input(ttys[i]);
-		tsleep(&ttyd_chan, 0, "ttyin", hz / 10);
+		tsleep_unless(&ttyd_work, 0, "ttyin", 0, ttyd_ready, NULL);
 	}
 }
 
@@ -535,7 +552,8 @@ ttread_locked(struct tty *tp, struct uio *uio, int flag)
 			break;
 	}
 	(void)first;
-	wakeup(&ttyd_chan);	/* room in t_canq: resume held-back input */
+	if (q_len(&tp->t_rawq) > 0)
+		ttyd_wakeup();	/* room in t_canq: resume held-back input */
 	ttywakeup(tp, &tp->t_rawq);	/* pty master writers wait for that too */
 	return 0;
 }
@@ -698,8 +716,9 @@ ttioctl_locked(struct tty *tp, u_long cmd, void *data, int flag, struct proc *p)
 				for (int i = 0; i < tp->t_linelen; i++)
 					q_put(&tp->t_canq, tp->t_line[i]);
 				tp->t_linelen = 0;
-				ttywakeup(tp, &tp->t_canq);
 			}
+			/* VMIN and ICANON decide what is readable */
+			ttywakeup(tp, &tp->t_canq);
 		}
 		return 0;
 	case TIOCGWINSZ:

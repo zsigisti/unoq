@@ -81,6 +81,7 @@ static struct rwlock tx_lock = RWLOCK_INITIALIZER("glinktx"); /* ring out */
 static struct rwlock rx_lock = RWLOCK_INITIALIZER("glinkrx"); /* ring in */
 static struct mutex gl_mtx = MUTEX_INITIALIZER(0);	/* the rest */
 static void *glink_sel;		/* who polls /dev/qrtr */
+static volatile int glink_work;	/* the thread should look at the ring */
 
 /* --- the rings --- */
 
@@ -367,7 +368,8 @@ rx_one(void)
 static int
 glink_intr(void *arg, struct trapframe *tf)
 {
-	wakeup(&gl.running);
+	glink_work = 1;
+	wakeup(&glink_work);
 	return 1;
 }
 
@@ -399,12 +401,21 @@ flush(void)
 	mtx_leave(&gl_mtx);
 }
 
+static int
+glink_ready(const void *arg)
+{
+	return glink_work;
+}
+
 static void
 glink_thread(void *arg)
 {
 	uint32_t n;
+	int timo;
 
 	for (;;) {
+		glink_work = 0;		/* what comes from now on: once more */
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
 		rw_enter_write(&rx_lock);
 		if (gl.running && gl.rx == NULL) {
 			gl.rx = mpss_smem_get(SMEM_RX, &n);
@@ -413,9 +424,10 @@ glink_thread(void *arg)
 		}
 		while (gl.running && gl.rx != NULL && rx_one())
 			wakeup(&gl.tx);
+		/* nothing announces the ring itself; everything in it rings */
+		timo = gl.running && gl.rx == NULL ? hz / 100 : 5 * hz;
 		rw_exit_write(&rx_lock);
-		/* a wakeup may slip by: don't sleep for long */
-		tsleep_nsec(&gl.running, 0, "glink", 10000000ULL);
+		tsleep_unless(&glink_work, 0, "glink", timo, glink_ready, NULL);
 	}
 }
 
@@ -449,6 +461,8 @@ glink_start(void)
 		    "glink");
 		kthread_create(glink_thread, NULL, "glink");
 	}
+	glink_work = 1;			/* wait for the ring from now on */
+	wakeup(&glink_work);
 	cmd(G_VERSION, 1, F_INTENT_REUSE);
 }
 

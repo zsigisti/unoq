@@ -509,10 +509,13 @@ pollsleep(uint64_t deadline)
 			return EWOULDBLOCK;
 		timo = (int)MAX(1, (deadline - now) * hz / 1000000000ULL);
 	}
-	/* bounded naps so devices that don't wake us still get re-polled */
-	if (timo == 0 || timo > hz / 10)
-		timo = hz / 10;
-	int err = deadline && timo < hz / 10 ?
+	/*
+	 * Whatever isn't ready wakes us (selrecord).  The look every 5 s is
+	 * a net under that; polltest finds what falls into it.
+	 */
+	if (timo == 0 || timo > 5 * hz)
+		timo = 5 * hz;
+	int err = deadline && timo < 5 * hz ?
 	    tsleep_until(&selchan, PCATCH, "poll", deadline) :
 	    tsleep(&selchan, PCATCH, "poll", timo);
 	curproc->p_selcheck = 0;
