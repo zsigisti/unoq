@@ -89,6 +89,7 @@ cpu_deep_idle(void)
 
 	if (r > 0) {
 		gic_cpu_regs();
+		ci->ci_regproc = NULL;	/* the FP registers are gone */
 		ci->ci_ndeep++;
 		ci->ci_deepns += nsecuptime() - t;
 	} else if (r < 0) {
@@ -120,6 +121,7 @@ cpu_count_cb(int node, void *arg)
 	cpu_info[ncpus].ci_cpuid = ncpus;
 	cpu_info[ncpus].ci_mpidr = mpidr;
 	cpu_info[ncpus].ci_flags = CPUF_PRESENT;
+	cpu_info[ncpus].ci_loadregs = 1;
 	ncpus++;
 	return 0;
 }

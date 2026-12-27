@@ -306,6 +306,7 @@ start_init(void *arg)
 		err = sys_execve(p, a, rv);
 		if (err == EJUSTRETURN) {
 			printf("init: %s\n", paths[i]);
+			userret(p->p_tf);
 			return;		/* to user mode */
 		}
 		printf("init: %s: error %d\n", paths[i], err);

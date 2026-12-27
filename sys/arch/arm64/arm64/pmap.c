@@ -884,13 +884,21 @@ again:
 void
 pmap_activate(pmap_t pm)
 {
+	uint64_t tcr;
+
 	spin_lock(&asid_lock);
-	if (pm->pm_asid_gen != asid_gen)
-		asid_alloc(pm);
-	curcpu()->ci_curpm = pm;
-	WRITE_SPECIALREG(ttbr0_el1, pm->pm_l1pa | ((uint64_t)pm->pm_asid << 48));
-	WRITE_SPECIALREG(tcr_el1, READ_SPECIALREG(tcr_el1) & ~(1ULL << 7));
-	isb();
+	/* a thread of the same process: a new generation left its ASID alone */
+	if (curcpu()->ci_curpm != pm) {
+		if (pm->pm_asid_gen != asid_gen)
+			asid_alloc(pm);
+		curcpu()->ci_curpm = pm;
+		WRITE_SPECIALREG(ttbr0_el1,
+		    pm->pm_l1pa | ((uint64_t)pm->pm_asid << 48));
+		tcr = READ_SPECIALREG(tcr_el1);
+		if (tcr & (1ULL << 7))
+			WRITE_SPECIALREG(tcr_el1, tcr & ~(1ULL << 7));
+		isb();
+	}
 	spin_unlock(&asid_lock);
 }
 

@@ -188,6 +188,7 @@ struct proc {
 	int			p_ontmoq;	/* on tmoq */
 	u_int			p_selseen;	/* poll: wakeup generation scanned */
 	int			p_selcheck;	/* poll: skip the sleep if it moved */
+	int			p_regcpu;	/* still has our FP registers and TLS */
 	/* scheduler (kern_synch.c: EEVDF + BORE), under sched_lock */
 	uint64_t		p_vruntime;	/* virtual CPU time, ns */
 	uint64_t		p_deadline;	/* virtual deadline of the request */

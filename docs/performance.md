@@ -20,6 +20,7 @@ reproduce it.
 | `schedtest` | scheduler: latency, pipe round trip, fairness, nice, scaling, load average, UI frames; `-B 0\|1` switches BORE | `tests/sched/schedtest.c`, in the base image |
 | `vmstat` | interrupts, switches, system calls and page faults per second (`-w 1`); `-i` interrupts per CPU and device, `-f` forks | base image, OpenBSD's |
 | `waitstat [command]` | how long woken threads waited for a CPU, and the locks where most time was lost, since the start or while the command ran. `tools/ksym.py` on the build host turns its kernel addresses into functions | base image |
+| `regtest [seconds]` | floating point registers and thread pointers survive switches, sleeps, forks and signals (correctness) | base image |
 | `intrload [seconds [command]]` | what each CPU did meanwhile, and how long each device's interrupt handler ran | base image |
 | `preempttest [seconds]` | how late 2 ms sleeps end while every CPU is in long system calls; `off`, `on`, `stress` set kernel preemption | base image |
 | `strtest` | libc mem/str functions, every size and alignment (correctness) | base image |
@@ -232,6 +233,12 @@ EEVDF with BORE's burst penalty, written from the papers (`sys/kern/kern_synch.c
   late by 3.2 ms in the median and 9.6 ms at worst without it, 0.005 and 0.04 ms with it. crux
   scores the same either way, except that forking on four cores at once is about 7 % slower. USB
   throughput is the same too.
+- One run queue serves all four CPUs, under one lock, which makes the shares exact (8 equal hogs:
+  1995 to 2002 ms each) but limits how often four CPUs can switch. Pairs of processes that pass one
+  byte back and forth through pipes, all of them together: 275 000 round trips per second with one
+  pair, 478 000 with two, 620 000 with four. It was 271 000, 432 000 and 499 000 before the
+  floating point registers were saved and loaded outside the lock (2026-12-27); CPUs still spend
+  about a quarter of their time waiting for it in this test. In a fork test it is 0.3 %.
 - All device interrupts go to CPU 0, and that is enough. USB at full speed keeps it 10-14 % busy,
   the eMMC at 8 700 small reads per second 3 %. With the USB interrupt on CPU 1 and the eMMC's on
   CPU 2, both running at once, everything stayed the same: 36 MiB/s, 8 670 reads/s, and four busy

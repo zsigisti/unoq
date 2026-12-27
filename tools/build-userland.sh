@@ -266,6 +266,10 @@ extra_smpstress() {
 extra_schedtest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/schedtest tests/sched/schedtest.c
 }
+# FP registers and the thread pointer over system calls and switches
+extra_regtest() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/regtest tests/sched/regtest.c
+}
 # time spent in interrupt handlers
 extra_intrload() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/intrload tests/irq/intrload.c

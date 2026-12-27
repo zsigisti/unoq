@@ -13,7 +13,8 @@ struct cpu_info {
 	struct proc	*ci_curproc;
 	struct proc	*ci_idleproc;
 	int		ci_want_resched;
-	int		ci_kicked;	/* on its way to mi_switch (sched_lock) */
+	int		ci_loadregs;	/* curproc's FP registers and TLS */
+	struct proc	*ci_regproc;	/* whose it still has */
 	uint64_t	ci_ticks;
 	uint64_t	ci_idle_ticks;
 	uint64_t	ci_cp_time[6];	/* CP_USER..CP_IDLE ticks (kern.cpustats) */
@@ -83,6 +84,9 @@ set_curproc(struct cpu_info *ci, struct proc *p)
 }
 
 int	in_interrupt(void);
+void	cpu_regs_save(void);		/* vm_machdep.c */
+void	cpu_regs_drop(struct proc *);
+void	cpu_regs_load(void);
 
 void	ipi_handler(int, struct trapframe *);
 void	cpu_boot_secondaries(void);

@@ -6,9 +6,6 @@
 #include <machine/pcb.h>
 #include <uvm/uvm_extern.h>
 
-void	fpu_save(struct fpreg *);
-void	fpu_load(struct fpreg *);
-
 /* Layout matches OpenBSD's struct sigframe, plus our FP save area. */
 struct sigframe {
 	int			sf_signum;
@@ -48,7 +45,7 @@ sendsig(struct proc *p, int sig, sigset_t mask, siginfo_t *si)
 	frame.sf_sc.sc_cookie = (long)&fp->sf_sc ^ 0x5157656c636f6d65L;
 	if (si)
 		frame.sf_si = *si;
-	fpu_save(&p->p_pcb.pcb_fp);
+	cpu_regs_save();
 	frame.sf_fp = p->p_pcb.pcb_fp;
 
 	if (copyout(&frame, fp, sizeof(frame)) != 0) {
@@ -70,7 +67,6 @@ sys_sigreturn(struct proc *p, uint64_t *args, register_t *retval)
 	struct sigframe *fp = (void *)((char *)scp - SF_SC_OFF);
 	struct trapframe *tf = p->p_tf;
 	struct fpreg fpr;
-	uint64_t s;
 	int err;
 
 	if ((err = copyin(scp, &ksc, sizeof(ksc))) != 0)
@@ -90,10 +86,9 @@ sys_sigreturn(struct proc *p, uint64_t *args, register_t *retval)
 	tf->tf_lr = ksc.sc_lr;
 	tf->tf_elr = ksc.sc_elr;
 	tf->tf_spsr = ksc.sc_spsr;
-	s = intr_disable();	/* a switch in between would save the old ones */
+	cpu_regs_save();		/* the thread pointer stays */
+	cpu_regs_drop(p);
 	p->p_pcb.pcb_fp = fpr;
-	fpu_load(&p->p_pcb.pcb_fp);
-	intr_restore(s);
 	p->p_sigmask = ksc.sc_mask & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
 	if (p->p_sigstk.ss_flags & SS_ONSTACK) {
 		vaddr_t lo = (vaddr_t)p->p_sigstk.ss_sp;

@@ -670,10 +670,13 @@ again:
 	/* not stuck: a tick rarely lands in a program that only makes calls */
 	ci = curcpu();
 	ci->ci_stall_ticks = 0;
-	if (ci->ci_want_resched) {
-		intr_enable();
-		sched_userret();	/* and who knows what has come since */
-		goto again;
+	if (ci->ci_want_resched | ci->ci_loadregs) {
+		if (ci->ci_want_resched) {
+			intr_enable();
+			sched_userret();	/* and who knows what's new */
+			goto again;
+		}
+		cpu_regs_load();
 	}
 	{
 		uint64_t m = READ_SPECIALREG(mdscr_el1);

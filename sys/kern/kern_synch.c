@@ -3,8 +3,11 @@
  *
  * EEVDF (Earliest Eligible Virtual Deadline First; Stoica and
  * Abdel-Wahab, 1995), written from the paper and Linux's description of
- * it, with BORE's burst penalty on top.  One run queue for all CPUs,
- * under sched_lock.
+ * it, with BORE's burst penalty on top.
+ *
+ * One run queue for all CPUs, under sched_lock: every thread gets its share
+ * of the whole machine without anybody moving threads around.  The price is
+ * that lock, so nothing is done under it that can be done elsewhere.
  *
  *  - Each runnable thread has a weight (from its nice, 1.25x per step,
  *    1024 at nice 0) and a virtual runtime: real CPU time scaled by
@@ -65,10 +68,38 @@ int	agtimer_poll(void);
 void	led_rgb(int, int, int);
 extern const char *panicstr;
 
-struct spinlock		sched_lock;
+TAILQ_HEAD(prochead, proc);
+
+/*
+ * On cache lines of its own: with all CPUs switching it is the busiest place
+ * in the kernel, and those who wait for the lock keep reading its line.
+ */
+struct spinlock		sched_lock __aligned(64);
+
+/*
+ * What every wakeup and every switch look at, together under sched_lock.
+ *
+ * V = vbase + vsum / vload over every runnable thread (p_onrq: queued or
+ * running).  Keys are kept relative to vbase, which the clock moves to V, so
+ * the weighted sum stays small.
+ */
+static struct {
+	uint64_t	vbase;
+	int64_t		vsum;		/* sum of weight * (v - vbase) */
+	int64_t		vload;		/* sum of weights */
+	struct prochead	runq;
+	volatile int	nrunq;		/* threads on runq (not running) */
+	uint32_t	idle;		/* CPUs (bits) with nothing to run */
+	uint32_t	kicked;		/* CPUs on their way to mi_switch */
+	uint64_t	deadline[MAXCPUS]; /* of the thread each CPU runs */
+} sq __aligned(64) = { .runq = TAILQ_HEAD_INITIALIZER(sq.runq) };
+#define vbase	sq.vbase
+#define vsum	sq.vsum
+#define vload	sq.vload
+#define runq	sq.runq
+#define nrunq	sq.nrunq
+
 int			nowake;		/* tsleep ident nobody wakes: a pure sleep */
-static TAILQ_HEAD(prochead, proc) runq = TAILQ_HEAD_INITIALIZER(runq);
-static volatile int	nrunq;		/* threads on runq (not running) */
 /*
  * Sleepers by channel, and apart from that the ones with a timeout, which
  * the clock looks through every tick.  Both under sched_lock.
@@ -76,6 +107,7 @@ static volatile int	nrunq;		/* threads on runq (not running) */
 #define SLPQ_N		128		/* a power of 2 */
 static struct prochead	sleepqs[SLPQ_N];
 static struct prochead	tmoq = TAILQ_HEAD_INITIALIZER(tmoq);
+static uint32_t		sched_cpus;	/* CPUs (bits) that have got here */
 
 static inline struct prochead *
 slpq(const volatile void *chan)
@@ -191,15 +223,6 @@ static const uint32_t nice_weight[40] = {
 	1024, 820, 655, 526, 423, 335, 272, 215, 172, 137,
 	110, 87, 70, 56, 45, 36, 29, 23, 18, 15,
 };
-
-/*
- * V = vbase + vsum / vload over every runnable thread (p_onrq: queued or
- * running).  Keys are kept relative to vbase, which the clock moves to V,
- * so the weighted sum stays small.  All under sched_lock.
- */
-static uint64_t	vbase;
-static int64_t	vsum;			/* sum of weight * (v - vbase) */
-static int64_t	vload;			/* sum of weights */
 
 void
 sched_init(void)
@@ -376,6 +399,7 @@ update_curr(struct proc *p, uint64_t now)
 	if (before(p->p_vruntime, p->p_deadline))
 		return 0;
 	p->p_deadline = p->p_vruntime + vtime(p, SCHED_SLICE_NS);
+	sq.deadline[cpu_number()] = p->p_deadline;
 	return 1;
 }
 
@@ -410,6 +434,8 @@ reweight(struct proc *p, uint32_t w)
 	avg_add(p);
 	if (queued)
 		runq_insert(p);
+	else
+		sq.deadline[p->p_cpu] = p->p_deadline;
 }
 
 /* p stops being runnable: remember its lag, clamped to about 2 slices */
@@ -481,43 +507,43 @@ sched_setnice(struct process *pr, int n)
  * Make p runnable.  An idle CPU gets an IPI; otherwise, if p is eligible
  * and its deadline is earlier than that of some CPU's thread, the CPU
  * whose thread has the latest deadline is asked to reschedule.  One that
- * was asked and has not switched yet (ci_kicked) is taken: two threads
+ * was asked and has not switched yet (sq.kicked) is taken: two threads
  * woken together go to two CPUs.  sched_lock held.
  */
 void
 sched_add(struct proc *p)
 {
-	struct cpu_info *self = curcpu(), *target = NULL;
+	uint32_t others;
+	int cpu, self = cpu_number();
 
 	if (!p->p_onrq)
 		enqueue_entity(p);
 	p->p_stat = SRUN;
 	p->p_woken = READ_SPECIALREG(cntvct_el0);
 	runq_insert(p);
-	for (int i = 0; i < ncpus; i++) {
-		struct cpu_info *ci = &cpu_info[i];
-		struct proc *c = ci->ci_curproc;
-		if (!(ci->ci_flags & CPUF_RUNNING) || ci->ci_kicked)
-			continue;
-		if (c == NULL || c == ci->ci_idleproc) {
-			ci->ci_kicked = 1;
-			if (ci != self)
-				intr_send_ipi(i, IPI_RESCHED);
-			else
-				ci->ci_want_resched = 1;
+	if ((others = sq.idle & ~sq.kicked) != 0)
+		cpu = __builtin_ctz(others);
+	else {
+		if (!eligible(p))
 			return;
+		cpu = -1;
+		others = sched_cpus & ~sq.kicked;
+		for (; others != 0; others &= others - 1) {
+			int i = __builtin_ctz(others);
+
+			if (before(p->p_deadline, sq.deadline[i]) &&
+			    (cpu < 0 ||
+			    before(sq.deadline[cpu], sq.deadline[i])))
+				cpu = i;
 		}
-		if (before(p->p_deadline, c->p_deadline) && (target == NULL ||
-		    before(target->ci_curproc->p_deadline, c->p_deadline)))
-			target = ci;
+		if (cpu < 0)
+			return;
 	}
-	if (target && eligible(p)) {
-		target->ci_kicked = 1;
-		if (target == self)
-			target->ci_want_resched = 1;
-		else
-			intr_send_ipi(target->ci_cpuid, IPI_RESCHED);
-	}
+	sq.kicked |= 1U << cpu;
+	if (cpu == self)
+		curcpu()->ci_want_resched = 1;
+	else
+		intr_send_ipi(cpu, IPI_RESCHED);
 }
 
 /*
@@ -657,6 +683,7 @@ mi_switch(void)
 	struct cpu_info *ci = curcpu();
 	struct proc *old = ci->ci_curproc, *new;
 	uint64_t now = nsecuptime(), daif;
+	uint32_t me = 1U << ci->ci_cpuid;
 
 	KASSERT(spin_held_here(&sched_lock));
 	KASSERT(old->p_crit == 0);
@@ -679,7 +706,14 @@ mi_switch(void)
 		runq_remove(new);
 	else
 		new = ci->ci_idleproc;
-	ci->ci_want_resched = ci->ci_kicked = 0;
+	ci->ci_want_resched = 0;
+	sq.kicked &= ~me;
+	if (new == ci->ci_idleproc)
+		sq.idle |= me;
+	else {
+		sq.idle &= ~me;
+		sq.deadline[ci->ci_cpuid] = new->p_deadline;
+	}
 	new->p_exec_start = now;
 	if (new->p_woken != 0) {
 		waitstat_woken(new->p_woken, READ_SPECIALREG(cntvct_el0));
@@ -715,6 +749,7 @@ requeue_switch(int skip)
 {
 	struct proc *p = curproc;
 
+	cpu_regs_save();
 	spin_lock(&sched_lock);
 	if (p != curcpu()->ci_idleproc) {
 		update_curr(p, nsecuptime());
@@ -933,6 +968,7 @@ sleep_common(const volatile void *chan, int pri, const char *wmesg,
 	 * CPU in between would otherwise find nobody to wake and be lost
 	 * (sleeps without a timeout then hang for good).
 	 */
+	cpu_regs_save();
 	spin_lock(&sched_lock);
 	/*
 	 * A signal, stop or single-threading posted since the check: the
@@ -1256,6 +1292,7 @@ void
 sched_idle(void)
 {
 	struct cpu_info *ci = curcpu();
+	uint32_t me = 1U << ci->ci_cpuid;
 
 	for (;;) {
 		intr_enable();
@@ -1269,7 +1306,9 @@ sched_idle(void)
 			spin_unlock(&sched_lock);
 			continue;
 		}
-		ci->ci_kicked = 0;
+		sq.kicked &= ~me;
+		sq.idle |= me;
+		sched_cpus |= me;
 		spin_unlock(&sched_lock);
 		if (ci->ci_cpuid == 0 && agtimer_poll()) {
 			/* no timer interrupt: cannot sleep in wfi */

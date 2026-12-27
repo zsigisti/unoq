@@ -116,6 +116,7 @@ process_write_regs(struct proc *t, struct reg *r)
 	tf->tf_elr = r->r_pc;
 	/* only the flags (NZCV, ...) are the user's; mode bits stay EL0 */
 	tf->tf_spsr = (0xff0f0000 & r->r_spsr) | (tf->tf_spsr & 0x0020ffff);
+	cpu_regs_drop(t);
 	t->p_tcb = r->r_tpidr;
 	return 0;
 }
@@ -130,7 +131,8 @@ process_read_fpregs(struct proc *t, struct fpreg *f)
 int
 process_write_fpregs(struct proc *t, struct fpreg *f)
 {
-	t->p_pcb.pcb_fp = *f;	/* loaded when it is switched in */
+	cpu_regs_drop(t);
+	t->p_pcb.pcb_fp = *f;	/* loaded when it goes to user mode */
 	return 0;
 }
 

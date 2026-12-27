@@ -15,7 +15,8 @@ a=$(cksum < /bin/ksh); for bs in 10 1000 4097 20000; do [ "$(dd if=/bin/ksh bs=$
 glocktest stress 10 2>&1 | grep -E 'FAIL|glocktest:'
 thrtest 2>&1 | tail -1
 [ $(intrload 1 | grep -c '^cpu.*%') = 4 ] && echo PASS intrload || echo FAIL intrload
-preempttest stress; for t in kqtest thrtest abitest pttest 'glocktest stress 5'; do $t 2>&1 | tail -1; done; preempttest off
+regtest 3
+preempttest stress; regtest 3; for t in kqtest thrtest abitest pttest 'glocktest stress 5'; do $t 2>&1 | tail -1; done; preempttest off
 flocktest 2>&1 | tail -1
 fcntltest 2>&1 | tail -1
 clocktest 2>&1 | grep -E 'FAIL|clocktest:'

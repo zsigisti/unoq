@@ -13,22 +13,82 @@ void	fpu_load(struct fpreg *);
 #define KSTACK_ORDER	2		/* 16 KiB */
 #define KSTACK_SIZE	(PAGE_SIZE << KSTACK_ORDER)
 
+/*
+ * The user's registers that the kernel itself never touches: floating point
+ * and the thread pointer.  They stay in the CPU over a system call, and even
+ * while other threads run in the kernel.
+ *
+ * ci_loadregs: p_pcb and p_tcb of curproc are the real ones, to be loaded
+ * before it goes to user mode.  Without it the CPU's are.
+ * ci_regproc, p_regcpu: when a thread and a CPU name each other, the CPU
+ * still has what the thread saved, and it needn't be loaded again.
+ *
+ * A thread saves them before it goes to sleep, outside sched_lock, and
+ * userret() loads them.
+ */
+static void
+regs_save(struct cpu_info *ci, struct proc *p)
+{
+	fpu_save(&p->p_pcb.pcb_fp);
+	/*
+	 * User code may set its thread pointer itself (Linux libcs do "msr
+	 * tpidr_el0" directly; OpenBSD's goes through __set_tcb).
+	 */
+	p->p_tcb = READ_SPECIALREG(tpidr_el0);
+	ci->ci_loadregs = 1;
+}
+
+/* p_pcb.pcb_fp and p_tcb of curproc are up to date after this. */
+void
+cpu_regs_save(void)
+{
+	uint64_t s = intr_disable();
+	struct cpu_info *ci = curcpu();
+
+	if (!ci->ci_loadregs)
+		regs_save(ci, ci->ci_curproc);
+	intr_restore(s);
+}
+
+/*
+ * p_pcb.pcb_fp or p_tcb of p, which is curproc or stopped, is about to
+ * change: what a CPU has of them is void, saved or not.
+ */
+void
+cpu_regs_drop(struct proc *p)
+{
+	uint64_t s = intr_disable();
+
+	if (p == curproc)
+		curcpu()->ci_loadregs = 1;
+	p->p_regcpu = -1;
+	intr_restore(s);
+}
+
+/* On the way to user mode, with interrupts off. */
+void
+cpu_regs_load(void)
+{
+	struct cpu_info *ci = curcpu();
+	struct proc *p = ci->ci_curproc;
+
+	if (ci->ci_regproc != p || p->p_regcpu != ci->ci_cpuid) {
+		fpu_load(&p->p_pcb.pcb_fp);
+		WRITE_SPECIALREG(tpidr_el0, p->p_tcb);
+		ci->ci_regproc = p;
+		p->p_regcpu = ci->ci_cpuid;
+	}
+	ci->ci_loadregs = 0;
+}
+
 /* Called with sched_lock held; the new thread releases it. */
 void
 cpu_switchto(struct proc *old, struct proc *new)
 {
 	struct cpu_info *ci = curcpu();
 
-	if (old && !(old->p_flag & P_SYSTEM)) {
-		fpu_save(&old->p_pcb.pcb_fp);
-		/*
-		 * User code may set its thread pointer itself (Linux libcs
-		 * do "msr tpidr_el0" directly; OpenBSD's goes through
-		 * __set_tcb): keep the live value, or the next switch back
-		 * would restore a stale one and lose the thread's TLS.
-		 */
-		old->p_tcb = READ_SPECIALREG(tpidr_el0);
-	}
+	if (old && !ci->ci_loadregs)
+		regs_save(ci, old);
 	set_curproc(ci, new);
 	new->p_stat = SONPROC;
 	new->p_cpu = ci->ci_cpuid;
@@ -37,8 +97,6 @@ cpu_switchto(struct proc *old, struct proc *new)
 			pmap_activate(new->p_vmspace->vm_pmap);
 		else
 			pmap_deactivate();	/* exiting, space gone */
-		fpu_load(&new->p_pcb.pcb_fp);
-		WRITE_SPECIALREG(tpidr_el0, new->p_tcb);
 	} else
 		pmap_deactivate();
 	if (old)
@@ -79,10 +137,11 @@ cpu_fork(struct proc *parent, struct proc *child, void (*func)(void *),
 	uint64_t *sf;
 
 	child->p_tf = tf;
+	child->p_regcpu = -1;
 	if (parent && parent->p_tf && !(parent->p_flag & P_SYSTEM)) {
 		*tf = *parent->p_tf;
 		if (parent == curproc)
-			fpu_save(&parent->p_pcb.pcb_fp);
+			cpu_regs_save();
 		child->p_pcb.pcb_fp = parent->p_pcb.pcb_fp;
 	} else
 		memset(tf, 0, sizeof(*tf));
@@ -99,20 +158,15 @@ void
 cpu_exec_setregs(struct proc *p, vaddr_t entry, vaddr_t sp)
 {
 	struct trapframe *tf = p->p_tf;
-	uint64_t s;
 
 	memset(tf, 0, sizeof(*tf));
-	s = intr_disable();	/* a switch in between would save the old ones */
+	cpu_regs_drop(p);
 	memset(&p->p_pcb.pcb_fp, 0, sizeof(p->p_pcb.pcb_fp));
-	if (p == curproc)
-		fpu_load(&p->p_pcb.pcb_fp);
 	tf->tf_sp = sp;
 	tf->tf_lr = entry;
 	tf->tf_elr = entry;
 	tf->tf_spsr = PSR_M_EL0t;
 	p->p_tcb = 0;
-	WRITE_SPECIALREG(tpidr_el0, 0);
-	intr_restore(s);
 }
 
 /* The current thread is done with user space (exit). */
