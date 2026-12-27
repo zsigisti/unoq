@@ -1,5 +1,9 @@
 # Performance
 
+**The CPU ran at 1.61 GHz in every measurement here,** on both systems. Since 2026-12-27 unoq sets
+it to 2.0 GHz. The same kernel then scores 166 instead of 140 with one thread in crux, and 514
+instead of 458 with four. The tables are not measured again yet.
+
 The tables compare unoq with the Linux that Arduino ships, losses included. Hardware, features,
 security and reliability are compared in [linux.md](linux.md).
 

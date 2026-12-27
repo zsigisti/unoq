@@ -20,6 +20,7 @@
 #include <uvm/uvmexp.h>
 #include <uvm/uvm_swap.h>
 #include <dev/ofw/openfirm.h>
+#include <dev/qcom/qcom.h>
 
 #define SYSARGS	struct proc *p, uint64_t *args, register_t *retval
 
@@ -75,13 +76,14 @@
 #define HW_PHYSMEM	5
 #define HW_USERMEM	6
 #define HW_PAGESIZE	7
-#define HW_MACHINE_ARCH	13
 #define HW_PHYSMEM64	19
 #define HW_USERMEM64	20
 #define HW_NCPUONLINE	25
 #define HW_DISKNAMES	8
 #define HW_DISKSTATS	9
 #define HW_SENSORS	11
+#define HW_CPUSPEED	12
+#define HW_SETPERF	13
 #define HW_DISKCOUNT	10
 #define HW_VENDOR	14
 #define HW_PRODUCT	15
@@ -476,9 +478,7 @@ do_sysctl(SYSARGS)
 		model[sizeof(model) - 1] = 0;
 		switch (mib[1]) {
 		case HW_MACHINE:
-		case HW_MACHINE_ARCH:
-			err = out_str(uold, &oldlen, mib[1] == HW_MACHINE ?
-			    "arm64" : "aarch64");
+			err = out_str(uold, &oldlen, "arm64");
 			break;
 		case HW_MODEL:
 			err = out_str(uold, &oldlen, model);
@@ -501,6 +501,29 @@ do_sysctl(SYSARGS)
 		case HW_PRODUCT:
 			err = out_str(uold, &oldlen, model);
 			break;
+		case HW_CPUSPEED: {
+			int mhz = qccpufreq_mhz();
+
+			err = mhz ? out_int(uold, &oldlen, mhz) : EOPNOTSUPP;
+			break;
+		}
+		case HW_SETPERF: {
+			int perf = qccpufreq_getperf();
+
+			if (perf < 0) {
+				err = EOPNOTSUPP;
+				break;
+			}
+			err = out_int(uold, &oldlen, perf);
+			if (err || unew == NULL)
+				break;
+			if (newlen != sizeof(perf))
+				err = EINVAL;
+			else if ((err = suser(p)) == 0 &&
+			    (err = copyin(unew, &perf, sizeof(perf))) == 0)
+				err = qccpufreq_setperf(perf);
+			break;
+		}
 		case HW_DISKCOUNT:
 			err = out_int(uold, &oldlen, disk_count());
 			break;

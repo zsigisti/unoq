@@ -49,8 +49,9 @@ What to know before quoting this:
 - **Linux's settings are Arduino's, not tuned.** The 2 ms sleep is the clearest case: Linux wakes
   59 us late and unoq 2.6 us, but Linux lets ordinary threads sleep up to 50 us longer on purpose, to
   save power. A program can turn that off (`PR_SET_TIMERSLACK`); we did not measure it that way.
-- **Both ran at 1.61 GHz;** the processor is rated for 2.0. Linux's clock driver did not come up in the
-  benchmark boot, so an installed Arduino Linux may compute faster than the one measured here.
+- **Both ran at 1.61 GHz;** the processor is rated for 2.0. unoq runs at 2.0 since 2026-12-27, but these
+  numbers are from before. Linux's clock driver did not come up in the benchmark boot, so an installed
+  Arduino Linux may compute faster than the one measured here.
 - **There is a newer Arduino kernel.** The image of 2026-11-09 has 7.2.11. These numbers are
   for 7.0.
 - **The measured unoq is `56c9363`,** five commits before the one above. Those fix a lost
@@ -62,7 +63,8 @@ What to know before quoting this:
 | Part of the board | unoq | Linux |
 |---|---|---|
 | 4 × Cortex-A53 | all four | all four |
-| CPU clock scaling, deep idle, suspend | no: `wfi` when idle, nothing else | drivers are in; no clock scaling was active in our benchmark boot |
+| CPU clock | 2.0 GHz, slower when the chip gets hot or by hand (`sysctl hw.setperf`); it does not follow the load | driver is in, but it was not active in our benchmark boot |
+| Deep idle, suspend | no: `wfi` when idle, nothing else | drivers are in |
 | Temperature sensors | yes, `sysctl hw.sensors` | yes (`tsens`) |
 | eMMC | HS400, command queue for reads | yes |
 | USB as a device | console and Ethernet (NCM), at the same time | yes, any gadget |
