@@ -69,5 +69,10 @@ jobs:
 
           latest=false
           [ "$(gh api "repos/$GH_REPO/commits/main" -q .sha)" != "$sha" ] || latest=true
-          gh release create "$name" "$name.zip" --target "$sha" --title "$name" \
+          # The token may not name a commit whose workflow files differ from
+          # those of main (HTTP 403).  For such an old one, push the tag first:
+          #   git push origin SHA:refs/tags/unoq-base-SHA
+          target="--target $sha"
+          ! gh api "repos/$GH_REPO/git/ref/tags/$name" >/dev/null 2>&1 || target=
+          gh release create "$name" "$name.zip" $target --title "$name" \
               --notes-file notes.md --latest=$latest
