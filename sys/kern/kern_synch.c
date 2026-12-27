@@ -671,6 +671,16 @@ mi_switch(void)
 		return;
 	}
 	ci->ci_nswtch++;
+	/* its process is there even if it is dead: the reaper lets go of it */
+	if (old == ci->ci_idleproc)
+		;
+	else if (old->p_stat == SRUN) {
+		old->p_ru.nivcsw++;
+		old->p_p->ps_ru.nivcsw++;
+	} else {
+		old->p_ru.nvcsw++;
+		old->p_p->ps_ru.nvcsw++;
+	}
 	cpu_switchto(old, new);
 	/* back on old; still holding sched_lock (taken by whoever switched to us) */
 }

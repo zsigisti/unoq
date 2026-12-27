@@ -68,6 +68,13 @@ enum pstat { SIDL = 1, SRUN, SSLEEP, SSTOP, SZOMB, SDEAD, SONPROC };
 
 TAILQ_HEAD(threadlist, proc);
 
+/* What getrusage(2) and ps(1) count besides time. */
+struct rucnt {
+	uint64_t	nvcsw;		/* gave up the CPU to wait */
+	uint64_t	nivcsw;		/* had to give it up */
+	uint64_t	nflt;		/* page faults */
+};
+
 struct process {
 	struct proc		*ps_mainproc;	/* first thread; exits last */
 	struct ucred		*ps_ucred;	/* threads cache it in p_ucred */
@@ -100,6 +107,7 @@ struct process {
 	uint64_t		ps_alarm_tick;
 	uint64_t		ps_uticks, ps_sticks;	/* all threads ever */
 	uint64_t		ps_cuticks, ps_csticks;	/* reaped children */
+	struct rucnt		ps_ru, ps_cru;		/* the same two */
 	struct timespec		ps_start;
 	int			ps_nice;
 	char			ps_comm[MAXCOMLEN + 1];
@@ -223,6 +231,7 @@ struct proc {
 	int			p_pledge_syscall;
 
 	uint64_t		p_uticks, p_sticks;
+	struct rucnt		p_ru;
 	uint64_t		p_tcb;		/* tpidr_el0 */
 	char			p_name[MAXCOMLEN + 1];	/* setthrname */
 
@@ -397,6 +406,9 @@ void	 sched_init(void);
 void	 sched_tick(void);
 void	 sched_idle(void) __dead;
 void	 sched_pause(void);
+struct rusage;
+void	 rucnt_fill(const struct rucnt *, struct rusage *);
+void	 child_usage(struct process *, const struct process *);
 void	 need_resched(void);
 void	 sched_fork(struct proc *, struct proc *);
 void	 sched_userret(struct proc *);

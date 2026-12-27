@@ -126,6 +126,11 @@ fill_kproc(struct process *pr, struct proc *t, struct kinfo_proc *kp)
 	kp->p_ustime_sec = st / hz;
 	kp->p_ustime_usec = (st % hz) * (1000000 / hz);
 	kp->p_uru_maxrss = kp->p_vm_rssize * (PAGE_SIZE / 1024);
+	const struct rucnt *cnt = t ? &t->p_ru : &pr->ps_ru;
+
+	kp->p_uru_nvcsw = cnt->nvcsw;
+	kp->p_uru_nivcsw = cnt->nivcsw;
+	kp->p_uru_minflt = cnt->nflt;
 }
 
 static int

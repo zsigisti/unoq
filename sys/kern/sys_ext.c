@@ -338,8 +338,7 @@ sys_waitid(SYSARGS)
 					PROCTREE_UNLOCK();
 					return copyout(&si, usi, sizeof(si));
 				}
-				qr->ps_cuticks += pr->ps_uticks + pr->ps_cuticks;
-				qr->ps_csticks += pr->ps_sticks + pr->ps_csticks;
+				child_usage(qr, pr);
 				process_zap_unlink(pr);
 				PROCTREE_UNLOCK();
 				process_zap_free(pr);

@@ -458,6 +458,7 @@ sys_wait4(struct proc *q, uint64_t *args, register_t *retval)
 				memset(&ru, 0, sizeof(ru));
 				ticks2tv(pr->ps_uticks, &ru.ru_utime);
 				ticks2tv(pr->ps_sticks, &ru.ru_stime);
+				rucnt_fill(&pr->ps_ru, &ru);
 				process_hold(pr);
 				PROCTREE_UNLOCK();
 				err = 0;
@@ -477,10 +478,7 @@ sys_wait4(struct proc *q, uint64_t *args, register_t *retval)
 					PROCTREE_LOCK();
 					break;		/* someone else got it */
 				}
-				mtx_enter(&qr->ps_mtx);
-				qr->ps_cuticks += pr->ps_uticks + pr->ps_cuticks;
-				qr->ps_csticks += pr->ps_sticks + pr->ps_csticks;
-				mtx_leave(&qr->ps_mtx);
+				child_usage(qr, pr);
 				process_zap_unlink(pr);
 				PROCTREE_UNLOCK();
 				process_rele(pr);

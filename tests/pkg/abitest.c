@@ -16,6 +16,7 @@
 #include <sys/time.h>
 #include <sys/disk.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/sched.h>
 #include <sys/stat.h>
 #include <sys/sensors.h>
@@ -239,6 +240,36 @@ numbers(void)
 		    ux.swtch > 0 && (uint64_t)ux.intrs >= irqs,
 		    "%d interrupt sources, %d system calls for 1000", n,
 		    u2.syscalls - ux.syscalls);
+	}
+	{
+		struct rusage r[3];
+		int st;
+
+		getrusage(RUSAGE_SELF, &r[0]);
+		for (int i = 0; i < 20; i++)
+			usleep(1000);
+		char *m = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE,
+		    MAP_PRIVATE | MAP_ANON, -1, 0);
+		for (int i = 0; i < 1 << 20; i += 4096)
+			m[i] = 1;
+		munmap(m, 1 << 20);
+		getrusage(RUSAGE_SELF, &r[1]);
+		CHECK("rusage counts", r[1].ru_nvcsw - r[0].ru_nvcsw >= 20 &&
+		    r[1].ru_minflt > r[0].ru_minflt, "%ld waits, %ld faults",
+		    r[1].ru_nvcsw - r[0].ru_nvcsw,
+		    r[1].ru_minflt - r[0].ru_minflt);
+		getrusage(RUSAGE_CHILDREN, &r[0]);
+		if (fork() == 0) {
+			for (int i = 0; i < 10; i++)
+				usleep(1000);
+			_exit(0);
+		}
+		wait4(-1, &st, 0, &r[1]);
+		getrusage(RUSAGE_CHILDREN, &r[2]);
+		CHECK("rusage of a child", r[1].ru_nvcsw >= 10 &&
+		    r[2].ru_nvcsw - r[0].ru_nvcsw == r[1].ru_nvcsw,
+		    "%ld waits, %ld added", r[1].ru_nvcsw,
+		    r[2].ru_nvcsw - r[0].ru_nvcsw);
 	}
 	v = 0;
 	CHECK("kern.nprocs", get(CTL_KERN, KERN_NPROCS, &v, sizeof(v)) == 0 &&

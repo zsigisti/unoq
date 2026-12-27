@@ -116,6 +116,10 @@ trap_el0_sync(struct trapframe *tf)
 	case EC_DABT_EL0:
 	case EC_IABT_EL0: {
 		int bad;
+
+		curproc->p_ru.nflt++;
+		__atomic_fetch_add(&curproc->p_p->ps_ru.nflt, 1,
+		    __ATOMIC_RELAXED);
 		bad = uvm_fault_trap(tf, 1);
 		if (bad)
 			trapsignal_fault(tf, bad, 0);

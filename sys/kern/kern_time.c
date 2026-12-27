@@ -713,23 +713,48 @@ sys_setrlimit(SYSARGS)
 	return proc_setrlimit(p, r, &rl);
 }
 
+void
+rucnt_fill(const struct rucnt *c, struct rusage *ru)
+{
+	ru->ru_nvcsw = c->nvcsw;
+	ru->ru_nivcsw = c->nivcsw;
+	ru->ru_minflt = c->nflt;
+}
+
+/* pr is gone: what it and its children used is its parent's children's */
+void
+child_usage(struct process *parent, const struct process *pr)
+{
+	mtx_enter(&parent->ps_mtx);
+	parent->ps_cuticks += pr->ps_uticks + pr->ps_cuticks;
+	parent->ps_csticks += pr->ps_sticks + pr->ps_csticks;
+	parent->ps_cru.nvcsw += pr->ps_ru.nvcsw + pr->ps_cru.nvcsw;
+	parent->ps_cru.nivcsw += pr->ps_ru.nivcsw + pr->ps_cru.nivcsw;
+	parent->ps_cru.nflt += pr->ps_ru.nflt + pr->ps_cru.nflt;
+	mtx_leave(&parent->ps_mtx);
+}
+
 int
 sys_getrusage(SYSARGS)
 {
 	struct rusage ru;
+	struct rucnt *cnt;
 	uint64_t u, s;
 
 	memset(&ru, 0, sizeof(ru));
 	switch ((int)args[0]) {
 	case RUSAGE_SELF:
+		cnt = &p->p_p->ps_ru;
 		u = p->p_p->ps_uticks;
 		s = p->p_p->ps_sticks;
 		break;
 	case RUSAGE_THREAD:
+		cnt = &p->p_ru;
 		u = p->p_uticks;
 		s = p->p_sticks;
 		break;
 	case RUSAGE_CHILDREN:
+		cnt = &p->p_p->ps_cru;
 		u = p->p_p->ps_cuticks;
 		s = p->p_p->ps_csticks;
 		break;
@@ -740,6 +765,7 @@ sys_getrusage(SYSARGS)
 	ru.ru_utime.tv_usec = (u % hz) * (1000000 / hz);
 	ru.ru_stime.tv_sec = s / hz;
 	ru.ru_stime.tv_usec = (s % hz) * (1000000 / hz);
+	rucnt_fill(cnt, &ru);
 	if (p->p_vmspace)
 		ru.ru_maxrss = p->p_vmspace->vm_pmap->pm_resident * 4;
 	return copyout(&ru, (void *)args[1], sizeof(ru));
