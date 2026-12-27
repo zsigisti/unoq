@@ -31,6 +31,8 @@ int	mtx_enter_try(struct mutex *);
 void	mtx_leave(struct mutex *);
 
 int	msleep(const volatile void *, struct mutex *, int, const char *, int);
+int	msleep_until(const volatile void *, struct mutex *, int, const char *,
+	    uint64_t);
 int	msleep_nsec(const volatile void *, struct mutex *, int, const char *,
 	    uint64_t);
 #endif

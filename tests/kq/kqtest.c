@@ -282,6 +282,42 @@ t_devnull_and_close(void)
 	close(kq);
 }
 
+static int
+cmpns(const void *a, const void *b)
+{
+	int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+/* How late a 2 ms wait ends: a kevent() like a nanosleep(), not a tick more */
+static void
+t_exact(void)
+{
+	struct timespec ts = { 0, 2000000 }, a, b;
+	int64_t late[2][101];
+	struct kevent ev;
+	int kq = kqueue();
+
+	for (int i = 0; i < 101; i++)
+		for (int k = 0; k < 2; k++) {
+			clock_gettime(CLOCK_MONOTONIC, &a);
+			if (k)
+				kevent(kq, NULL, 0, &ev, 1, &ts);
+			else
+				nanosleep(&ts, NULL);
+			clock_gettime(CLOCK_MONOTONIC, &b);
+			late[k][i] = (b.tv_sec - a.tv_sec) * 1000000000LL +
+			    b.tv_nsec - a.tv_nsec - 2000000;
+		}
+	qsort(late[0], 101, sizeof(late[0][0]), cmpns);
+	qsort(late[1], 101, sizeof(late[1][0]), cmpns);
+	CHECK("timeout.exact", late[1][0] >= 0 &&
+	    late[1][50] < late[0][50] + 400000, "kevent %lld ns late, "
+	    "nanosleep %lld", (long long)late[1][50], (long long)late[0][50]);
+	close(kq);
+}
+
 /* A child gets no kqueue: it would point into the parent's table */
 static void
 t_fork(void)
@@ -304,6 +340,7 @@ main(void)
 	t_pipe();
 	t_socket();
 	t_timer();
+	t_exact();
 	t_signal();
 	t_fork();
 	t_proc();

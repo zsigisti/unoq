@@ -1585,8 +1585,13 @@ kqueue_sleep(struct kqueue *kq, struct timespec *tsp)
 		nsecs = MIN(TIMESPEC_TO_NSEC(tsp), MAXTSLP);
 	} else
 		nsecs = INFSLP;
-	error = msleep_nsec(kq, &kq->kq_lock, PSOCK | PCATCH | PNORELOCK,
-	    "kqread", nsecs);
+	/* unoq: wake at the time asked for, not on the tick after it */
+	if (nsecs < SEC_TO_NSEC(3600))
+		error = msleep_until(kq, &kq->kq_lock,
+		    PSOCK | PCATCH | PNORELOCK, "kqread", nsecuptime() + nsecs);
+	else
+		error = msleep_nsec(kq, &kq->kq_lock,
+		    PSOCK | PCATCH | PNORELOCK, "kqread", nsecs);
 	if (tsp != NULL) {
 		getnanouptime(&stop);
 		timespecsub(&stop, &start, &elapsed);

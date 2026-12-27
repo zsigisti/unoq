@@ -134,6 +134,26 @@ msleep_nsec(const volatile void *chan, struct mutex *m, int pri,
 	return msleep(chan, m, pri, wmesg, nsec_to_ticks(nsec));
 }
 
+/* msleep until the absolute time deadline (nsecuptime), as tsleep_until */
+int
+msleep_until(const volatile void *chan, struct mutex *m, int pri,
+    const char *wmesg, uint64_t deadline)
+{
+	uint64_t now = nsecuptime();
+	int err;
+
+	if (deadline <= now) {
+		if (pri & PNORELOCK)
+			mtx_leave(m);
+		return EWOULDBLOCK;
+	}
+	curproc->p_sleepns_req = deadline;
+	/* the tick timeout stays as a backstop, one tick past the deadline */
+	err = msleep_nsec(chan, m, pri, wmesg, deadline - now + tick_nsec);
+	curproc->p_sleepns_req = 0;
+	return err;
+}
+
 /* ---- rwlock ---- */
 
 void

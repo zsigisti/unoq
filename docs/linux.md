@@ -92,7 +92,7 @@ Wi-Fi, Bluetooth and the modem processor need Qualcomm's firmware on both system
 | Kernel code can be interrupted by another thread | no, a thread runs until it sleeps or returns | yes (`PREEMPT`) |
 | Scheduler | EEVDF with BORE, 1000 Hz | EEVDF, 250 Hz |
 | `nice 10` next to `nice 0` | gets 17 % | gets 10 %, as intended |
-| Exact timeouts | `nanosleep`, `poll` and `select`; `kevent` ends on the 1 ms tick | all of them |
+| Exact timeouts | `nanosleep`, `poll`, `select` and `kevent`; `EVFILT_TIMER` ends on the 1 ms tick | all of them |
 | Large pages | 2 MiB, for big anonymous memory | 2 MiB (`THP`, set to `always`) |
 | Swap | to a file or partition | the same, plus compressed RAM (`zram`, `zswap`) |
 | Waiting for many things | `kqueue`, `poll` | `epoll`, `poll`, `io_uring` |
