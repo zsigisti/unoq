@@ -305,6 +305,10 @@ extern struct proc proc0;
 extern struct process *initprocess;
 extern struct spinlock sched_lock;
 extern int nprocs;
+extern struct forkcnt {		/* kern.forkstat (OpenBSD's forkstat) */
+	uint32_t	cnt[4];		/* fork, vfork, __tfork, kthread */
+	uint64_t	siz[4];		/* pages */
+} forkcnt;
 
 /*
  * proctree_mtx: allprocess, zombprocess, allthreads, pgrps and sessions

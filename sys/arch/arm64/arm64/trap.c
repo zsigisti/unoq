@@ -104,6 +104,10 @@ trap_el0_sync(struct trapframe *tf)
 {
 	uint32_t ec = ESR_EC(tf->tf_esr);
 
+	if (ec == EC_SVC64)
+		curcpu()->ci_nsyscall++;
+	else if (ec == EC_DABT_EL0 || ec == EC_IABT_EL0)
+		curcpu()->ci_nfault++;
 	intr_enable();
 	switch (ec) {
 	case EC_SVC64:

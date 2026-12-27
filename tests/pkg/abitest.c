@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <sys/sensors.h>
 #include <sys/sysctl.h>
+#include <sys/vmmeter.h>
 #include <sys/wait.h>
 #include <uvm/uvmexp.h>
 #include <errno.h>
@@ -200,6 +201,44 @@ numbers(void)
 		}
 		CHECK("hw.sensors temperatures", errno == ENOENT && bad == 0,
 		    "%d of %d out of -20..125 C, errno %d", bad, tm[4], errno);
+	}
+	{
+		struct clockinfo ci;
+		struct forkstat fk[2];
+		struct uvmexp u2;
+		uint64_t c, irqs = 0;
+		int im[4] = { CTL_KERN, KERN_INTRCNT, KERN_INTRCNT_CNT }, n = 0;
+		size_t l;
+
+		CHECK("kern.clockrate", get(CTL_KERN, KERN_CLOCKRATE, &ci,
+		    sizeof(ci)) == 0 && ci.hz > 0 && ci.stathz > 0 &&
+		    ci.tick == 1000000 / ci.hz, "hz %d tick %d errno %d",
+		    ci.hz, ci.tick, errno);
+		get(CTL_KERN, KERN_FORKSTAT, &fk[0], sizeof(fk[0]));
+		for (int i = 0; i < 5; i++)
+			if (fork() == 0)
+				_exit(0);
+			else
+				wait(NULL);
+		get(CTL_KERN, KERN_FORKSTAT, &fk[1], sizeof(fk[1]));
+		CHECK("kern.forkstat", fk[1].cntfork - fk[0].cntfork >= 5 &&
+		    fk[1].sizfork > fk[0].sizfork, "%u forks for 5",
+		    fk[1].cntfork - fk[0].cntfork);
+		for (; ; im[3] = ++n) {
+			l = sizeof(c);
+			if (sysctl(im, 4, &c, &l, NULL, 0) == -1)
+				break;
+			irqs += c;
+		}
+		get(CTL_VM, VM_UVMEXP, &ux, sizeof(ux));
+		for (int i = 0; i < 1000; i++)
+			getppid();
+		get(CTL_VM, VM_UVMEXP, &u2, sizeof(u2));
+		CHECK("vmstat counters", n >= 2 && irqs > 0 &&
+		    u2.syscalls - ux.syscalls >= 1000 && ux.faults > 0 &&
+		    ux.swtch > 0 && (uint64_t)ux.intrs >= irqs,
+		    "%d interrupt sources, %d system calls for 1000", n,
+		    u2.syscalls - ux.syscalls);
 	}
 	v = 0;
 	CHECK("kern.nprocs", get(CTL_KERN, KERN_NPROCS, &v, sizeof(v)) == 0 &&

@@ -17,6 +17,20 @@ int	sys_vfork(struct proc *, uint64_t *, register_t *);
 int	sys___tfork(struct proc *, uint64_t *, register_t *);
 
 
+/*
+ * kern.forkstat, struct forkstat: fork, vfork, __tfork, kernel threads, and
+ * the pages each parent had in memory at the time (kernel threads: 0).
+ */
+struct forkcnt forkcnt;
+
+static void
+count_fork(int kind, struct process *pr)
+{
+	__atomic_fetch_add(&forkcnt.cnt[kind], 1, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&forkcnt.siz[kind],
+	    pr->ps_vmspace->vm_pmap->pm_resident, __ATOMIC_RELAXED);
+}
+
 /* First code a forked user thread runs (on its own kernel stack). */
 static void
 child_return(void *arg)
@@ -127,6 +141,7 @@ fork1(struct proc *p1, int flags, pid_t *pidp)
 			    pr1->ps_tracecred);
 		rw_exit_write(&ktrace_rwl);
 	}
+	count_fork(flags & FORK_VFORK ? 1 : 0, pr1);
 	thread_start(p2);
 
 	/* vfork: parent waits until the child execs or exits */
@@ -208,6 +223,7 @@ sys___tfork(struct proc *p, uint64_t *args, register_t *retval)
 		process_rele(pr);
 		return err;
 	}
+	count_fork(2, pr);
 	thread_start(np);
 	retval[0] = tid;
 	return 0;
@@ -237,6 +253,7 @@ kthread_create(void (*func)(void *), void *arg, const char *name)
 	LIST_INSERT_HEAD(&allprocess, pr, ps_list);
 	nprocs++;
 	PROCTREE_UNLOCK();
+	__atomic_fetch_add(&forkcnt.cnt[3], 1, __ATOMIC_RELAXED);
 	thread_start(p);
 	return p;
 }

@@ -15,6 +15,7 @@ void	*intr_establish(int irq, int type, intr_handler_t, void *arg,
 void	intr_enable_irq(int irq);
 void	intr_disable_irq(int irq);
 void	intr_send_ipi(int cpu, int ipi);
+int	intr_count(int, char *, size_t, uint64_t *, int *);
 void	intr_dispatch(struct trapframe *);
 int	fdt_intr_decode(int node, int idx, int *type);	/* -> GIC INTID */
 

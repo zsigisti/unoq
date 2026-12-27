@@ -26,6 +26,13 @@ struct cpu_info {
 	uint64_t	ci_nswitch;	/* mi_switch() calls (stall watchdog) */
 	uint64_t	ci_stall_seen;	/* ci_nswitch at the last tick */
 	uint32_t	ci_stall_ticks;	/* ticks in the kernel since then */
+	/* counted by this CPU only (kern.intrcnt, vm.uvmexp: vmstat) */
+	uint64_t	ci_nclock;	/* timer interrupts */
+	uint64_t	ci_nipi;	/* interrupts from other CPUs */
+	uint64_t	ci_nintr;	/* interrupts from devices */
+	uint64_t	ci_nswtch;	/* switches to another thread */
+	uint64_t	ci_nsyscall;
+	uint64_t	ci_nfault;	/* page faults */
 };
 #define CPUF_PRESENT	0x1
 #define CPUF_RUNNING	0x2

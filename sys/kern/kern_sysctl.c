@@ -15,6 +15,7 @@
 #include <sys/disk.h>
 #include <machine/cpu.h>
 #include <machine/cpufunc.h>
+#include <machine/intr.h>
 #include <uvm/uvm_page.h>
 #include <uvm/uvm_extern.h>
 #include <uvm/uvmexp.h>
@@ -38,6 +39,10 @@
 #define KERN_ARGMAX	8
 #define KERN_HOSTNAME	10
 #define KERN_CLOCKRATE	12
+#define KERN_INTRCNT	63
+#define KERN_FORKSTAT	42
+#define KERN_TTY	44
+extern uint64_t	tk_nin, tk_nout;	/* tty.c */
 #define KERN_NGROUPS	18
 #define KERN_SAVED_IDS	20
 #define KERN_BOOTTIME	21
@@ -425,9 +430,41 @@ do_sysctl(SYSARGS)
 			err = out_data(uold, &oldlen, &tv, sizeof(tv));
 			break;
 		}
+		case KERN_INTRCNT: {	/* vmstat -i */
+			char name[32];
+			uint64_t cnt;
+			int vector, num, n = namelen == 4 ? mib[3] : -1;
+
+			num = intr_count(n, name, sizeof(name), &cnt, &vector);
+			if (namelen == 3 && mib[2] == 1)	/* NUM */
+				err = out_int(uold, &oldlen, num);
+			else if (n < 0 || n >= num)
+				err = ENOENT;
+			else if (mib[2] == 2)			/* CNT */
+				err = out_data(uold, &oldlen, &cnt,
+				    sizeof(cnt));
+			else if (mib[2] == 3)			/* NAME */
+				err = out_str(uold, &oldlen, name);
+			else if (mib[2] == 4 && vector >= 0)	/* VECTOR */
+				err = out_int(uold, &oldlen, vector);
+			else
+				err = EOPNOTSUPP;
+			break;
+		}
+		case KERN_TTY:		/* characters in, out (vmstat) */
+			if (namelen != 3 || mib[2] < 1 || mib[2] > 2)
+				err = EOPNOTSUPP;
+			else
+				err = out_data(uold, &oldlen, mib[2] == 1 ?
+				    &tk_nin : &tk_nout, sizeof(tk_nin));
+			break;
+		case KERN_FORKSTAT:	/* vmstat -f */
+			err = out_data(uold, &oldlen, &forkcnt,
+			    sizeof(forkcnt));
+			break;
 		case KERN_CLOCKRATE: {
-			struct { int hz, tick, tickadj, stathz, profhz; } ci =
-			    { hz, 1000000 / hz, 0, hz, hz };
+			struct { int hz, tick, stathz, profhz; } ci =
+			    { hz, 1000000 / hz, hz, hz };
 			err = out_data(uold, &oldlen, &ci, sizeof(ci));
 			break;
 		}
@@ -654,6 +691,20 @@ do_sysctl(SYSARGS)
 			ux.wired = (int)bpages + (physmem - (int)total);
 			ux.active = MAX(ux.npages - ux.free - ux.wired, 0);
 			uvm_swap_counts(&ux.swpages, &ux.swpginuse);
+			for (int i = 0; i < ncpus; i++) {
+				struct cpu_info *ci = &cpu_info[i];
+
+				ux.faults += ci->ci_nfault;
+				ux.traps += ci->ci_nfault + ci->ci_nsyscall;
+				ux.intrs += ci->ci_nintr + ci->ci_nclock +
+				    ci->ci_nipi;
+				ux.swtch += ci->ci_nswtch;
+				ux.syscalls += ci->ci_nsyscall;
+			}
+			ux.forks = forkcnt.cnt[0] + forkcnt.cnt[1] +
+			    forkcnt.cnt[2];
+			ux.forks_ppwait = forkcnt.cnt[1];
+			ux.forks_sharevm = forkcnt.cnt[2];
 			err = out_data(uold, &oldlen, &ux, sizeof(ux));
 		} else if (mib[1] == 1 /* VM_METER */) {
 			struct {		/* struct vmtotal */
@@ -664,6 +715,23 @@ do_sysctl(SYSARGS)
 			} vt;
 
 			memset(&vt, 0, sizeof(vt));
+			struct process *pr;
+			struct proc *q;
+
+			PROCTREE_LOCK();	/* vmstat's r and s */
+			LIST_FOREACH(pr, &allprocess, ps_list) {
+				if (pr->ps_flags & PS_SYSTEM)
+					continue;
+				mtx_enter(&pr->ps_mtx);
+				TAILQ_FOREACH(q, &pr->ps_threads, p_thr_link)
+					if (q->p_stat == SSLEEP)
+						vt.sl++;
+					else if (q->p_stat == SRUN ||
+					    q->p_stat == SONPROC)
+						vt.rq++;
+				mtx_leave(&pr->ps_mtx);
+			}
+			PROCTREE_UNLOCK();
 			vt.free = freep;
 			vt.vm = vt.avm = vt.rm = vt.arm = total - freep;
 			err = out_data(uold, &oldlen, &vt, sizeof(vt));

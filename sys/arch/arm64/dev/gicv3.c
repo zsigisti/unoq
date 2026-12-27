@@ -251,12 +251,17 @@ intr_dispatch(struct trapframe *tf)
 		if (irq >= 1020)
 			break;
 		if (irq < MAXIRQ && ihs[irq].fn) {
+			if (irq < 32)
+				ci->ci_nclock++;	/* the only PPIs */
+			else
+				ci->ci_nintr++;
 			ihs[irq].count++;
 			ihs[irq].fn(ihs[irq].arg, tf);
 		} else if (irq >= 16) {
 			printf("gic: stray interrupt %d\n", irq);
 			intr_disable_irq(irq);
 		} else {
+			ci->ci_nipi++;
 			ipi_handler(irq, tf);
 		}
 		__asm volatile("msr S3_0_C12_C12_1, %0; isb" :: "r"(iar)); /* EOIR1 */
@@ -279,15 +284,31 @@ fdt_intr_decode(int node, int idx, int *type)
 	return c[0] == 1 ? (int)c[1] + 16 : (int)c[1] + 32;
 }
 
-size_t
-intr_stats(char *buf, size_t len)
+/*
+ * kern.intrcnt: the clock and the IPIs of each CPU, then the devices.
+ * Returns the number of entries; fills in the n-th if there is one.
+ */
+int
+intr_count(int n, char *name, size_t len, uint64_t *cnt, int *vector)
 {
-	size_t o = 0;
-	for (int i = 0; i < MAXIRQ && o < len; i++)
-		if (ihs[i].fn)
-			o += snprintf(buf + o, len - o, "%4d %12llu %s\n", i,
-			    ihs[i].count, ihs[i].name ? ihs[i].name : "?");
-	return o < len ? o : len;
+	int k = 2 * ncpus;
+
+	if (n >= 0 && n < k) {
+		struct cpu_info *ci = &cpu_info[n / 2];
+
+		snprintf(name, len, "%s/cpu%d", n & 1 ? "ipi" : "clock",
+		    n / 2);
+		*cnt = n & 1 ? ci->ci_nipi : ci->ci_nclock;
+		*vector = -1;
+	}
+	for (int i = 32; i < MAXIRQ; i++)
+		if (ihs[i].fn != NULL && k++ == n) {
+			snprintf(name, len, "%s", ihs[i].name ? ihs[i].name :
+			    "?");
+			*cnt = ihs[i].count;
+			*vector = i;
+		}
+	return k;
 }
 
 /* Diagnostic: the GIC and timer state as this CPU sees it. */

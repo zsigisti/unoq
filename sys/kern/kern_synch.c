@@ -661,6 +661,7 @@ mi_switch(void)
 		old->p_stat = SONPROC;
 		return;
 	}
+	ci->ci_nswtch++;
 	cpu_switchto(old, new);
 	/* back on old; still holding sched_lock (taken by whoever switched to us) */
 }

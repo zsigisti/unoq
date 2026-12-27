@@ -88,6 +88,8 @@ tty_setup(struct tty *tp, const char *name, void (*oproc)(struct tty *, int))
 	tp->t_winsize.ws_col = 80;
 }
 
+uint64_t	tk_nin, tk_nout;	/* characters in and out, all ttys (kern.tty) */
+
 /* Hardware ttys: their raw input is moved by the ttyd thread. */
 /* somebody may go on: a sleeper on chan, and whoever polls the terminal */
 void
@@ -260,6 +262,7 @@ void
 ttyinput(struct tty *tp, int c)
 {
 	KASSERT(srw_held_excl(&tp->t_lock));
+	__atomic_fetch_add(&tk_nin, 1, __ATOMIC_RELAXED);
 	tcflag_t lf = tp->t_lflag, iflag = tp->t_iflag;
 	cc_t *cc = tp->t_cc;
 
@@ -592,6 +595,7 @@ ttwrite_locked(struct tty *tp, struct uio *uio, int flag)
 			return err;
 		for (size_t i = 0; i < n; i++)
 			tputc(tp, (unsigned char)buf[i]);
+		__atomic_fetch_add(&tk_nout, n, __ATOMIC_RELAXED);
 	}
 	if (tp->t_start)
 		tp->t_start(tp);
