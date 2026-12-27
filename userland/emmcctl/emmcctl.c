@@ -1,11 +1,11 @@
 /*
  * emmcctl: show or switch the eMMC driver's transfer mode.
  *
- *   emmcctl [-f /dev/rsd0c] [stat | pio | dma | inject | injectq]
+ *   emmcctl [-f /dev/rsd0c] [stat | pio | dma | inject | injectq | injectw]
  *
  * "inject" makes the next DMA command fail (a test of the PIO fallback;
- * DMA then stays off until reboot); "injectq" the next queued read (the
- * command queue then stays off).
+ * DMA then stays off until reboot); "injectq" the next queued
+ * request, "injectw" the next queued write (the command queue then stays off).
  */
 #include <sys/types.h>
 #include <sys/ioctl.h>
@@ -27,7 +27,7 @@ main(int argc, char *argv[])
 	while ((c = getopt(argc, argv, "f:")) != -1) {
 		if (c != 'f') {
 			fprintf(stderr, "usage: emmcctl [-f rawdev] "
-			    "[stat|pio|dma|inject|injectq]\n");
+			    "[stat|pio|dma|inject|injectq|injectw]\n");
 			return 2;
 		}
 		dev = optarg;
@@ -41,8 +41,8 @@ main(int argc, char *argv[])
 		if (ioctl(fd, SDHCIOCSMODE, &v) == -1)
 			err(1, "set %s", cmd);
 	} else if (strcmp(cmd, "inject") == 0 ||
-	    strcmp(cmd, "injectq") == 0) {
-		v = cmd[6] == 0 ? 1 : 2;
+	    strcmp(cmd, "injectq") == 0 || strcmp(cmd, "injectw") == 0) {
+		v = cmd[6] == 0 ? 1 : cmd[6] == 'q' ? 2 : 3;
 		if (ioctl(fd, SDHCIOCINJECT, &v) == -1)
 			err(1, "inject");
 	} else if (strcmp(cmd, "stat") != 0)

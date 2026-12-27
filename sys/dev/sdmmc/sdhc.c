@@ -1117,7 +1117,7 @@ sdhc_attach_common(struct sdhc *s)
 	s->dk.dk_dump = sdhc_dump;
 	if (s->cq != NULL) {
 		s->dk.dk_qmode = sdhc_qmode;
-		s->dk.dk_qread = sdhc_cq_read;
+		s->dk.dk_qio = sdhc_cq_io;
 	}
 	s->dk.dk_softc = s;
 	s->dk.dk_readonly = !s->writable;

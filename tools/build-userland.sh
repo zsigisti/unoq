@@ -315,6 +315,10 @@ extra_forktest() {
 extra_parreadtest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/parreadtest tests/disk/parreadtest.c -lpthread
 }
+# reading and writing in each other's way (tests/disk)
+extra_rwmix() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/rwmix tests/disk/rwmix.c -lpthread
+}
 # sound: play and volume are one program (/dev/audio0)
 extra_play() {
 	tools/xcc -O2 -Wall -Wextra -o $R/usr/bin/play userland/play/play.c -lm &&

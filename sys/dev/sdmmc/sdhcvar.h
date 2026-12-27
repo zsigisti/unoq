@@ -81,7 +81,7 @@ int	sdhc_dma_direct(struct sdhc *, struct buf *);
 int	sdhc_check_read(struct sdhc *, uint32_t sec, void *, int nblk);
 void	sdhc_cq_attach(struct sdhc *, const uint8_t *ext, uint32_t secs);
 int	sdhc_cq_mode(struct sdhc *, int on);
-int	sdhc_cq_read(struct disk *, struct buf **, int);
+int	sdhc_cq_io(struct disk *, struct buf **, int);
 int	sdhc_cq_intr(struct sdhc *);
 void	sdhc_msm_bus_speed(struct sdhc *, const uint8_t *ext);
 #endif

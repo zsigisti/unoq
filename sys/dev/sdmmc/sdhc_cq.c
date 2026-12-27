@@ -1,15 +1,19 @@
 /*
- * eMMC command queueing (JEDEC eMMC 5.1, CQHCI host registers), for reads
- * only.  With several reads waiting the card may take them all and work on
- * them at the same time, which is what a flash card is good at: twice the
- * small reads per second.
+ * eMMC command queueing (JEDEC eMMC 5.1, CQHCI host registers).  With
+ * several reads waiting the card may take them all and work on them at the
+ * same time, which is what a flash card is good at: twice the small reads
+ * per second.
  *
  * In queue mode the card takes no ordinary data commands, so the disk layer
  * switches it on when several threads keep waiting for each other's reads,
- * and off before anything else (writes, flushes, ioctls): those go the way
- * they always did.  sdhc_cq_attach() tries it out before anything is
- * mounted and compares what it reads; any error, then or later, turns it
- * off for good and the read is done again by the ordinary path.
+ * and off before anything else (flushes, ioctls): those go the way they
+ * always did.  Writes alone don't turn it on, they are no faster that way,
+ * but while it is on they join in, or each one would hold up all the reads.
+ * They go first: the card lets a plain one wait behind reads for 8 ms.
+ *
+ * sdhc_cq_attach() tries it out before anything is mounted and compares what
+ * it reads, and the first writes are read back.  Any error, then or later,
+ * turns it off for good, and the ordinary path does the request again.
  */
 #include <sys/systm.h>
 #include <sys/malloc.h>
@@ -49,6 +53,7 @@
 #define D_INT		(1ULL << 2)
 #define D_ACT(n)	((uint64_t)(n) << 3)	/* 4 data, 5 task, 6 link */
 #define D_READ		(1ULL << 12)
+#define D_PRIO		(1ULL << 13)	/* before those without it */
 
 #define NI_CQE		(1 << 14)
 #define EI_CQE		0x02ff
@@ -62,6 +67,12 @@
 #define SLOTDESC	2048		/* bytes of transfer descriptors each */
 #define TASKSIZE	24		/* task (8) and link (16) descriptor */
 #define CQSEG		(32 * 1024)
+#define CQ_VERIFY	64
+
+struct cqseg {
+	uint8_t		*va;		/* in the direct map */
+	size_t		 len;
+};
 
 struct sdhc_cq {
 	vaddr_t		 base;
@@ -75,7 +86,8 @@ struct sdhc_cq {
 	uint32_t	 wait;		/* ... whose task is with the card */
 	int		 slotwait;
 	int		 chan[NSLOT];
-	uint64_t	 nread, nenter;
+	int		 verify;	/* writes still to be read back */
+	uint64_t	 nread, nwrite, nenter;
 };
 
 #define rd1(s, r)	(*(volatile uint8_t *)((s)->base + (r)))
@@ -204,27 +216,20 @@ sdhc_cq_mode(struct sdhc *s, int on)
 	return err;
 }
 
-/*
- * Read n adjacent buffers through the queue; any number of threads at a
- * time.  0: done, and biodone() called.  Else nothing was completed.
- */
-int
-sdhc_cq_read(struct disk *dk, struct buf **bufs, int n)
+/* One task: n pieces of memory, in whole cache lines, from or to sec on. */
+static int
+cq_task(struct sdhc *s, uint32_t sec, const struct cqseg *sg, int n, int rd)
 {
-	struct sdhc *s = dk->dk_softc;
 	struct sdhc_cq *q = s->cq;
-	uint32_t sec = (uint32_t)bufs[0]->b_rawblkno, bit;
 	size_t len = 0;
 	uint64_t end;
+	uint32_t bit;
 	uint8_t *d;
 	int slot, nd = 0, err;
 
 	for (int i = 0; i < n; i++) {
-		if (!sdhc_dma_direct(s, bufs[i]) ||
-		    bufs[i]->b_rawblkno != (daddr_t)(sec + len / 512))
-			return EINVAL;
-		len += bufs[i]->b_bcount;
-		nd += howmany(bufs[i]->b_bcount, CQSEG);
+		len += sg[i].len;
+		nd += howmany(sg[i].len, CQSEG);
 	}
 	if (len == 0 || nd > SLOTDESC / 16)
 		return EINVAL;
@@ -247,16 +252,15 @@ sdhc_cq_read(struct disk *dk, struct buf **bufs, int n)
 	d = q->xfer + slot * SLOTDESC;
 	nd = 0;
 	for (int i = 0; i < n; i++) {
-		paddr_t pa = DMAP_TO_PHYS(bufs[i]->b_data);
+		paddr_t pa = DMAP_TO_PHYS(sg[i].va);
 
-		dcache_wbinv_poc((vaddr_t)bufs[i]->b_data, bufs[i]->b_bcount);
-		for (size_t o = 0; o < bufs[i]->b_bcount; o += CQSEG) {
-			size_t l = MIN(CQSEG, bufs[i]->b_bcount - o);
+		dcache_wbinv_poc((vaddr_t)sg[i].va, sg[i].len);
+		for (size_t o = 0; o < sg[i].len; o += CQSEG) {
+			size_t l = MIN(CQSEG, sg[i].len - o);
 			uint32_t *w = (uint32_t *)(d + nd++ * 16);
 
 			w[0] = D_VALID | D_ACT(4) | (uint32_t)l << 16 |
-			    (i == n - 1 && o + l == bufs[i]->b_bcount ? D_END :
-			    0);
+			    (i == n - 1 && o + l == sg[i].len ? D_END : 0);
 			w[1] = (uint32_t)(pa + o);
 			w[2] = (uint32_t)((pa + o) >> 32);
 			w[3] = 0;
@@ -269,8 +273,8 @@ sdhc_cq_read(struct disk *dk, struct buf **bufs, int n)
 	 * cleaning one while another CPU fills its neighbour is harmless.
 	 */
 	uint32_t *t = (uint32_t *)(q->task + slot * TASKSIZE);
-	t[0] = (uint32_t)(D_VALID | D_END | D_INT | D_ACT(5) | D_READ |
-	    (uint64_t)(len / 512) << 16);
+	t[0] = (uint32_t)(D_VALID | D_END | D_INT | D_ACT(5) |
+	    (rd ? D_READ : D_PRIO) | (uint64_t)(len / 512) << 16);
 	t[1] = sec;
 	t[2] = D_VALID | D_ACT(6);
 	t[3] = (uint32_t)DMAP_TO_PHYS(d);
@@ -280,21 +284,27 @@ sdhc_cq_read(struct disk *dk, struct buf **bufs, int n)
 	dsb_sy();
 
 	mtx_enter(&s->imtx);
-	q->nread++;
+	if (rd)
+		q->nread++;
+	else {
+		q->nwrite++;
+		s->unflushed = 1;
+	}
 	if (!q->err) {
 		q->wait |= bit;
 		cqw(q, CQ_TDBR, bit);
 	}
-	if (s->inject == 2) {		/* test hook: fail with tasks queued */
+	if (s->inject == 2 || (s->inject == 3 && !rd)) {
+		/* test hook: fail with tasks queued (3: with a write) */
 		s->inject = 0;
 		printf("%s: injecting a queue error\n", s->name);
 		q->err = 1;
 		cq_poll(s);
 	}
-	end = nsecuptime() + 3000000000ULL;
+	end = nsecuptime() + (rd ? 3 : 10) * 1000000000ULL;
 	while (q->wait & bit) {
 		if (s->irq && disk_io_can_sleep())
-			msleep(&q->chan[slot], &s->imtx, 0, "cqread", 2);
+			msleep(&q->chan[slot], &s->imtx, 0, "cqio", 2);
 		else {
 			mtx_leave(&s->imtx);
 			delay(5);
@@ -304,23 +314,101 @@ sdhc_cq_read(struct disk *dk, struct buf **bufs, int n)
 			break;
 		cq_poll(s);
 		if ((q->wait & bit) && nsecuptime() > end) {
-			printf("%s: queued read of block %u timed out\n",
-			    s->name, sec);
+			printf("%s: queued %s block %u timed out\n",
+			    s->name, rd ? "read of" : "write to", sec);
 			q->err = 1;
 			cq_poll(s);	/* everybody out */
 		}
 	}
 	err = q->err ? EIO : 0;
-	/* after an error the card may still write to this memory: hold on
-	 * until sdhc_cq_mode() has stopped the queue */
+	/* after an error the card may still use this memory: hold on until
+	 * sdhc_cq_mode() has stopped the queue */
 	q->used &= ~bit;
 	if (q->slotwait)
 		wakeup(&q->slotwait);
 	mtx_leave(&s->imtx);
-	for (int i = 0; i < n; i++)
-		dcache_inv_poc((vaddr_t)bufs[i]->b_data, bufs[i]->b_bcount);
-	if (err)
+	if (rd)
+		for (int i = 0; i < n; i++)
+			dcache_inv_poc((vaddr_t)sg[i].va, sg[i].len);
+	return err;
+}
+
+/* Is on the card what was written?  No news is good news. */
+static int
+cq_readback(struct sdhc *s, uint32_t sec, const struct cqseg *sg, int n,
+    size_t len)
+{
+	struct sdhc_cq *q = s->cq;
+	struct cqseg to = { malloc(len, M_TEMP, M_NOWAIT), len };
+	uint8_t *at = to.va;
+	int err = 0;
+
+	/* no waiting for memory: that may need this very disk */
+	if (to.va == NULL)
+		return 0;
+	if ((vaddr_t)to.va % 64 == 0 &&
+	    (err = cq_task(s, sec, &to, 1, 1)) == 0)
+		for (int i = 0; i < n; at += sg[i++].len)
+			if (memcmp(at, sg[i].va, sg[i].len) != 0)
+				err = EIO;
+	if (err) {
+		printf("%s: queued write to block %u reads back wrong\n",
+		    s->name, sec);
+		mtx_enter(&s->imtx);
+		q->err = 1;
+		cq_poll(s);
+		mtx_leave(&s->imtx);
+	}
+	free(to.va, M_TEMP, len);
+	return err;
+}
+
+/*
+ * Read or write n adjacent buffers through the queue; any number of threads
+ * at a time.  0: done, and biodone() called.  Else nothing was completed.
+ */
+int
+sdhc_cq_io(struct disk *dk, struct buf **bufs, int n)
+{
+	struct sdhc *s = dk->dk_softc;
+	struct sdhc_cq *q = s->cq;
+	uint32_t sec = (uint32_t)bufs[0]->b_rawblkno;
+	int rd = (bufs[0]->b_flags & B_READ) != 0, err;
+	struct cqseg sg[MAXRUNBUFS];
+	size_t len = 0, off, l;
+
+	if (n > MAXRUNBUFS || (!rd && (!s->writable || s->verify_left != 0)))
+		return EINVAL;
+	for (int i = 0; i < n; i++) {
+		if (!sdhc_dma_direct(s, bufs[i]) ||
+		    bufs[i]->b_rawblkno != (daddr_t)(sec + len / 512))
+			return EINVAL;
+		sg[i].va = bufs[i]->b_data;
+		sg[i].len = bufs[i]->b_bcount;
+		len += sg[i].len;
+	}
+	if (!rd) {
+		/* what did not change at either end stays out */
+		buf_dirty(bufs[n - 1], &off, &l);
+		len -= sg[n - 1].len - (off + l);
+		sg[n - 1].len = off + l;
+		buf_dirty(bufs[0], &off, &l);
+		sg[0].va += off;
+		sg[0].len -= off;
+		len -= off;
+		sec += off / 512;
+	}
+	if ((err = cq_task(s, sec, sg, n, rd)) != 0)
 		return err;
+	/* a program's own memory (B_RAW) may have changed meanwhile */
+	if (!rd && q->verify > 0 && !(bufs[0]->b_flags & B_RAW) &&
+	    disk_io_can_sleep()) {
+		if (--q->verify == 0)
+			printf("%s: first %d queued writes verified\n",
+			    s->name, CQ_VERIFY);
+		if ((err = cq_readback(s, sec, sg, n, len)) != 0)
+			return err;
+	}
 	for (int i = 0; i < n; i++) {
 		bufs[i]->b_resid = 0;
 		biodone(bufs[i]);
@@ -429,6 +517,7 @@ sdhc_cq_attach(struct sdhc *s, const uint8_t *ext, uint32_t secs)
 	}
 	q->base = s->cq_base;
 	q->rca = s->rca;
+	q->verify = CQ_VERIFY;
 	q->task = (uint8_t *)PHYS_TO_DMAP(t);
 	q->xfer = (uint8_t *)PHYS_TO_DMAP(x);
 	q->depth = MIN(NSLOT, (ext[EXT_CMDQ_DEPTH] & 31) + 1);

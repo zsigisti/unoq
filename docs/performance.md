@@ -297,6 +297,24 @@ HS (sha256). On top of that, at HS400:
 - swaptest writes 1.8 GiB of pages to swap and reads them back intact
 - `fsck -n` of `/home` is clean
 
+**The command queue.** When several threads keep waiting for each other's reads, the driver
+hands the card up to 16 requests at a time. Writes go through the queue too while it is on, and
+the card does them first. Without that priority a write waits behind the reads for 8 ms. The
+first four writes after a cache flush still go alone: that is a short `fsync`, and leaving the
+queue once is quicker than waiting in it. `rwmix` measures both at the same time, here eight
+threads reading 4 KiB at random and one writing 4 KiB pieces with an `fsync` after each round
+(board, 2026-12-27, median of 3):
+
+| Writes per `fsync` | Reads/s | Writes/s | `fsync` |
+|---|---|---|---|
+| 1 (512 bytes) | 932 → 885 | 293 → 294 | 3.4 → 3.4 ms |
+| 20 | 1111 → 4967 | 839 → 762 | 23.2 → 26.1 ms |
+| 500 | 1168 → 6368 | 943 → 1097 | 522 → 452 ms |
+
+Writes with no reads next to them don't turn the queue on, and are as fast as before. The first
+64 queued writes after a boot are read back and compared. Any error ends the queue until the
+next boot, and the request is done again the ordinary way (`emmcctl injectw` tests that).
+
 Boot options: `emmc=nocache` leaves the write cache off, `emmc=hs200` or `emmc=ddr52` caps the mode, and `emmc=keep` leaves the
 firmware's mode. The PIO fallback (no DMA) is 6.4 MB/s at the firmware's clock. Long waits
 sleep on the controller interrupt with the giant lock dropped, so a transfer does not hold a
@@ -439,6 +457,7 @@ before it.
 | Whole blocks written without reading them first | untar of 30 MB 494 → 104 ms (eMMC) |
 | DMA straight to the buffers, read-ahead in a thread, only changed 4 KiB pages written | 1000 inserts 4.8 → 3.1 s, 30 MB uncached 140 → 112 ms (eMMC) |
 | Overlapping reads through the eMMC's command queue | `git grep`, nothing cached 426 → 209 ms |
+| Writes join that queue, ahead of the reads | 8 threads reading next to a long write-back 1168 → 6368 reads/s (eMMC) |
 | A woken thread does not wait for a clock tick | raw reads next to 8 CPU hogs 158-212 → 263 MB/s |
 | An idle CPU has no clock tick, and `poll`, the terminal thread and the modem thread wait for their event instead of looking 10 to 100 times a second | interrupts on the idle board 4000 → 66 a second |
 | The other end of a pipe is woken once the pipe's lock is free, and only if it sleeps | 8 pipes with 1 KiB writes, 30 MB each, 1.18 → 0.18 s |
@@ -518,4 +537,3 @@ What these changes are:
   `nanosleep` are exact.
 - nice 10 gets a larger share than Linux gives it (17 % against 10 %, 2026-12-20), because
   nice plus the burst penalty is clamped at 19.
-- Writes do not go through the eMMC's command queue, only reads do.

@@ -66,7 +66,7 @@ What to know before quoting this:
 | CPU clock | 2.0 GHz, slower when the chip gets hot or by hand (`sysctl hw.setperf`); it does not follow the load | driver is in, but it was not active in our benchmark boot |
 | Deep idle, suspend | idle cores take no clock tick; cutting their power works, but is off (`deepidle`), because it made nothing cooler. No suspend | drivers are in |
 | Temperature sensors | yes, `sysctl hw.sensors` | yes (`tsens`) |
-| eMMC | HS400, command queue for reads | yes |
+| eMMC | HS400, command queue | yes |
 | USB as a device | console and Ethernet (NCM), at the same time | yes, any gadget |
 | USB as a host (keyboard, stick, hub) | **no** | yes |
 | USB 3 speed | no | not on our board either ([why](known-issues.md#network)) |

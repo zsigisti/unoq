@@ -40,12 +40,12 @@ struct disk {
 	/* optional: write with interrupts off, for a panic; n = 0: flush */
 	int		(*dk_dump)(struct disk *, uint64_t sec, void *, int n);
 	/*
-	 * optional: reads that overlap.  qmode switches the device over and
-	 * back, alone as strategy is; between the two only qread is called,
+	 * optional: requests that overlap.  qmode switches the device over
+	 * and back, alone as strategy is; between the two only qio is called,
 	 * by any number of threads.  It fails without completing anything.
 	 */
 	int		(*dk_qmode)(struct disk *, int on);
-	int		(*dk_qread)(struct disk *, struct buf **, int);
+	int		(*dk_qio)(struct disk *, struct buf **, int);
 	void		*dk_softc;
 	struct disklabel dk_label;
 	int		 dk_native;	/* label read from disk (not spoofed) */
@@ -59,9 +59,10 @@ struct disk {
 	int		 dk_bwanted;	/* someone sleeps on dk_busy */
 	int		 dk_busyread;	/* ... and that request is a read */
 	int		 dk_xwait;	/* waiting to have the device alone */
-	int		 dk_qon;	/* overlapping reads are switched on */
+	int		 dk_qon;	/* overlapping requests are switched on */
 	int		 dk_nq;		/* that many are under way */
 	int		 dk_qwant;	/* reads that waited for reads */
+	u_int		 dk_nwrite;	/* writes since the last flush */
 	/* for hw.diskstats, atomic: transfers, bytes ([1]: writes) */
 	uint64_t	 dk_xfers[2], dk_bytes[2];
 	uint64_t	 dk_time;	/* cntvct ticks with a request */

@@ -62,6 +62,7 @@ disk_lookup(dev_t dev, int *part)
 static struct mutex disk_busy_mtx = MUTEX_INITIALIZER(IPL_BIO);
 
 #define QWANT	16	/* reads in a row that waited: overlap them */
+#define WALONE	4	/* writes after a flush that don't overlap */
 
 /* Have the device alone. */
 static void
@@ -89,15 +90,20 @@ disk_busy_enter(struct disk *dk)
 static void	disk_busy_exit(struct disk *);
 
 /*
- * For a read: alone (0), or together with others (1) while that is on.  It
- * is switched on when reads keep having to wait for other reads.
+ * To read or write: alone (0), or together with others (1) while that is on.
+ * It is switched on when reads keep having to wait for other reads.
+ *
+ * The first writes after a flush go alone: that is an fsync(), somebody
+ * waits for it, and the next flush needs the device alone anyway.  When more
+ * follow, it is a longer write-back, which shall not stop all the reads.
  */
 static int
-disk_read_enter(struct disk *dk)
+disk_enter(struct disk *dk, int rd)
 {
 	int counted = 0, want;
 
-	if (dk->dk_qread == NULL) {
+	if (dk->dk_qio == NULL || (!rd && __atomic_fetch_add(&dk->dk_nwrite,
+	    1, __ATOMIC_RELAXED) < WALONE)) {
 		disk_busy_enter(dk);
 		return 0;
 	}
@@ -111,20 +117,21 @@ disk_read_enter(struct disk *dk)
 			}
 			break;
 		}
-		if (dk->dk_busy && dk->dk_busyread && !counted) {
+		if (rd && dk->dk_busy && dk->dk_busyread && !counted) {
 			counted = 1;
 			dk->dk_qwant++;
 		}
 		dk->dk_bwanted = 1;
-		msleep(&dk->dk_busy, &disk_busy_mtx, 0, "dkread", 0);
+		msleep(&dk->dk_busy, &disk_busy_mtx, 0, "dkio", 0);
 	}
-	dk->dk_busy = dk->dk_busyread = 1;
-	want = dk->dk_qwant >= QWANT;
+	dk->dk_busy = 1;
+	dk->dk_busyread = rd;
+	want = rd && dk->dk_qwant >= QWANT;
 	mtx_leave(&disk_busy_mtx);
 	if (!want)
 		return 0;
 	if (dk->dk_qmode(dk, 1) != 0) {
-		dk->dk_qread = NULL;		/* never mind, then */
+		dk->dk_qio = NULL;		/* never mind, then */
 		return 0;
 	}
 	mtx_enter(&disk_busy_mtx);
@@ -136,7 +143,7 @@ disk_read_enter(struct disk *dk)
 }
 
 static void
-disk_read_exit(struct disk *dk, int shared)
+disk_exit(struct disk *dk, int shared)
 {
 	if (!shared) {
 		disk_busy_exit(dk);
@@ -241,30 +248,21 @@ disk_dostrategyv(struct disk *dk, struct buf **bufs, int n)
 static void
 disk_run(struct disk *dk, struct buf **bufs, int n)
 {
-	int rd = (bufs[0]->b_flags & B_READ) != 0;
+	if (disk_enter(dk, (bufs[0]->b_flags & B_READ) != 0)) {
+		int err = dk->dk_qio(dk, bufs, n);
 
-	if (rd) {
-		if (disk_read_enter(dk)) {
-			int err = dk->dk_qread(dk, bufs, n);
-
-			disk_read_exit(dk, 1);
-			if (err == 0)
-				return;
-			/* not that way: alone, which ends the queue */
-			disk_busy_enter(dk);
-			rd = 0;
-		}
-	} else
+		disk_exit(dk, 1);
+		if (err == 0)
+			return;
+		/* not that way: alone, which ends the queue */
 		disk_busy_enter(dk);
+	}
 	if (dk->dk_strategyv != NULL)
 		dk->dk_strategyv(dk, bufs, n);
 	else
 		for (int i = 0; i < n; i++)
 			dk->dk_strategy(dk, bufs[i]);
-	if (rd)
-		disk_read_exit(dk, 0);
-	else
-		disk_busy_exit(dk);
+	disk_exit(dk, 0);
 }
 
 static void
@@ -647,6 +645,7 @@ disk_flush(dev_t dev)
 
 		if (dk != NULL && dk->dk_flush != NULL) {
 			disk_busy_enter(dk);
+			__atomic_store_n(&dk->dk_nwrite, 0, __ATOMIC_RELAXED);
 			if ((e = dk->dk_flush(dk)) != 0)
 				err = e;
 			disk_busy_exit(dk);
