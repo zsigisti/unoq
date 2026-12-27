@@ -21,11 +21,12 @@ tools/qemu-run.sh 40 input.txt # boot it in QEMU and type input.txt into the she
 ```
 
 - **OpenBSD ABI:** the kernel speaks OpenBSD's arm64 syscall interface, so libc, ksh, tmux,
-  tcpdump, dhcpleased and pfctl are built from OpenBSD's sources ([details](#design)). The few
+  tcpdump and dhcpleased are built from OpenBSD's sources ([details](#design)). The few
   changes, a faster `malloc` above all, are in `patches/openbsd/`.
 - **Runs on the real board:** boots from the eMMC with an FFS root, on all 4 Cortex-A53 cores,
   with USB console and Ethernet-over-USB ([numbers and caveats](#results)).
-- **Networking:** OpenBSD's TCP/IP stack, with optional pf and WireGuard.
+- **Networking:** OpenBSD's TCP/IP stack. Its firewall (pf) and WireGuard are in the source, but
+  no image switches them on.
 - **Testable without hardware:** almost everything boots in QEMU, and the tests check
   themselves (`PASS` / `FAIL` lines, sha256 on every transfer).
 - **Hosts an MCU platform:** `duo` builds and flashes apps for the board's STM32U585
@@ -46,7 +47,7 @@ tools (the userland script builds `yacc` itself; bison breaks libpcap).
 ```sh
 tools/build-userland.sh [profile]   # always before make, after touching contrib/ or userland/
 make [PROFILE=<profile>]            # obj/<profile>/kernel.elf, efiboot.efi, ESP tree
-make profiles                       # list profiles: base, relay, infer
+make profiles                       # list profiles: base, infer
 make qemu                           # interactive boot
 ```
 
@@ -80,7 +81,6 @@ Measured on the board unless it says QEMU.
 | USB NCM to Linux | n/a | yes, 43 MiB/s up, 36 down ([performance](docs/performance.md)) |
 | USB NCM to Windows 11 | n/a | yes (VM with the board passed through; works, slow) |
 | `gpio(4)` and `GPIOPINBATCH` | n/a | yes (drives duo's SWD flasher) |
-| WireGuard + pf relay profile (sidelined, still builds) | yes, 6/6 checks | not run |
 | Bluetooth LE (WCN3988): pairing, terminal over the air, keyboards and mice | n/a | yes, tested against a Linux laptop |
 | Sound: `/dev/audio0`, `play`, `volume`, mixed, to a Bluetooth speaker | mixer only | yes (Sony SRS-XB12); `/dev/audio0` not yet listened to on one |
 | Wi-Fi (WCN3990): WPA2, 2.4 and 5 GHz, station only | n/a | yes, about 20 MB/s, comes back by itself after a firmware crash; needs Qualcomm's firmware from linux-firmware |
@@ -143,7 +143,7 @@ sys/            kernel (about 233k lines, more than half of it OpenBSD's network
 stand/efiboot   the EFI loader that embeds the kernel
 contrib/        third-party sources, untouched (OpenBSD base, mtools); our changes are in patches/
 userland/       unoq's own programs (init, emmcctl, hassh64)
-profiles/       what goes into an image: base, relay (WireGuard + pf), infer
+profiles/       what goes into an image: base, infer
 tools/          build, QEMU, board and console scripts
 tests/          one directory per area, run under QEMU unless it says board
 ```
@@ -165,7 +165,6 @@ Makefiles run through a small bmake shim, against a sysroot generated from the v
 | `tools/realapps/` | real programs, timed on unoq and on Linux, outputs checked |
 | `tests/net/qemu-net-test.sh` | ping, UDP and TCP both ways, 100 MiB checked by sha256 |
 | `tests/net/ncm-bench.sh` | board USB throughput, sha256 checked |
-| `tests/relay/qemu-relay-test.sh` | WireGuard handshake, pf NAT, hashed upload (6/6) |
 | `tests/leak/qemu-leak.sh` | kernel memory leaks: 34 workloads in loops, growth per malloc site and pool |
 | `tests/emmc/qemu-emmc.sh` | SDHCI: DMA vs PIO, ADMA2, DMA error falls back to PIO |
 | `tests/swap`, `tests/kq`, `tests/thr`, `tests/ipc`, `tests/linux`, ... | the area they are named after |
@@ -183,7 +182,7 @@ The images are made by `tools/media/terminal.py` (QEMU recordings) and `tools/me
 | [packages.md](docs/packages.md) | installing programs, and which ones were tried |
 | [performance.md](docs/performance.md) | every measurement and how to repeat it |
 | [known-issues.md](docs/known-issues.md) | what does not work, kept current |
-| [profiles.md](docs/profiles.md) | the base, relay and infer images |
+| [profiles.md](docs/profiles.md) | the base and infer images |
 | [netport.md](docs/netport.md) | how OpenBSD's network stack was ported |
 | [giant-lock.md](docs/giant-lock.md), [nogiant.md](docs/nogiant.md) | locking, and taking the giant lock out |
 | [leak-audit.md](docs/leak-audit.md), [review-2026-12-20.md](docs/review-2026-12-20.md) | audits of the kernel |

@@ -284,7 +284,7 @@ first within each section.
 
 - tests/net/qemu-dhcp-test.sh passed 13/18 once out of four runs on
   2026-11-19 (which checks failed was not captured); probably a timing
-  race in the relay part. Rerun before trusting a failure.
+  race in the DHCP relay part. Rerun before trusting a failure.
 
 ## Storage
 - An eMMC that is never told what is free gets slow: after about 300 ms

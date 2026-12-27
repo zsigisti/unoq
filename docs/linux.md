@@ -116,8 +116,8 @@ Both have TCP, UDP, IPv4 and IPv6, DHCP, packet capture and SSH. unoq's stack is
 
 | | unoq | Linux |
 |---|---|---|
-| Firewall | `pf`, only in the relay image, tested in QEMU only | `nftables` |
-| WireGuard | in the relay image, tested in QEMU only | not in Arduino's kernel (`WIREGUARD` is off) |
+| Firewall | `pf` is in the source, but in no image since 2026-12-27 | `nftables` |
+| WireGuard | in the source, but in no image since 2026-12-27 | not in Arduino's kernel (`WIREGUARD` is off) |
 | Bridges, virtual interfaces | no | yes |
 
 ## Programs

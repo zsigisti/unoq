@@ -1,6 +1,6 @@
 #!/bin/sh
 # Drive the Arduino UNO Q running unoq, over its USB console (tools/con.py).
-# PROFILE=relay board.sh upgrade installs that profile (default: base).
+# PROFILE=infer board.sh upgrade installs that profile (default: base).
 #
 #   board.sh upgrade    build userland + kernel, install base.tgz, try
 #                       the new kernel once, promote it to known-good if it
