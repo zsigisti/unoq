@@ -332,8 +332,9 @@ first within each section.
   another CPU, to find code that can't stand it. In QEMU that needs
   `QEMU_EXTRA="-accel tcg,one-insn-per-tb=on"`: otherwise interrupts never come
   between two instructions of a block, and a kernel with a planted bug passed.
-- `fstrim` holds the file system's lock most of the time. A loop of it makes
-  everybody else on that file system wait: `sharemaptest` took 29 s instead of 7.
+- `fstrim` in an endless loop slows down everybody else on that file system:
+  `sharemaptest /home 40` took 7.9 s instead of 5.1 in QEMU. One run of it holds
+  the lock for 1-2 ms at a time there.
 - Cores can lose their power while idle (PSCI state from the device tree, after
   5 ms without work; CPU 0 stays on, because it keeps the time). It works: 10 000
   times off and on with nothing lost (`idletest stress`). But it is off: over
