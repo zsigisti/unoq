@@ -12,6 +12,10 @@
   <img alt="AI-generated" src="https://img.shields.io/badge/AI--generated-Claude%20%2B%20Devin-orange">
 </p>
 
+> [!WARNING]
+> **This project is AI-generated.** Claude and Devin wrote the code and these docs, and no human
+> expert has checked them. Expect bugs, and don't trust it with anything important.
+
 ![An Arduino UNO Q running unoq, with a duo app on the LED matrix](docs/img/board.jpg)
 
 ```sh
