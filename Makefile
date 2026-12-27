@@ -101,6 +101,8 @@ NETOBJS	 = $(filter $(OBJ)/sys/net/% $(OBJ)/sys/netinet/% $(OBJ)/sys/netinet6/% 
 	   $(OBJ)/sys/kern/kern_event.c.o $(OBJ)/sys/kern/kern_ktrace.c.o \
 	   $(OBJ)/sys/dev/virtio/vionet.c.o, $(KOBJS))
 $(NETOBJS): KCFLAGS += $(NETCFLAGS)
+# sends mbufs, but is our own: with all warnings
+$(OBJ)/sys/dev/usb/dwc3.c.o: KCFLAGS += -include sys/sys/net_compat.h -idirafter sys/netcompat
 
 $(OBJ)/%.c.o: %.c | $(OBJ)/include/machine
 	@mkdir -p $(dir $@)

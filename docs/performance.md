@@ -327,13 +327,15 @@ both ends (`tests/net/ncm-bench.sh`); USB 2.0 high speed carries about 45-53 MiB
 
 | Direction | Throughput |
 |---|---|
-| host to board | 32-34 MiB/s |
-| board to host | 37-40 MiB/s |
+| host to board | 36.5 MiB/s |
+| board to host | 43.5 MiB/s |
 
-`crux unoq --peer` agrees: board to host 38.6-39.0 MiB/s, host to board 33.1-33.2 MiB/s
-(2026-12-20). The NCM
-endpoints use 16-TRB rings (from 24/12 MiB/s with single TRBs). SuperSpeed is blocked by the
-board's ANX7625 (no OCM firmware), see `known-issues.md`.
+That is 2026-12-27, three runs, all the same. Before the CPU ran at 2.0 GHz it was 32-34 and
+37-40, and `crux unoq --peer` agreed (2026-12-20: 33.1-33.2 and 38.6-39.0). The NCM endpoints
+use 16-TRB rings (from 24/12 MiB/s with single TRBs). A frame is copied once on its way out,
+from its mbufs into the USB block; until 2026-12-27 it was three times. That saved 5 % of the
+CPU time of sending (2002 → 1899 ms for 300 MiB). SuperSpeed is blocked by the board's ANX7625
+(no OCM firmware), see `known-issues.md`.
 
 ## Without the giant lock (2026-12-21)
 

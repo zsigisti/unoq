@@ -238,7 +238,6 @@ first within each section.
   says more about QEMU's usb-host than the board; not measured on a real
   Windows PC.
 - ecm0: no multicast filter; every frame from the host is taken.
-- ecm0 copies each frame twice on transmit (mbuf -> buffer -> dwc3 queue).
 - Rare duplicate frames on the ECM link (~1 in 10k) were seen with the
   old standalone responder (removed); not rechecked with ecm0.
 - DHCP (2026-11-19, QEMU only so far): /etc/rc runs resolvd and

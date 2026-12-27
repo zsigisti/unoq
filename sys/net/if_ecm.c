@@ -3,9 +3,9 @@
  * an Ethernet interface.  The name is from when the link was CDC-ECM.
  * dwc3 calls ecm_input() from its interrupt with its lock held: copy into
  * an mbuf and queue it for the softnet task, the same way vionet does.
- * Transmit copies each mbuf into dwc3's 16-frame queue; when it is full the
- * queue goes oactive and dwc3's ecm_txspace hook restarts it once a frame
- * has gone out.
+ * Transmit hands the mbufs to dwc3, which copies several into one USB block;
+ * when it has enough of them the queue goes oactive, and dwc3's ecm_txspace
+ * hook restarts it once a frame has gone out.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -25,7 +25,8 @@ extern void (*ecm_input)(const uint8_t *, size_t);
 extern void (*ecm_txspace)(void);
 extern int ecm_up;
 extern const uint8_t ecm_mac[6];
-int	ecm_output(const void *, size_t);
+int	ecm_output(struct mbuf *);
+int	ecm_room(void);
 int	ecm_linkup(void);
 
 static struct arpcom ecm_ac;
@@ -75,33 +76,35 @@ static void
 ecm_start(struct ifqueue *ifq)
 {
 	struct ifnet *ifp = ifq->ifq_if;
-	static uint8_t buf[ETHER_MAX_LEN];
 	struct mbuf *m;
-	int err;
+	int room;
 
-	while ((m = ifq_deq_begin(ifq)) != NULL) {
-		if (m->m_pkthdr.len > (int)sizeof(buf)) {
-			ifq_deq_commit(ifq, m);
-			m_freem(m);
-			ifp->if_oerrors++;
-			continue;
-		}
-		m_copydata(m, 0, m->m_pkthdr.len, buf);
-		err = ecm_output(buf, m->m_pkthdr.len);
-		if (err == ENOBUFS) {
-			ifq_deq_rollback(ifq, m);
+	for (;;) {
+		/* only this function adds any: it can't get less */
+		if ((room = ecm_room()) == 0) {
 			ifq_set_oactive(ifq);
 			/* a frame may have left between the two calls */
-			if (ecm_output(NULL, 0) != ENOBUFS)
+			if (ecm_room() != 0)
 				ifq_restart(ifq);
 			return;
 		}
-		ifq_deq_commit(ifq, m);
-		if (ifp->if_bpf)
-			bpf_mtap_ether(ifp->if_bpf, m, BPF_DIRECTION_OUT);
-		m_freem(m);
-		if (err)		/* ENETDOWN: host has not opened the link */
-			ifp->if_oerrors++;
+		while (room-- > 0) {
+			if ((m = ifq_dequeue(ifq)) == NULL)
+				return;
+			if (m->m_pkthdr.len > ETHER_MAX_LEN) {
+				m_freem(m);
+				ifp->if_oerrors++;
+				continue;
+			}
+			if (ifp->if_bpf)
+				bpf_mtap_ether(ifp->if_bpf, m,
+				    BPF_DIRECTION_OUT);
+			/* ENETDOWN: the host has not opened the link */
+			if (ecm_output(m) != 0) {
+				m_freem(m);
+				ifp->if_oerrors++;
+			}
+		}
 	}
 }
 

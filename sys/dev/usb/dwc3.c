@@ -14,6 +14,7 @@
 #include <sys/malloc.h>
 #include <sys/device.h>
 #include <sys/lock.h>
+#include <sys/mbuf.h>
 #include <machine/cpufunc.h>
 #include <machine/pmap.h>
 #include <machine/intr.h>
@@ -397,10 +398,7 @@ struct dwc3 {
 	int8_t		 tx_slot_buf[TXRING];	/* buffer freed with the slot */
 	unsigned	 tx_buf_busy;		/* bitmask of NTXBUF */
 #define NET_TXQ		128
-	struct {
-		uint16_t len;
-		uint8_t	 data[1536];
-	}		 net_txq[NET_TXQ];
+	struct mbuf	*net_txq[NET_TXQ];	/* one frame each */
 	unsigned	 net_txq_head, net_txq_tail;
 };
 
@@ -1130,7 +1128,7 @@ net_kick_tx(struct dwc3 *sc)
 		unsigned n = 0, q = sc->net_txq_head;
 		uint32_t data = 0;
 		while (q != sc->net_txq_tail && n < 64) {
-			uint32_t fl = (sc->net_txq[q].len + 3) & ~3U;
+			uint32_t fl = (sc->net_txq[q]->m_pkthdr.len + 3) & ~3U;
 			uint32_t ndp = 8 + 4 * (n + 2);
 			if (NTH16_LEN + ndp + data + fl > sc->ntb_in_max)
 				break;
@@ -1149,8 +1147,11 @@ net_kick_tx(struct dwc3 *sc)
 		le16enc(ndp + 4, ndplen);
 		le16enc(ndp + 6, 0);			/* no next table */
 		for (unsigned i = 0; i < n; i++) {
-			uint16_t fl = sc->net_txq[sc->net_txq_head].len;
-			memcpy(b + off, sc->net_txq[sc->net_txq_head].data, fl);
+			struct mbuf *m = sc->net_txq[sc->net_txq_head];
+			uint16_t fl = m->m_pkthdr.len;
+
+			m_copydata(m, 0, fl, b + off);
+			m_freem(m);
 			le16enc(ndp + 8 + 4 * i, off);
 			le16enc(ndp + 10 + 4 * i, fl);
 			off += (fl + 3) & ~3U;
@@ -1311,6 +1312,11 @@ net_set_alt(struct dwc3 *sc, int alt)
 		ep_end(sc, EP_NET_NOTIFY);
 		net_ring_reset(sc);
 		sc->net_ntf_next = 0;
+		for (; sc->net_txq_head != sc->net_txq_tail;
+		    sc->net_txq_head = (sc->net_txq_head + 1) % NET_TXQ)
+			m_freem(sc->net_txq[sc->net_txq_head]);
+		if (ecm_txspace)
+			ecm_txspace();	/* no frame's end will */
 	}
 	sc->net_alt = alt;
 	ecm_up = alt == 1;
@@ -1341,17 +1347,32 @@ ecm_linkup(void)
 	return ecm_up && DSTS_LINKST(rd(sc0, DSTS)) != LINKST_SUSPEND;
 }
 
+/* How many more frames ecm_output() takes. */
+int
+ecm_room(void)
+{
+	struct dwc3 *sc = sc0;
+	int n;
+
+	if (sc == NULL)
+		return NET_TXQ;		/* it refuses them itself */
+	spin_lock(&sc->lock);
+	n = (sc->net_txq_head + NET_TXQ - 1 - sc->net_txq_tail) % NET_TXQ;
+	spin_unlock(&sc->lock);
+	return n;
+}
+
 /*
- * Queue one Ethernet frame (14-byte header included) for the host.
- * frame == NULL only reports whether there is room (ENOBUFS if not).
+ * Queue one Ethernet frame (header included, at most ETHER_MAX_LEN) for the
+ * host.  Returns 0 and keeps the mbuf, or an error and leaves it alone.
  */
 int
-ecm_output(const void *frame, size_t len)
+ecm_output(struct mbuf *m)
 {
 	struct dwc3 *sc = sc0;
 	int err = 0;
 
-	if (sc == NULL || len > sizeof(sc->net_txq[0].data))
+	if (sc == NULL)
 		return EINVAL;
 	spin_lock(&sc->lock);
 	unsigned n = (sc->net_txq_tail + 1) % NET_TXQ;
@@ -1359,11 +1380,8 @@ ecm_output(const void *frame, size_t len)
 		err = ENETDOWN;
 	else if (n == sc->net_txq_head)
 		err = ENOBUFS;
-	else if (frame == NULL)
-		;
 	else {
-		sc->net_txq[sc->net_txq_tail].len = (uint16_t)len;
-		memcpy(sc->net_txq[sc->net_txq_tail].data, frame, len);
+		sc->net_txq[sc->net_txq_tail] = m;
 		sc->net_txq_tail = n;
 		p_txframes++;
 		unsigned h = (n + NET_TXQ - sc->net_txq_head) % NET_TXQ;
