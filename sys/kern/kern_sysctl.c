@@ -228,6 +228,23 @@ do_sysctl(SYSARGS)
 			free(wi, M_TEMP, sizeof(*wi));
 			break;
 		}
+		if (mib[1] == KERN_INTRLOAD) {
+			struct intrload il;
+			size_t done = 0;
+
+			for (int n = 0; err == 0 && intr_load(n, &il); n++) {
+				if (uold != NULL) {
+					if (done + sizeof(il) > oldlen)
+						err = ENOMEM;
+					else
+						err = copyout(&il, (char *)uold +
+						    done, sizeof(il));
+				}
+				done += sizeof(il);
+			}
+			oldlen = done;
+			break;
+		}
 		if (mib[1] == KERN_KPREEMPT) {
 			struct kpreemptinfo kp = { .kp_mode = kpreempt_mode };
 			int v;

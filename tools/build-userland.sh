@@ -266,6 +266,10 @@ extra_smpstress() {
 extra_schedtest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/schedtest tests/sched/schedtest.c
 }
+# time spent in interrupt handlers
+extra_intrload() {
+	tools/xcc -O2 -Wall -o $R/usr/bin/intrload tests/irq/intrload.c
+}
 # wakeups while every CPU is inside the kernel (kernel preemption)
 extra_preempttest() {
 	tools/xcc -O2 -Wall -o $R/usr/bin/preempttest tests/sched/preempttest.c

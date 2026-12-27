@@ -17,6 +17,10 @@ void	intr_disable_irq(int irq);
 void	intr_send_ipi(int cpu, int ipi);
 int	intr_count(int, char *, size_t, uint64_t *, int *);
 void	intr_dispatch(struct trapframe *);
+struct cpu_info;
+struct intrload;
+int	intr_tick(struct cpu_info *);
+int	intr_load(int, struct intrload *);
 int	fdt_intr_decode(int node, int idx, int *type);	/* -> GIC INTID */
 
 #define IPI_NOP		0

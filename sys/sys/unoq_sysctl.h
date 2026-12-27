@@ -15,6 +15,16 @@
 /*	KERN_WAITSTAT		1006	   struct waitinfo (sys/waitstat.h) */
 #define KERN_KPREEMPT		1007	/* struct kpreemptinfo; write 0-2: the mode */
 
+#define KERN_INTRLOAD		1008	/* struct intrload per device interrupt */
+
+struct intrload {
+	char		il_name[16];
+	int32_t		il_irq;
+	int32_t		il_pad;
+	uint64_t	il_count;
+	uint64_t	il_ns;		/* spent in its handler */
+};
+
 /* threads stopped inside the kernel, on the way out of an interrupt */
 struct kpreemptinfo {
 	uint64_t	kp_mode;	/* 0 off, 1 on, 2 at every interrupt */

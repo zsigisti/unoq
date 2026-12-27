@@ -33,6 +33,8 @@ struct cpu_info {
 	uint64_t	ci_nintr;	/* interrupts from devices */
 	uint64_t	ci_nswtch;	/* switches to another thread */
 	uint64_t	ci_nsyscall;
+	uint64_t	ci_intrtime;	/* in interrupts, counter ticks */
+	uint64_t	ci_intrticked;	/* of it, in ci_cp_time already */
 	uint64_t	ci_nkpreempt;	/* threads stopped inside the kernel */
 	uint64_t	ci_nkmoved;	/* and gone on here from another CPU */
 	int		ci_giveup;	/* kpreempt_mode stress: not the same again */

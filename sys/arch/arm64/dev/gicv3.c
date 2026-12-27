@@ -5,6 +5,7 @@
  */
 #include <sys/systm.h>
 #include <sys/malloc.h>
+#include <sys/unoq_sysctl.h>
 #include <machine/intr.h>
 #include <machine/cpufunc.h>
 #include <machine/pmap.h>
@@ -46,6 +47,7 @@ struct ih {
 	void		*arg;
 	const char	*name;
 	uint64_t	count;
+	uint64_t	time;		/* in fn, counter ticks */
 };
 
 static vaddr_t	gicd;
@@ -249,6 +251,8 @@ intr_dispatch(struct trapframe *tf)
 {
 	struct cpu_info *ci = curcpu();
 
+	uint64_t t0, t = READ_SPECIALREG(cntvct_el0), start = t;
+
 	ci->ci_idepth++;
 	for (;;) {
 		uint64_t iar;
@@ -263,6 +267,10 @@ intr_dispatch(struct trapframe *tf)
 				ci->ci_nintr++;
 			ihs[irq].count++;
 			ihs[irq].fn(ihs[irq].arg, tf);
+			t0 = t;
+			t = READ_SPECIALREG(cntvct_el0);
+			if (irq >= 32)
+				ihs[irq].time += t - t0;
 		} else if (irq >= 16) {
 			printf("gic: stray interrupt %d\n", irq);
 			intr_disable_irq(irq);
@@ -273,6 +281,43 @@ intr_dispatch(struct trapframe *tf)
 		__asm volatile("msr S3_0_C12_C12_1, %0; isb" :: "r"(iar)); /* EOIR1 */
 	}
 	ci->ci_idepth--;
+	ci->ci_intrtime += READ_SPECIALREG(cntvct_el0) - start;
+}
+
+/*
+ * The clock can't interrupt a handler, so no tick ever finds one running.
+ * Instead a tick counts as interrupt time whenever another tick's worth of
+ * it has come together.
+ */
+int
+intr_tick(struct cpu_info *ci)
+{
+	uint64_t tick = READ_SPECIALREG(cntfrq_el0) / hz;
+
+	if (ci->ci_intrtime - ci->ci_intrticked < tick)
+		return 0;
+	ci->ci_intrticked += tick;
+	return 1;
+}
+
+/* kern.1008: the n-th device interrupt; 0 if there is none */
+int
+intr_load(int n, struct intrload *il)
+{
+	uint64_t f = READ_SPECIALREG(cntfrq_el0);
+
+	for (int i = 32; i < MAXIRQ; i++)
+		if (ihs[i].fn != NULL && n-- == 0) {
+			memset(il, 0, sizeof(*il));
+			strlcpy(il->il_name, ihs[i].name ? ihs[i].name : "?",
+			    sizeof(il->il_name));
+			il->il_irq = i;
+			il->il_count = ihs[i].count;
+			il->il_ns = ihs[i].time / f * 1000000000 +
+			    ihs[i].time % f * 1000000000 / f;
+			return 1;
+		}
+	return 0;
 }
 
 /* Handlers run with interrupts off, so a thread is never in one. */

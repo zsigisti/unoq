@@ -10,6 +10,7 @@
 #include <sys/lock.h>
 #include <sys/rwlock.h>
 #include <machine/cpu.h>
+#include <machine/intr.h>
 #include <machine/frame.h>
 #include <machine/cpufunc.h>
 #include <uvm/uvm_extern.h>
@@ -307,17 +308,17 @@ hardclock(struct trapframe *tf)
 	int cp;
 
 	/* kern.cpustats: user, nice, sys, spin, intr, idle (OpenBSD order) */
-	if (p == NULL || p == ci->ci_idleproc)
+	if (intr_tick(ci))
+		cp = 4;
+	else if (p == NULL || p == ci->ci_idleproc)
 		cp = 5;
 	else if (TRAPF_USERMODE(tf))
 		cp = p->p_p->ps_nice > NZERO ? 1 : 0;
-	else if (ci->ci_idepth > 1)
-		cp = 4;		/* the tick interrupted another handler */
 	else
 		cp = 2;
 	ci->ci_cp_time[cp]++;
 
-	if (p && !(p->p_flag & P_SYSTEM)) {
+	if (p && !(p->p_flag & P_SYSTEM) && cp != 4) {
 		/* the process total is shared by threads on other CPUs */
 		if (TRAPF_USERMODE(tf)) {
 			p->p_uticks++;
