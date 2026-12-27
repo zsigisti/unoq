@@ -824,6 +824,9 @@ unp_detach(struct unpcb *unp)
 		SLIST_REMOVE(&unp->unp_refs, unp2, unpcb, unp_nextref);
 		so2->so_error = ECONNRESET;
 		so2->so_state &= ~SS_ISCONNECTED;
+		/* unoq: whoever waits on it has to hear of the error */
+		sorwakeup(so2);
+		sowwakeup(so2);
 
 		sounlock(so2);
 	}

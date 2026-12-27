@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <netinet/in.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -152,12 +153,15 @@ closetest(const char *what, int (*mk)(int *))
 		if (d > worst) worst = d;
 		slow += d > SLOW;
 		close(fd[0]);
+		if (slow > 1)
+			break;		/* up to 5 s each: that will do */
 	}
 	result(what, worst, slow);
 }
 
 static int mkpipe(int *f) { return pipe(f); }
 static int mkunix(int *f) { return socketpair(AF_UNIX, SOCK_STREAM, 0, f); }
+static int mkdgram(int *f) { return socketpair(AF_UNIX, SOCK_DGRAM, 0, f); }
 
 static int
 mktcp(int *f)
@@ -216,6 +220,35 @@ crowd(void)
 	result("8 pollers, one event", worst, slow);
 }
 
+/* a recv() that is waiting when the other end closes: ECONNRESET, at once */
+static void
+dgramrecv(void)
+{
+	struct timeval tv = { 2, 0 };
+	double worst = 0;
+	int slow = 0, fd[2];
+	char c;
+
+	for (int i = 0; i < ROUNDS; i++) {
+		pthread_t t;
+
+		mkdgram(fd);
+		setsockopt(fd[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		struct job j = { fd[1], 0, 0, 0 };
+		pthread_create(&t, NULL, later, &j);
+		ssize_t r = recv(fd[0], &c, 1, 0);
+		double d = now();
+		pthread_join(t, NULL);
+		d = r == -1 && errno == ECONNRESET ? d - j.at : 1e9;
+		if (d > worst) worst = d;
+		slow += d > SLOW;
+		close(fd[0]);
+		if (slow > 1)
+			break;
+	}
+	result("unix datagram closed, recv", worst, slow);
+}
+
 int
 main(void)
 {
@@ -224,6 +257,7 @@ main(void)
 
 	mkpipe(f); pairtest("pipe", f[0], f[1], 1);
 	mkunix(f); pairtest("unix socket", f[0], f[1], 1);
+	mkdgram(f); pairtest("unix datagram", f[0], f[1], 0);
 	if (mktcp(f) == 0)
 		pairtest("tcp", f[0], f[1], 1);
 	else
@@ -242,6 +276,8 @@ main(void)
 	}
 	closetest("pipe closed", mkpipe);
 	closetest("unix socket closed", mkunix);
+	closetest("unix datagram closed", mkdgram);
+	dgramrecv();
 	closetest("tcp closed", mktcp);
 	crowd();
 

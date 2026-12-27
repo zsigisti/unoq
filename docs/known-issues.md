@@ -281,6 +281,10 @@ first within each section.
   sb_notify() is true, which needs SB_WAIT or a kqueue knote; kqueue was
   not ported yet), so every full send buffer cost poll's 100 ms re-scan nap.
   soo_poll now sets SB_WAIT on a buffer it found not ready.
+- Fixed 2026-12-27: when one end of a Unix datagram pair closed, the other end
+  got its error (ECONNRESET), but nobody woke it. `poll` noticed only with its
+  next look, and a `recv` that was already waiting never came back. `ntpd` ran
+  into it at every start. Test: `polltest`.
 
 - tests/net/qemu-dhcp-test.sh passed 13/18 once out of four runs on
   2026-11-19 (which checks failed was not captured); probably a timing
