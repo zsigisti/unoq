@@ -2,6 +2,9 @@
 #include <sys/systm.h>
 #include <sys/rwlock.h>
 #include <sys/proc.h>
+#include <sys/queue.h>
+#include <sys/time.h>
+#include <sys/sensors.h>
 #include <sys/pledge.h>
 #include <sys/msgbuf.h>
 #include <sys/malloc.h>
@@ -509,8 +512,24 @@ do_sysctl(SYSARGS)
 			break;
 		}
 		case HW_SENSORS:
-			/* none; btop counts up until it hears this */
-			err = ENOENT;
+			/* ENOENT past the last one: btop counts up to it */
+			if (namelen == 3) {
+				struct sensordev sd;
+
+				err = sensors_sysctl_dev(mib[2], &sd);
+				if (err == 0)
+					err = out_data(uold, &oldlen, &sd,
+					    sizeof(sd));
+			} else if (namelen == 5) {
+				struct sensor sn;
+
+				err = sensors_sysctl(mib[2], mib[3], mib[4],
+				    &sn);
+				if (err == 0)
+					err = out_data(uold, &oldlen, &sn,
+					    sizeof(sn));
+			} else
+				err = ENOTDIR;
 			break;
 		case HW_DISKSTATS: {
 			struct diskstats *ds = malloc(MAXDISKS * sizeof(*ds),

@@ -18,6 +18,7 @@
 #include <sys/mman.h>
 #include <sys/sched.h>
 #include <sys/stat.h>
+#include <sys/sensors.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <uvm/uvmexp.h>
@@ -185,6 +186,20 @@ numbers(void)
 		len = sizeof(sd);
 		CHECK("hw.sensors ends", sysctl(sm, 3, sd, &len, NULL, 0) ==
 		    -1 && errno == ENOENT, "errno %d", errno);
+		/* the board's temperatures; QEMU has none */
+		int tm[5] = { CTL_HW, HW_SENSORS, 0, SENSOR_TEMP, 0 };
+		struct sensor sn;
+		int bad = 0;
+
+		for (;; tm[4]++) {
+			len = sizeof(sn);
+			if (sysctl(tm, 5, &sn, &len, NULL, 0) == -1)
+				break;
+			if (sn.value < 253150000 || sn.value > 398150000)
+				bad++;
+		}
+		CHECK("hw.sensors temperatures", errno == ENOENT && bad == 0,
+		    "%d of %d out of -20..125 C, errno %d", bad, tm[4], errno);
 	}
 	v = 0;
 	CHECK("kern.nprocs", get(CTL_KERN, KERN_NPROCS, &v, sizeof(v)) == 0 &&

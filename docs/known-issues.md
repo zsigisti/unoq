@@ -333,7 +333,8 @@ first within each section.
   the allocator has), and filling /tmp left malloc(9) nothing. Now files go
   to 64 GB, and a tmpfs is full (ENOSPC, and df says so) while 1/16 of
   memory is still free. Test: `tmpfstest`.
-- No `hw.sensors`: btop and others show no temperature.
+- `hw.sensors` has the chip's ten temperatures since 2026-12-27 (`sysctl hw.sensors`). Four busy
+  cores bring it from 40 to 48 C in 30 s. Nothing reacts to a hot chip yet.
 
 - Static Linux binaries linked with Debian's glibc crash at start in the Linux
   translation layer (null pointer). set_robust_list and rseq are not

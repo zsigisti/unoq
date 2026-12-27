@@ -63,7 +63,7 @@ What to know before quoting this:
 |---|---|---|
 | 4 × Cortex-A53 | all four | all four |
 | CPU clock scaling, deep idle, suspend | no: `wfi` when idle, nothing else | drivers are in; no clock scaling was active in our benchmark boot |
-| Temperature sensors | no | yes (`tsens`) |
+| Temperature sensors | yes, `sysctl hw.sensors` | yes (`tsens`) |
 | eMMC | HS400, command queue for reads | yes |
 | USB as a device | console and Ethernet (NCM), at the same time | yes, any gadget |
 | USB as a host (keyboard, stick, hub) | **no** | yes |

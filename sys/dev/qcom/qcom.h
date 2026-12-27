@@ -28,6 +28,7 @@ int64_t	qcscm_pil(int cmd, int arginfo, uint64_t a0, uint64_t a1, uint64_t a2,
 	    uint64_t res[3]);
 int64_t	qcscm_assign_mem(paddr_t pa, size_t len, const uint32_t *from,
 	    int nfrom, const uint32_t *to, int nto);
+int	qctsens_cpu_temp(void);	/* hottest, 0.1 C; -1 none */
 extern int	qci2c_ready;
 void	anxsweep_start(void);
 #endif
