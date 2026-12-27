@@ -1,7 +1,9 @@
 # Publishes what build.yml made from a push to main: one release per commit,
-# named like the artifact (unoq-base-<commit>), no version numbers.
+# no version numbers.  GitHub sorts the releases of one day by their name, so
+# that starts with the commit's time (UTC): unoq-20261227-190358-8db63d7.
 #
-# A build from before this file existed:  gh workflow run release.yml -f run=ID
+# By hand, for a build from before this file existed, or to give a release the
+# text and files it would get today:  gh workflow run release.yml -f run=ID
 name: release
 
 on:
@@ -42,42 +44,58 @@ jobs:
               .path == ".github/workflows/build.yml" and .event == "push" and
               .head_branch == "main" and .conclusion == "success") | .head_sha')
           [ -n "$sha" ] || { echo "::error::run $RUN is not a green build of main"; exit 1; }
-          name=unoq-base-$sha
+          name=unoq-$(gh api "repos/$GH_REPO/commits/$sha" -q '
+              .commit.committer.date | gsub("[-:Z]"; "") | sub("T"; "-")')-$(echo "$sha" | cut -c1-7)
           if gh release view "$name" >/dev/null 2>&1; then
-            echo "$name is already released"; exit 0
+            there=yes
+            [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || {
+              echo "$name is already released"; exit 0; }
+            # what is out stays what it was, whatever has been built since
+            gh release download "$name" -p "$name.zip"
+          else
+            there=
+            id=$(gh api "repos/$GH_REPO/actions/runs/$RUN/artifacts" \
+                -q ".artifacts[] | select(.name == \"unoq-base-$sha\" and (.expired | not)) | .id")
+            [ -n "$id" ] || { echo "::error::run $RUN has no artifact unoq-base-$sha (any more)"; exit 1; }
+            gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > "$name.zip"
           fi
-
-          id=$(gh api "repos/$GH_REPO/actions/runs/$RUN/artifacts" \
-              -q ".artifacts[] | select(.name == \"$name\" and (.expired | not)) | .id")
-          [ -n "$id" ] || { echo "::error::run $RUN has no artifact $name (any more)"; exit 1; }
-          gh api "repos/$GH_REPO/actions/artifacts/$id/zip" > "$name.zip"
-          unzip -t "$name.zip"
+          unzip -d files "$name.zip"
 
           {
-            gh api "repos/$GH_REPO/commits/$sha" -q '.commit.message | split("\n")[0]'
+            gh api "repos/$GH_REPO/commits/$sha" -q '.commit.message | split("\n")[0] | "### " + .'
             echo
+            # as it was written, and no @name in it calls anybody
+            gh api "repos/$GH_REPO/commits/$sha" -q '.commit.message | split("\n")[1:] | join("\n") |
+                sub("^\\s+"; "") | select(. != "") | "~~~~text\n" + . + "\n~~~~\n"'
             echo "Built by GitHub Actions from $sha. Not tested on a board."
-            echo
-            echo "- \`efiboot.efi\`: the kernel and its loader, with a ramdisk"
-            echo "- \`base.tgz\`: the programs, for the root file system"
-            echo "- \`buildid.c\`: the name \`uname -v\` prints"
+            echo "\`uname -v\` prints \`$(sed -n 's/.*"\(.*\)".*/\1/p' files/buildid.c)\`."
             echo
             if gh api "repos/$GH_REPO/contents/contrib/firmware?ref=$sha" >/dev/null 2>&1; then
-              echo "Qualcomm's Wi-Fi and Bluetooth firmware is in both, unchanged and under its own"
+              echo "Qualcomm's Wi-Fi and Bluetooth firmware is included, unchanged and under its own"
               echo "license: https://github.com/$GH_REPO/blob/$sha/contrib/firmware/LICENSE.qcom"
             else
-              echo "Qualcomm's Wi-Fi and Bluetooth firmware is not in it."
+              echo "Qualcomm's Wi-Fi and Bluetooth firmware is not included."
             fi
             echo
             echo "AI-generated hobby project: expect bugs."
           } > notes.md
 
+          # file#what the list of assets says
+          set -- "files/efiboot.efi#efiboot.efi: the kernel and its loader, with a ramdisk" \
+              "files/base.tgz#base.tgz: the programs, for the root file system" \
+              "files/buildid.c#buildid.c: the name uname -v prints"
+          if [ -n "$there" ]; then
+            gh release upload "$name" "$@" --clobber
+            gh release edit "$name" --notes-file notes.md
+            exit 0
+          fi
+
           latest=false
           [ "$(gh api "repos/$GH_REPO/commits/main" -q .sha)" != "$sha" ] || latest=true
           # The token may not name a commit whose workflow files differ from
           # those of main (HTTP 403).  For such an old one, push the tag first:
-          #   git push origin SHA:refs/tags/unoq-base-SHA
+          #   git push origin SHA:refs/tags/NAME
           target="--target $sha"
           ! gh api "repos/$GH_REPO/git/ref/tags/$name" >/dev/null 2>&1 || target=
-          gh release create "$name" "$name.zip" $target --title "$name" \
-              --notes-file notes.md --latest=$latest
+          gh release create "$name" "$@" "$name.zip#$name.zip: all three" $target \
+              --title "$name" --notes-file notes.md --latest=$latest
