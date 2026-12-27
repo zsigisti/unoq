@@ -189,6 +189,7 @@ The images are made by `tools/media/terminal.py` (QEMU recordings) and `tools/me
 | [profiles.md](docs/profiles.md) | the base and infer images |
 | [netport.md](docs/netport.md) | how OpenBSD's network stack was ported |
 | [giant-lock.md](docs/giant-lock.md), [nogiant.md](docs/nogiant.md) | locking, and taking the giant lock out |
+| [review-2026-12-27.md](docs/review-2026-12-27.md) | three outside reviews, checked, and the plan that came out of them |
 | [leak-audit.md](docs/leak-audit.md), [review-2026-12-20.md](docs/review-2026-12-20.md) | audits of the kernel |
 
 ## License

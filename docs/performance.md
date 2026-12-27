@@ -488,7 +488,7 @@ What these changes are:
 
 ## Still to do
 
-- `poll`, `select` and `kevent` timeouts end on the 1 ms tick; only `nanosleep` has exact deadlines.
+- `kevent` timeouts end on the 1 ms tick; `nanosleep`, `poll` and `select` have exact deadlines.
 - nice 10 gets a larger share than Linux gives it (17 % against 10 %, 2026-12-20), because
   nice plus the burst penalty is clamped at 19.
 - Writes do not go through the eMMC's command queue, only reads do.

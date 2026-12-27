@@ -49,6 +49,8 @@ What to know before quoting this:
 - **Linux's settings are Arduino's, not tuned.** The 2 ms sleep is the clearest case: Linux wakes
   59 us late and unoq 2.6 us, but Linux lets ordinary threads sleep up to 50 us longer on purpose, to
   save power. A program can turn that off (`PR_SET_TIMERSLACK`); we did not measure it that way.
+- **Both ran at 1.61 GHz;** the processor is rated for 2.0. Linux's clock driver did not come up in the
+  benchmark boot, so an installed Arduino Linux may compute faster than the one measured here.
 - **There is a newer Arduino kernel.** The image of 2026-11-09 has 7.2.11. These numbers are
   for 7.0.
 - **The measured unoq is `56c9363`,** five commits before the one above. Those fix a lost
@@ -88,7 +90,7 @@ Wi-Fi, Bluetooth and the modem processor need Qualcomm's firmware on both system
 | Kernel code can be interrupted by another thread | no, a thread runs until it sleeps or returns | yes (`PREEMPT`) |
 | Scheduler | EEVDF with BORE, 1000 Hz | EEVDF, 250 Hz |
 | `nice 10` next to `nice 0` | gets 17 % | gets 10 %, as intended |
-| Exact timeouts | `nanosleep` only; `poll`, `select` and `kevent` end on the 1 ms tick | all of them |
+| Exact timeouts | `nanosleep`, `poll` and `select`; `kevent` ends on the 1 ms tick | all of them |
 | Large pages | 2 MiB, for big anonymous memory | 2 MiB (`THP`, set to `always`) |
 | Swap | to a file or partition | the same, plus compressed RAM (`zram`, `zswap`) |
 | Waiting for many things | `kqueue`, `poll` | `epoll`, `poll`, `io_uring` |
