@@ -172,6 +172,13 @@ geni_putc(void *arg, int c)
 	spin_unlock(&geni_lock);
 }
 
+int
+qcgeni_tick_busy(void)
+{
+	return geni_va != 0 && !geni_dead && tx_ticking && !cons_polled &&
+	    (txq_head != txq_tail || tx_active);
+}
+
 /* clock tick, cpu0: keep the engine busy while there is output */
 void
 qcgeni_tick(void)

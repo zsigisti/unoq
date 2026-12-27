@@ -1654,18 +1654,29 @@ perf_dump(struct dwc3 *sc)
 		msgbuf_putc(*c);
 }
 
+/* Is there output that only a tick will send?  (Else its end interrupts.) */
+int
+dwc3_tick_busy(void)
+{
+	struct dwc3 *sc = sc0;
+
+	return sc && sc->configured && !sc->tx_busy &&
+	    sc->txq_head != sc->txq_tail;
+}
+
 void
 dwc3_tick(void)
 {
+	extern int tick_second;
 	struct dwc3 *sc = sc0;
 	static int ringdebug = -1;
 
-	if (sc && ticks % hz == 0)
+	if (sc && tick_second)
 		perf_dump(sc);
 
 	if (ringdebug < 0)
 		ringdebug = cmdline_get("ringdebug") != NULL;
-	if (sc && ringdebug && ticks % hz == 0 && spin_trylock(&sc->lock)) {
+	if (sc && ringdebug && tick_second && spin_trylock(&sc->lock)) {
 		ring_dump(sc);
 		spin_unlock(&sc->lock);
 	}

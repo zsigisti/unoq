@@ -168,6 +168,13 @@ timeout_running_fn(void)
 }
 
 /* hardclock, CPU 0, interrupt context */
+/* The tick softclock is needed at. */
+uint64_t
+timeout_next(void)
+{
+	return softclock_proc != NULL ? tmo_next : UINT64_MAX;
+}
+
 void
 timeout_hardclock_update(void)
 {

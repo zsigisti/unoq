@@ -321,6 +321,10 @@ first within each section.
 - top(1)'s memory line has no active/inactive split (there are no page
   queues): every used page counts as active. CPU states come from the
   clock tick (kern.cpustats); spin time is never counted.
+- An idle CPU has no clock tick since 2026-12-27. CPU 0 keeps the time, and
+  while all four are idle it sleeps until the next timeout, for a second at
+  most. The boot option `idletick` brings the old 1000 ticks a second back, to
+  compare or to rule this out when something about time looks wrong.
 - No giant lock since nogiant step 9: every subsystem has its own locks
   (docs/nogiant.md has the lock map). Board-only drivers (qcuart, gpio,
   SPMI RTC, qcgcc, qcrpm) were checked by reading, not tested on SMP

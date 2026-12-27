@@ -26,6 +26,7 @@ struct cpu_info {
 	uint64_t	ci_nswitch;	/* mi_switch() calls (stall watchdog) */
 	uint64_t	ci_stall_seen;	/* ci_nswitch at the last tick */
 	uint32_t	ci_stall_ticks;	/* ticks in the kernel since then */
+	volatile int	ci_idle;	/* waiting for an interrupt (agtimer.c) */
 	/* counted by this CPU only (kern.intrcnt, vm.uvmexp: vmstat) */
 	uint64_t	ci_nclock;	/* timer interrupts */
 	uint64_t	ci_nipi;	/* interrupts from other CPUs */
@@ -52,5 +53,6 @@ curcpu(void)
 void	ipi_handler(int, struct trapframe *);
 void	cpu_boot_secondaries(void);
 void	cpu_idle(void);
+void	cpu_times(int, uint64_t [6]);
 uint64_t cpu_hwcap(void);
 #endif

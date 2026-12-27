@@ -59,6 +59,8 @@
 #define FSCALE		(1 << FSHIFT)
 
 int	agtimer_poll(void);
+void	agtimer_idle_enter(void);
+void	agtimer_idle_exit(void);
 void	led_rgb(int, int, int);
 
 struct spinlock		sched_lock;
@@ -553,6 +555,13 @@ sched_userret(struct proc *p)
  * microseconds: a poll() per idle daemon, a load of 8 on an idle board.
  */
 static volatile uint32_t load_sum, load_ticks;
+
+/* Ticks that CPU 0 skipped: every CPU was idle, so they count as no load. */
+void
+sched_loadskip(uint64_t n)
+{
+	__atomic_fetch_add(&load_ticks, (uint32_t)n, __ATOMIC_RELAXED);
+}
 
 void
 sched_loadtick(void)
@@ -1126,6 +1135,26 @@ sched_kick(struct proc *p)
 		intr_send_ipi(p->p_cpu, IPI_RESCHED);
 }
 
+/*
+ * The next tick that CPU 0 has to take, with every CPU idle: the earliest
+ * sleep or timeout that ends then, or hardclock's own work.
+ */
+uint64_t
+sched_next_tick(void)
+{
+	uint64_t hardclock_next(void), next = hardclock_next();
+	struct proc *q;
+
+	spin_lock(&sched_lock);
+	TAILQ_FOREACH(q, &tmoq, p_tmoq)
+		if (q->p_sleepend != 0 && q->p_sleepend < next)
+			next = q->p_sleepend;
+	if (nrunq)
+		next = 0;
+	spin_unlock(&sched_lock);
+	return next;
+}
+
 void
 sched_idle(void)
 {
@@ -1153,8 +1182,11 @@ sched_idle(void)
 		}
 		/* masked, so that an IPI from now on ends the wfi */
 		intr_disable();
-		if (!ci->ci_want_resched)
+		if (!ci->ci_want_resched) {
+			agtimer_idle_enter();
 			wfi();
+			agtimer_idle_exit();
+		}
 		ci->ci_want_resched = 0;
 	}
 }

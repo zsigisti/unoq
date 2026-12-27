@@ -312,21 +312,24 @@ do_sysctl(SYSARGS)
 		case KERN_CPTIME: {	/* long[6], summed over CPUs */
 			long t[6] = { 0 };
 
-			for (int i = 0; i < ncpus; i++)
+			for (int i = 0; i < ncpus; i++) {
+				uint64_t c[6];
+
+				cpu_times(i, c);
 				for (int j = 0; j < 6; j++)
-					t[j] += cpu_info[i].ci_cp_time[j];
+					t[j] += c[j];
+			}
 			err = out_data(uold, &oldlen, t, sizeof(t));
 			break;
 		}
 		case KERN_CPTIME2: {	/* long[6] of one CPU */
-			long t[6];
+			uint64_t t[6];
 
 			if (namelen != 3 || mib[2] < 0 || mib[2] >= ncpus) {
 				err = ENOENT;
 				break;
 			}
-			for (int j = 0; j < 6; j++)
-				t[j] = cpu_info[mib[2]].ci_cp_time[j];
+			cpu_times(mib[2], t);
 			err = out_data(uold, &oldlen, t, sizeof(t));
 			break;
 		}
@@ -383,8 +386,7 @@ do_sysctl(SYSARGS)
 				err = ENOENT;
 				break;
 			}
-			memcpy(cs.cs_time, cpu_info[mib[2]].ci_cp_time,
-			    sizeof(cs.cs_time));
+			cpu_times(mib[2], cs.cs_time);
 			cs.cs_flags = 1;	/* CPUSTATS_ONLINE */
 			err = out_data(uold, &oldlen, &cs, sizeof(cs));
 			break;

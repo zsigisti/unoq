@@ -17,6 +17,8 @@ int		cnt_shift;
 static int	timer_irq = 27;
 
 void	hardclock(struct trapframe *);
+uint64_t sched_next_tick(void);
+void	sched_loadskip(uint64_t);
 
 uint64_t
 nsecuptime(void)
@@ -42,6 +44,7 @@ delay(unsigned usec)
  */
 static uint64_t	next_tick[MAXCPUS];	/* counter value of the next tick */
 static uint64_t	hr_next[MAXCPUS];	/* counter value, 0 none */
+unsigned	agtimer_virt_irqs, agtimer_phys_irqs, agtimer_soft_ticks;
 
 static uint64_t
 ns_to_cnt(uint64_t ns)
@@ -86,8 +89,169 @@ agtimer_hr_arm(uint64_t deadline_ns)
 	}
 }
 
+/*
+ * Idle CPUs take no ticks.  `ticks' and everything that waits for a tick
+ * (timeout(9), tsleep, the watchdog) are CPU 0's work, so:
+ *
+ *  - Any other CPU stops its tick while it is idle, and only counts, when
+ *    it wakes, the ticks it has slept through.
+ *  - CPU 0 skips ticks only while all the others are idle, up to the next
+ *    one with something to do (sched_next_tick; a second at most).
+ *  - A CPU that leaves idle meanwhile brings `ticks' up to date before it
+ *    does anything else, and wakes CPU 0, which then ticks again.
+ *
+ * ci_idle and tick_off are each written before the other is read, so when
+ * a CPU wakes just as CPU 0 goes to sleep, one of them notices.
+ */
+static volatile int	tick_off;	/* CPU 0 is skipping ticks */
+static int		cpu_off[MAXCPUS];	/* this CPU's tick is stopped */
+static struct spinlock	tick_lock;	/* ticks, next_tick[0] while tick_off */
+static uint32_t		idle_seq[MAXCPUS];	/* odd: cpu is counting */
+
+/* Ticks CPU c has slept through; the next one is in the future again. */
+static uint64_t
+slept(int c, uint64_t now)
+{
+	uint64_t n;
+
+	if (now < next_tick[c])
+		return 0;
+	n = (now - next_tick[c]) / interval + 1;
+	next_tick[c] += n * interval;
+	return n;
+}
+
+static void
+count_idle(struct cpu_info *ci, uint64_t n)
+{
+	ci->ci_ticks += n;
+	ci->ci_idle_ticks += n;
+	ci->ci_cp_time[5] += n;		/* CP_IDLE */
+}
+
+/*
+ * Bring `ticks' up to date while CPU 0 skips.  The last tick is left due,
+ * for CPU 0 to take as an ordinary one, with all that hardclock does.
+ */
+static void
+tick_catchup(uint64_t now)
+{
+	uint64_t n = slept(0, now);
+
+	if (n == 0)
+		return;
+	next_tick[0] -= interval;
+	ticks += n - 1;
+	count_idle(&cpu_info[0], n - 1);
+	sched_loadskip(n - 1);
+}
+
+/* About to wait for an interrupt; interrupts are off. */
+void
+agtimer_idle_enter(void)
+{
+	static int keep = -1;
+	int c = cpu_number();
+	uint64_t cval = 0, until;
+
+	if (keep < 0)
+		keep = cmdline_get("idletick") != NULL;
+	if (keep || agtimer_virt_irqs == 0 || interval == 0)
+		return;
+	__atomic_store_n(&curcpu()->ci_idle, 1, __ATOMIC_SEQ_CST);
+	if (c == 0) {
+		__atomic_store_n(&tick_off, 1, __ATOMIC_SEQ_CST);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		until = 1;
+		for (int i = 1; i < ncpus; i++)
+			if ((cpu_info[i].ci_flags & CPUF_RUNNING) &&
+			    !__atomic_load_n(&cpu_info[i].ci_idle,
+			    __ATOMIC_SEQ_CST))
+				until = 0;
+		/* only now: what they set up before going idle counts */
+		if (until)
+			until = sched_next_tick();
+		spin_lock(&tick_lock);
+		if (until <= ticks + 1) {
+			tick_catchup(READ_SPECIALREG(cntvct_el0));
+			__atomic_store_n(&tick_off, 0, __ATOMIC_SEQ_CST);
+			spin_unlock(&tick_lock);
+			return;
+		}
+		cval = next_tick[0] + (until - ticks - 1) * interval;
+		spin_unlock(&tick_lock);
+	}
+	cpu_off[c] = 1;
+	if (hr_next[c] != 0 && (cval == 0 || hr_next[c] < cval))
+		cval = hr_next[c];
+	if (cval != 0)
+		WRITE_SPECIALREG(cntv_cval_el0, cval);
+	WRITE_SPECIALREG(cntv_ctl_el0, cval != 0);
+	isb();
+}
+
+/* Woken, interrupts still off: nothing has run on this CPU yet. */
+void
+agtimer_idle_exit(void)
+{
+	int c = cpu_number();
+	uint64_t now;
+
+	__atomic_store_n(&curcpu()->ci_idle, 0, __ATOMIC_SEQ_CST);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (c != 0 && __atomic_load_n(&tick_off, __ATOMIC_SEQ_CST)) {
+		spin_lock(&tick_lock);
+		if (tick_off) {
+			tick_catchup(READ_SPECIALREG(cntvct_el0));
+			intr_send_ipi(0, IPI_RESCHED);
+		}
+		spin_unlock(&tick_lock);
+	}
+	if (!cpu_off[c])
+		return;
+	now = READ_SPECIALREG(cntvct_el0);
+	if (c == 0) {
+		cpu_off[c] = 0;
+		spin_lock(&tick_lock);
+		tick_catchup(now);
+		__atomic_store_n(&tick_off, 0, __ATOMIC_SEQ_CST);
+		spin_unlock(&tick_lock);
+	} else {
+		__atomic_fetch_add(&idle_seq[c], 1, __ATOMIC_ACQ_REL);
+		cpu_off[c] = 0;
+		count_idle(curcpu(), slept(c, now));
+		__atomic_fetch_add(&idle_seq[c], 1, __ATOMIC_RELEASE);
+	}
+	program(c);
+}
+
+/*
+ * CPU c's time by state (kern.cp_time order), with the ticks it is
+ * sleeping through right now.  CPU 0 owes none: whoever asks has made it
+ * catch up (agtimer_idle_exit), or is CPU 0.
+ */
+void
+cpu_times(int c, uint64_t t[6])
+{
+	struct cpu_info *ci = &cpu_info[c];
+	uint32_t seq;
+	uint64_t now, next;
+
+	do {
+		while ((seq = __atomic_load_n(&idle_seq[c],
+		    __ATOMIC_ACQUIRE)) & 1)
+			;
+		for (int j = 0; j < 6; j++)
+			t[j] = ci->ci_cp_time[j];
+		next = next_tick[c];
+		now = READ_SPECIALREG(cntvct_el0);
+		if (c != 0 && cpu_off[c] && now >= next)
+			t[5] += (now - next) / interval + 1;
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+	} while (seq != __atomic_load_n(&idle_seq[c], __ATOMIC_RELAXED));
+}
+
 static int	phys_irq = -1;
-unsigned	agtimer_virt_irqs, agtimer_phys_irqs, agtimer_soft_ticks;
 static uint64_t	last_tick_cnt;
 
 static int

@@ -273,6 +273,31 @@ kt_nanotime(struct timespec *ts)
 	ts->tv_nsec = ns % 1000000000LL;
 }
 
+/*
+ * The tick that starts the next second.  An idle CPU 0 skips ticks, so
+ * nothing may wait for one with a certain number.
+ */
+static uint64_t	next_second;
+int		tick_second;	/* this tick is the first of a second */
+
+/* The next tick hardclock has something to do in, if nothing runs until then */
+uint64_t
+hardclock_next(void)
+{
+	uint64_t timeout_next(void), next = next_second, t = timeout_next();
+	int dwc3_tick_busy(void), qcgeni_tick_busy(void);
+
+	if (dwc3_tick_busy() || qcgeni_tick_busy())
+		return 0;		/* they push their output on in ticks */
+	if (t < next)
+		next = t;
+	if (next_alarm && next_alarm < next)
+		next = next_alarm;
+	if (autoreboot_tick && autoreboot_tick < next)
+		next = autoreboot_tick;
+	return next;
+}
+
 /* Clock interrupt (every CPU). */
 void
 hardclock(struct trapframe *tf)
@@ -312,6 +337,9 @@ hardclock(struct trapframe *tf)
 	}
 	if (cpu_number() == 0) {
 		void sched_loadtick(void);
+		tick_second = ticks >= next_second;
+		if (tick_second)
+			next_second = (ticks / hz + 1) * hz;
 		sched_loadtick();
 		rnd_tick();
 		dwc3_tick();
@@ -320,7 +348,7 @@ hardclock(struct trapframe *tf)
 			void stall_watch(void);
 			stall_watch();
 		}
-		if (ticks % hz == 0) {
+		if (tick_second) {
 			qcwdt_pet();
 			led_tick();
 			mtx_enter(&clk_mtx);

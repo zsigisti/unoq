@@ -64,7 +64,7 @@ What to know before quoting this:
 |---|---|---|
 | 4 × Cortex-A53 | all four | all four |
 | CPU clock | 2.0 GHz, slower when the chip gets hot or by hand (`sysctl hw.setperf`); it does not follow the load | driver is in, but it was not active in our benchmark boot |
-| Deep idle, suspend | no: `wfi` when idle, nothing else | drivers are in |
+| Deep idle, suspend | no: `wfi` when idle, but without a clock tick | drivers are in |
 | Temperature sensors | yes, `sysctl hw.sensors` | yes (`tsens`) |
 | eMMC | HS400, command queue for reads | yes |
 | USB as a device | console and Ethernet (NCM), at the same time | yes, any gadget |
