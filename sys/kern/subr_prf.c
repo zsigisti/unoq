@@ -2,6 +2,9 @@
  * Kernel printf.  Output goes to every registered console and to the
  * message buffer (see kern_msgbuf.c), so it is visible over the RAM log
  * even with no UART attached.
+ *
+ * Every line starts with the seconds since the kernel started, as on Linux:
+ * "[    1.234567] ".  What programs write to the console gets none.
  */
 #include <sys/systm.h>
 #include <sys/msgbuf.h>
@@ -72,12 +75,18 @@ struct sink {
 	size_t	 len, pos;
 };
 
+static void	prf_stamp(void);
+static int	prf_bol = 1;	/* the next character starts a line; prf_lock */
+
 static void
 put(struct sink *s, char c)
 {
-	if (s->buf == NULL)
+	if (s->buf == NULL) {
+		if (prf_bol && c != '\n')
+			prf_stamp();
+		prf_bol = c == '\n';
 		cnputc_raw(c);
-	else if (s->pos + 1 < s->len)
+	} else if (s->pos + 1 < s->len)
 		s->buf[s->pos] = c;
 	s->pos++;
 }
@@ -106,6 +115,32 @@ putnum(struct sink *s, uint64_t v, int base, int neg, int width, char pad,
 		put(s, pad);
 	while (n)
 		put(s, tmp[--n]);
+}
+
+/*
+ * Straight from the ARM counter: it takes no lock and runs before
+ * agtimer_init() does.
+ */
+static void
+prf_stamp(void)
+{
+	static uint64_t start;
+	uint64_t now = READ_SPECIALREG(cntvct_el0);
+	uint64_t freq = READ_SPECIALREG(cntfrq_el0);
+	struct sink s = { NULL, 0, 0 };
+
+	prf_bol = 0;		/* put() comes back here otherwise */
+	if (start == 0)
+		start = now;
+	if (freq == 0)
+		freq = 1;
+	now -= start;
+	put(&s, '[');
+	putnum(&s, now / freq, 10, 0, 5, ' ', 0);
+	put(&s, '.');
+	putnum(&s, now % freq * 1000000 / freq, 10, 0, 6, '0', 0);
+	put(&s, ']');
+	put(&s, ' ');
 }
 
 static int

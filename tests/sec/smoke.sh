@@ -25,5 +25,5 @@ x sh -c 'nc -l 127.0.0.1 4477 > n1.out & sleep .3; echo hi | nc -N 127.0.0.1 447
 x sh -c 'tcpdump -ni lo0 -c 2 & sleep .7; ping -c 3 -i .2 127.0.0.1; wait'; x tcpdump -D; x ktrace -f kt ls; x kdump -f kt; x ktrace -i -f kt2 sh -c 'ls; id'; x kdump -f kt2
 x tmux -L smoke -f /dev/null new-session -d 'sleep 2'; x tmux -L smoke list-sessions; x tmux -L smoke kill-server; x sh -c 'printf "ihello\033:wq\r" | TERM=vt100 vi vf'; x sh -c 'printf "\030\003" | TERM=vt100 mg f'
 x dhcpleasectl; x gpioctl -l; x pwd_mkdb -c /etc/master.passwd; x mkfifo ff; x volume; x play nosuch; x ed2 ; x newfs -N vd0c; x dumpfs /dev/rvd0c; x fsck_ffs -fn /dev/rvd0c; x emmcctl; x kmemstat
-rm -f before.d; dmesg | grep 'pledge "' | sort | uniq -c
+rm -f before.d; dmesg | grep 'pledge "' | sed 's/^\[[^]]*\] //' | sort | uniq -c
 cd /; rm -rf $D; echo "smoke: $n commands ran, $bad failed"

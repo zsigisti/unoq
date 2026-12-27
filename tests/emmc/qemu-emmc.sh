@@ -88,7 +88,7 @@ cmp /tmp/a /tmp/e && echo "F1 read-after-injected-error-equal"
 dd if=/tmp/a of=$D bs=64k seek=1024 2>/dev/null
 emmcctl -f $D stat
 emmcctl -f $D dma || echo "F2 dma-stays-off"
-dmesg | grep -E '^sdhctest'
+dmesg | grep -E '\] sdhctest'
 echo ALL-DONE; reboot
 EOF2
 

@@ -19,13 +19,13 @@ ESP=/dev/rsd0i		# EFI partition: small, rarely written
 fails=0
 b() { $CON sh "$1" "${2:-300}"; }
 # kernel messages share the console: keep them out of captured results
-v() { b "$1" "${2:-300}" | tr -d '\r' | grep -v '^sdhc0: '; }
+v() { b "$1" "${2:-300}" | tr -d '\r' | grep -v '^\[ *[0-9.]*\] '; }
 ok() { echo "PASS $*"; }
 bad() { echo "FAIL $*"; fails=$((fails + 1)); }
 
 $CON wait 30 || exit 1
 echo "== driver state"
-v "dmesg | grep -E 'sdhc|smmu'"
+b "dmesg | grep -E 'sdhc|smmu'"
 st=$(v "emmcctl stat")
 echo "$st"
 case "$st" in
@@ -97,6 +97,6 @@ v "emmcctl stat" | tee /dev/stderr | grep -q "dma_dead=1" &&
     ok "DMA off after the error" || bad "DMA still on after the error"
 
 echo "== kernel messages"
-v "dmesg | grep -E 'sdhc|smmu' | tail -20"
+b "dmesg | grep -E 'sdhc|smmu' | tail -20"
 [ $fails = 0 ] && echo "emmc-test: all passed (reboot to get DMA back)" ||
     { echo "emmc-test: $fails failed"; exit 1; }

@@ -89,7 +89,7 @@ lane() {
 		done
 		got=$(tr -d '\r' < "$log" | grep -a '^UP: ')
 		if [ -z "$up" ] || [ "$got" != "UP: same rw rw" ] ||
-		    grep -aq '^panic:' "$d"/$c.*.log; then
+		    grep -aq 'panic: ' "$d"/$c.*.log; then
 			echo "FAIL lane $1 cut $c: ${got:-did not come up} ($log)"
 			bad=1; tr -d '\r' < "$log" | tail -25
 			kill -9 $q 2>/dev/null; break
