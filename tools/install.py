@@ -4,10 +4,10 @@
 usage: install.sh [options]
 
   --check        look at the board and the latest release, change nothing
-  -y, --yes      don't ask before an update
+  -y, --yes      don't ask before an update; wait for a release that is building
   --wipe         don't ask before Arduino's Linux is replaced
   --backup DIR   where backups go (default ~/unoq-backup)
-  --no-wait      take the latest release, even if a newer commit is building
+  --no-wait      don't ask to wait for a newer commit, take the latest release
   --force        install even if the board has this release already
   --arduq        install the arduq command without asking
   --no-arduq     don't offer it
@@ -228,8 +228,9 @@ def build_state(sha):
     return 'built' if runs[0]['conclusion'] == 'success' else 'failed'
 
 
-def choose_release(wait):
-    """The latest release; if the newest commit has none yet, its release."""
+def choose_release(wait, yes):
+    """The latest release; if the newest commit has none yet, its release,
+    when the user wants to wait for it."""
     with Spinner('Looking for the latest release'):
         tag, sha = latest_tag(), main_commit()
     if tag.endswith(sha[:7]):
@@ -239,9 +240,15 @@ def choose_release(wait):
         ok('Latest release: %s' % bold(tag))
         note('commit %s is newer and has no release yet' % sha[:7])
         return tag
-    note('Commit %s is newer than the latest release' % sha[:7])
-    t0, asked, state, errors = time.time(), 0, None, 0
-    built = None
+    note('Commit %s is newer than the latest release, %s' % (sha[:7], tag))
+    state, errors = build_state(sha), 0
+    # no terminal: wait, as with --yes
+    if state != 'failed' and not yes and \
+            ask('Do you want to wait for the new release?') is False:
+        ok('Latest release: %s' % bold(tag))
+        return tag
+    t0 = asked = time.time()
+    built = t0 if state == 'built' else None
     with Spinner('Waiting for the release of %s, about 4 minutes after its push'
                  % sha[:7]) as sp:
         while True:
@@ -1109,7 +1116,7 @@ def run(opt, tmp):
         ok('UNO Q with %s' % bold('Arduino\'s Linux'))
 
     head('Release')
-    tag = TEST.get('tag') or choose_release(opt.wait and not opt.check)
+    tag = TEST.get('tag') or choose_release(opt.wait and not opt.check, opt.yes)
     # "base-1234567-20261230.141249" was built from "unoq-...-1234567"
     if kind == 'unoq' and old.split('-')[1:2] == [tag[-7:]] and 'dirty' not in old:
         if not opt.force:

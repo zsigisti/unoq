@@ -12,10 +12,10 @@ Options go behind `bash -s --`:
 | | |
 |---|---|
 | `--check` | look at the board and the release, change nothing |
-| `-y`, `--yes` | don't ask before an update |
+| `-y`, `--yes` | don't ask before an update; wait for a release that is building |
 | `--wipe` | don't ask before Arduino's Linux is replaced |
 | `--backup DIR` | where backups go (default `~/unoq-backup`) |
-| `--no-wait` | take the latest release, even if a newer commit is building |
+| `--no-wait` | don't ask to wait for a newer commit, take the latest release |
 | `--force` | install even if the board has this release already |
 | `--arduq`, `--no-arduq` | install the `arduq` command without asking, or don't offer it |
 
@@ -24,7 +24,7 @@ backups are smaller and faster than with `gzip`. `sudo` is used only when it has
 the board's console, or to set up the cable's network.
 
 **Which release.** Every commit gets a release a few minutes after its push. If the newest commit
-has none yet, the installer waits for it. If its build failed, it takes the latest release there is.
+has none yet, the installer asks whether to wait for it. If its build failed, it takes the latest release there is.
 
 **arduq** is offered when the PC doesn't have it: a shell on the board, commands, copying files.
 It goes into `~/.local/share/unoq`, with a link in `~/.local/bin`.
