@@ -9,7 +9,6 @@ set -eu
 
 # all of it in a function: a download that breaks off runs nothing
 main() {
-	raw=${UNOQ_RAW:-https://raw.githubusercontent.com/zsigisti/unoq/main}
 	say() { echo "unoq: $*" >&2; }
 
 	[ "$(uname -s)" = Linux ] || { say "this installer needs a Linux PC"; exit 1; }
@@ -26,6 +25,11 @@ main() {
 	tmp=$(mktemp -d)
 	trap 'rm -rf "$tmp"' EXIT
 	trap 'exit 130' INT TERM
+	# by commit: what GitHub serves for "main" can be 5 minutes old
+	repo=zsigisti/unoq
+	sha=$(curl -fsSL "https://github.com/$repo.git/info/refs?service=git-upload-pack" |
+	    tr -d '\0' | sed -n 's/^.*\([0-9a-f]\{40\}\) refs\/heads\/main$/\1/p') || sha=
+	raw=${UNOQ_RAW:-https://raw.githubusercontent.com/$repo/${sha:-main}}
 	for f in install.py con.py; do
 		curl -fsSL "$raw/tools/$f" -o "$tmp/$f" ||
 		    { say "can't download $f"; exit 1; }
