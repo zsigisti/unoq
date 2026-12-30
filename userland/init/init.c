@@ -3,7 +3,7 @@
  *
  * Runs /etc/rc, then keeps a login shell on the console: new session,
  * console as controlling terminal, respawn on exit.  Reaps orphans.
- * SIGTERM -> shell gets SIGHUP; SIGUSR1 -> halt; SIGINT -> reboot.
+ * SIGUSR1 -> halt; SIGINT -> reboot; both run "rc shutdown" first.
  */
 #include <sys/types.h>
 #include <sys/ioctl.h>
@@ -19,11 +19,13 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t want;
+static sigset_t nosigs;
 
 static void
 onsig(int sig)
 {
-	want = sig;
+	if (sig == SIGINT || sig == SIGUSR1)
+		want = sig;
 }
 
 static void
@@ -40,8 +42,9 @@ console_stdio(void)
 		close(fd);
 }
 
+/* /etc/rc, or "/etc/rc shutdown"; gives up on it after secs (0: never) */
 static void
-run_rc(void)
+run_rc(const char *arg, int secs)
 {
 	pid_t pid;
 	int st;
@@ -50,11 +53,29 @@ run_rc(void)
 		return;
 	if ((pid = fork()) == 0) {
 		setsid();
-		execl("/bin/ksh", "sh", "/etc/rc", (char *)NULL);
+		sigprocmask(SIG_SETMASK, &nosigs, NULL);
+		execl("/bin/ksh", "sh", "/etc/rc", arg, (char *)NULL);
 		_exit(127);
 	}
-	while (waitpid(pid, &st, 0) == -1)
-		;
+	if (pid == -1)
+		return;
+	for (int n = 0; waitpid(pid, &st, secs ? WNOHANG : 0) != pid; n++) {
+		if (secs == 0)
+			continue;
+		if (n >= secs * 10)
+			return;
+		usleep(100000);
+	}
+}
+
+static void
+shutdown_now(int how)
+{
+	run_rc("shutdown", 30);
+	kill(-1, SIGTERM);
+	sleep(1);
+	sync();
+	reboot(how);
 }
 
 static pid_t
@@ -64,6 +85,7 @@ spawn_shell(void)
 
 	if (pid != 0)
 		return pid;
+	sigprocmask(SIG_SETMASK, &nosigs, NULL);
 	setsid();
 	console_stdio();
 	ioctl(0, TIOCSCTTY, 0);
@@ -85,34 +107,43 @@ int
 main(int argc, char *argv[])
 {
 	pid_t shell, pid;
+	sigset_t block;
 	int st;
 
 	if (getpid() != 1)
 		errx(1, "must run as process 1");
 	console_stdio();
-	signal(SIGTERM, onsig);
+	/* blocked except in sigsuspend(), so that none can slip in between the
+	 * look at "want" and the wait */
+	sigemptyset(&nosigs);
+	sigemptyset(&block);
+	sigaddset(&block, SIGINT);
+	sigaddset(&block, SIGUSR1);
+	sigaddset(&block, SIGCHLD);
+	sigprocmask(SIG_BLOCK, &block, NULL);
+	signal(SIGTERM, onsig);		/* not SIG_IGN: rc would inherit it */
 	signal(SIGINT, onsig);
 	signal(SIGUSR1, onsig);
+	signal(SIGCHLD, onsig);
 	signal(SIGTSTP, SIG_IGN);
 	signal(SIGTTIN, SIG_IGN);
 	signal(SIGTTOU, SIG_IGN);
 	signal(SIGHUP, SIG_IGN);	/* reboot(8) "restarts" init with it */
 
-	run_rc();
+	run_rc(NULL, 0);
 	shell = spawn_shell();
 	for (;;) {
-		pid = wait(&st);
-		if (want == SIGUSR1 || want == SIGINT) {
-			kill(-1, SIGTERM);
-			sleep(1);
-			sync();
-			reboot(want == SIGUSR1 ? RB_HALT | RB_POWERDOWN :
-			    RB_AUTOBOOT);
-		}
-		if (pid == shell || pid == -1) {
+		while ((pid = waitpid(-1, &st, WNOHANG)) > 0)
 			if (pid == shell)
-				sleep(1);	/* don't spin on a broken shell */
+				shell = -1;
+		if (want == SIGUSR1 || want == SIGINT)
+			shutdown_now(want == SIGUSR1 ?
+			    RB_HALT | RB_POWERDOWN : RB_AUTOBOOT);
+		if (shell == -1) {
+			sleep(1);	/* don't spin on a broken shell */
 			shell = spawn_shell();
+			continue;
 		}
+		sigsuspend(&nosigs);
 	}
 }
