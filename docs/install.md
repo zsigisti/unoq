@@ -1,0 +1,65 @@
+# The installer
+
+With the board plugged into a Linux PC:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/zsigisti/unoq/main/install.sh | bash
+```
+
+It finds the board, takes the latest release from GitHub, makes a backup on the PC and installs.
+Options go behind `bash -s --`:
+
+| | |
+|---|---|
+| `--check` | look at the board and the release, change nothing |
+| `-y`, `--yes` | don't ask before an update |
+| `--wipe` | don't ask before Arduino's Linux is replaced |
+| `--backup DIR` | where backups go (default `~/unoq-backup`) |
+| `--no-wait` | take the latest release, even if a newer commit is building |
+| `--force` | install even if the board has this release already |
+| `--arduq`, `--no-arduq` | install the `arduq` command without asking, or don't offer it |
+
+The PC needs `python3` and `curl`, and `adb` for a board with Arduino's Linux. With `zstd` the
+backups are smaller and faster than with `gzip`. `sudo` is used only when it has to be: to open
+the board's console, or to set up the cable's network.
+
+**Which release.** Every commit gets a release a few minutes after its push. If the newest commit
+has none yet, the installer waits for it. If its build failed, it takes the latest release there is.
+
+**arduq** is offered when the PC doesn't have it: a shell on the board, commands, copying files.
+It goes into `~/.local/share/unoq`, with a link in `~/.local/bin`.
+
+## A board that runs unoq
+
+1. `/`, `/home` and the boot partition are copied to the PC and read back.
+2. The new system is unpacked over the old one and every file checked. Settings
+   (`*.local`, `hostname.*`), accounts, packages and `/home` stay.
+3. The new kernel is started once. Only when it answers and has the disk does it become the default.
+   Otherwise the old kernel starts at the next reset; the programs are then the new ones already.
+
+Tested on a board on 2026-12-30: about 2 minutes with 1.6 GB in use.
+
+## A board with Arduino's Linux
+
+> [!WARNING]
+> This erases Arduino's Linux. It has been tested in QEMU only (`tests/install/qemu-install.sh`),
+> not yet on a real board.
+
+1. Over `adb`, unoq is put next to Arduino's Linux on the boot partition and started once, from
+   memory. Its loader puts the old boot setting back before the kernel runs, so a reset brings
+   Arduino's Linux back.
+2. The whole eMMC is copied to the PC and checked. Nothing on it is in use, so the copy is a clean
+   one. The PC needs as much free space as the eMMC is big.
+3. Only now is the disk written: the two Linux partitions become `/home` and `/`, and the boot
+   setting starts unoq.
+
+If it is interrupted during step 3, start it again: the board then runs unoq from memory, and the
+installer goes on with the backup it has.
+
+## Going back
+
+Every backup has a `RESTORE.txt` with the commands. For Arduino's Linux without your old files,
+[Arduino's own flasher](https://docs.arduino.cc/tutorials/uno-q/update-image/) is the easy way.
+
+Backups hold passwords and keys, Wi-Fi's among them; the directory is readable only by you.
+Old ones are never deleted.

@@ -18,6 +18,15 @@
 
 ![An Arduino UNO Q running unoq, with a duo app on the LED matrix](docs/img/board.jpg)
 
+Install it on a board, or update one, from a Linux PC with the board plugged in
+([what it does](docs/install.md)):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/zsigisti/unoq/main/install.sh | bash
+```
+
+Or build it yourself:
+
 ```sh
 tools/build-userland.sh        # OpenBSD libs and programs, packed into a ramdisk
 make                           # kernel + EFI loader, ramdisk embedded
@@ -170,6 +179,7 @@ Makefiles run through a small bmake shim, against a sysroot generated from the v
 | `tests/soak/soak.sh` | hours of mixed load on the board, every result checked |
 | `tests/fs/powercut.sh` | the machine killed while it writes, again and again: it must come back by itself, nothing lost |
 | `tools/realapps/` | real programs, timed on unoq and on Linux, outputs checked |
+| `tests/install/qemu-install.sh` | the installer on a machine that plays a board with Arduino's Linux: backup, interrupted install, update |
 | `tests/pkg/pkgtest.sh` | 57 OpenBSD packages on the board, 64 checks |
 | `tests/net/qemu-net-test.sh` | ping, UDP and TCP both ways, 100 MiB checked by sha256 |
 | `tests/net/ncm-bench.sh` | board USB throughput, sha256 checked |
@@ -186,6 +196,7 @@ The images are made by `tools/media/terminal.py` (QEMU recordings) and `tools/me
 
 | | |
 |---|---|
+| [install.md](docs/install.md) | the installer: what it does, backups, going back to Arduino's Linux |
 | [linux.md](docs/linux.md) | unoq next to Linux: speed, hardware, features, security, reliability |
 | [pkg.md](docs/pkg.md) | using `pkg`: commands, setup, mirrors, `rcctl` and troubleshooting |
 | [packages.md](docs/packages.md) | packages tried on the board and what the kernel needed |
