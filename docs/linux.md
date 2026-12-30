@@ -7,8 +7,8 @@ Where unoq stands next to the Linux that Arduino ships for the same board, as of
   ahead in 55, level in 15 and behind in 0.
 - **Hardware: far behind.** The processor, eMMC, USB device port, Wi-Fi, Bluetooth and GPIO work.
   There is no driver for the GPU, a display, the video codecs, cameras, analogue audio or USB host.
-- **Software: far behind.** unoq has OpenBSD's small tools and whatever you compile for it. Linux
-  has all of Debian.
+- **Software: far behind.** unoq has OpenBSD's base tools and [`pkg`](pkg.md) for OpenBSD's
+  `arm64` packages (57 tried so far). Linux has all of Debian.
 - **Trust: far behind.** unoq is weeks old, and its longest run under mixed load with every
   result checked is 42 minutes. Linux has been in daily use for decades.
 
@@ -132,8 +132,8 @@ unoq speaks OpenBSD's arm64 system call interface: 211 of its 220 calls exist. T
 | | unoq | Linux |
 |---|---|---|
 | On the board | about 200 programs: OpenBSD's base tools, `ksh`, `vi`, `mg`, `tmux`, `top`, `ssh`, `tcpdump`, and our tests | a full Debian |
-| Getting more | [`pkg install`](packages.md): OpenBSD's packages, about 12 900. Or cross-compile on a PC with `tools/xcc`, Rust with `tools/rust/build.sh` | `apt` |
-| Known to work | about 50 packages tried, among them Python, Node.js, Go, Java, gcc, PostgreSQL, nginx, ffmpeg ([the list](packages.md#what-was-tried)) | everything packaged |
+| Getting more | [`pkg install`](pkg.md): OpenBSD's packages, about 12 900. Or cross-compile on a PC with `tools/xcc`, Rust with `tools/rust/build.sh` | `apt` |
+| Known to work | 57 packages tried (64 checks), among them Python, Node.js, Go, Java, gcc, PostgreSQL, nginx, ffmpeg ([the list](packages.md#what-was-tried)) | everything packaged |
 | Not in the image | a compiler, Python, `curl`: one `pkg` command each. Nothing graphical | |
 | The other system's programs | static Linux programs with one thread, through 115 translated calls. musl works, Debian's glibc crashes at start | none of unoq's |
 
@@ -149,7 +149,7 @@ unoq speaks OpenBSD's arm64 system call interface: 211 of its 220 calls exist. T
 | Heap checks | double and bogus frees caught; some randomness given up for speed | glibc's own |
 | System-wide policy | `securelevel` | AppArmor, SELinux |
 | Remote login | SSH with keys only | as configured |
-| Security updates | none, you build a new image | Debian's |
+| Security updates | base/kernel: none, you build a new image; packages: `pkg upgrade` within the same OpenBSD release | Debian's |
 | Outside review | none | constant |
 
 unoq's base programs carry OpenBSD's `pledge` calls, so many of them limit themselves without any
@@ -185,7 +185,7 @@ have run into them before you do.
 compile what it needs, and you can live with a restart. Or if you want a kernel you can read.
 
 **Linux,** if you need a screen, a camera, video, the GPU, a USB device plugged into the board,
-containers, Python or anything from `apt`, or if it has to be right.
+containers, or anything from `apt` that OpenBSD does not package, or if it has to be right.
 
 ## Keeping this page true
 

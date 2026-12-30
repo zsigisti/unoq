@@ -253,9 +253,9 @@ first within each section.
   as source address. Relayed DHCP (unicast offers with giaddr, broadcast
   flag unset, off-link server identifier, unicast renewal through the
   gateway) is tested against tests/net/dhcprelay.py, not a real relay.
-  Not run on the board: ecm0 reports its link as always up (above), so
-  dhcpleased sends DISCOVERs into a closed link until the host opens it,
-  and boot waits the full 5 s whenever the host side has no DHCP server.
+  Not run on the board (written before `ecm0` gained link state on
+  2026-12-24, see above; boot still waits up to 5 s when the host side
+  has no DHCP server).
 - resolvd and the libevent programs (dhcpleased, tmux) use the kernel's
   kqueue (OpenBSD kern_event.c, 36d74d7); userland/kqshim is gone.
 - dhcpleased (and any program calling setproctitle) died of SIGSEGV
@@ -310,12 +310,14 @@ first within each section.
   LC_CTYPE and fall back to ASCII.
 - sysv_test prints `signal 11` on purpose (the SHM_RDONLY write test).
 
-## Packages (2026-12-26, [packages.md](packages.md))
+## Packages (2026-12-26, [pkg.md](pkg.md), [packages.md](packages.md))
 - Not tried: anything graphical, `rcctl` with a service that needs a login
   class of its own, and moving to the next OpenBSD release (that needs its
   `libc` in contrib/ first; `/usr/share/pkg/release` follows the libc).
 - All test groups of `pkgtest.sh` at once need more than the 3.5 GB root.
 - `pkg remove` cannot take out what `pkg setup comp` brought (620 MB).
+- `pkg`'s usage line mentions `-d` for `pkg remove` ("and what needs them"),
+  but OpenBSD's `pkg_delete(1)` has no `-d` flag.
 
 ## Kernel
 - top(1)'s memory line has no active/inactive split (there are no page

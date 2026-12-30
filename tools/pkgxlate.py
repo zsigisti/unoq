@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """pkgxlate - stage foreign packages for the unoq rootfs.
 
-unoq has no package manager: the rootfs is a build-time tree assembled by
-tools/build-userland.sh + profiles/*/userland.sh (BIN/SBIN/UBIN program
-lists) and shipped as obj/<profile>/base.tgz / the ESP image.  There is no
-.deb/.rpm native format.  This tool ingests foreign packages, places their
-payload files under a staging directory that mirrors the rootfs layout,
-writes a per-package manifest under <out>/var/lib/pkgx/, and reports how
-the declared dependencies fare against an installed reference and an
-optional local repo index.
+unoq's native package manager (`pkg`, see docs/pkg.md) installs OpenBSD's
+arm64 packages on the board.  This host-side helper stages foreign packages
+(.deb/.rpm/.pkg.tar.*) into a rootfs tree assembled by tools/build-userland.sh
+and profiles/*/userland.sh (BIN/SBIN/UBIN program lists), shipped as
+obj/<profile>/base.tgz / the ESP image.  It places their payload files under
+a staging directory that mirrors the rootfs layout, writes a per-package
+manifest under <out>/var/lib/pkgx/, and reports how the declared dependencies
+fare against an installed reference and an optional local repo index.
 
 It only parses archives - payload binaries are never executed.  Optional
 tools used when present: bsdtar (all tar/cpio/zstd work), rpm/rpm2cpio

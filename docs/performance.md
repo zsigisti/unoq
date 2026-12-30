@@ -317,8 +317,7 @@ next boot, and the request is done again the ordinary way (`emmcctl injectw` tes
 
 Boot options: `emmc=nocache` leaves the write cache off, `emmc=hs200` or `emmc=ddr52` caps the mode, and `emmc=keep` leaves the
 firmware's mode. The PIO fallback (no DMA) is 6.4 MB/s at the firmware's clock. Long waits
-sleep on the controller interrupt with the giant lock dropped, so a transfer does not hold a
-CPU or the kernel.
+sleep on the controller interrupt, so a transfer does not hold a CPU.
 
 ## USB networking
 

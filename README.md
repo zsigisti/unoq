@@ -58,14 +58,17 @@ make qemu                           # interactive boot
 Run the kernel's own facility tests by putting `selftest` in `obj/<profile>/esp/cmdline.txt`;
 it prints `selftest: N passed, M failed` and must keep reporting 0 failed.
 
-**On the board.** `tools/board.sh` and `tools/con.py` drive the UNO Q over its USB console;
-the board boots the kernel through systemd-boot from the eMMC. Kernel upgrades go to the EFI
+**On the board.** `tools/arduq` opens a shell, runs commands and copies files over USB ssh,
+network ssh or the USB console; `tools/board.sh` installs upgrades and tries kernels
+(`tools/con.py` is the raw console helper).
+The board boots the kernel through systemd-boot from the eMMC. Kernel upgrades go to the EFI
 partition, and a kernel only becomes the default after it has booted once
 (`good.efi`). Boot options (`msgbuf=`, `qcuart`, `qcrpm`, `usbss`, ...) are listed in the
 [documentation](#documentation).
 
 **Installing programs.** `pkg install git python%3` on the board: OpenBSD's own arm64 packages run
-unchanged, and `pkg setup comp` brings a C and C++ compiler ([packages.md](docs/packages.md)).
+unchanged, and `pkg setup comp` brings a C and C++ compiler ([pkg.md](docs/pkg.md),
+[packages.md](docs/packages.md)).
 
 **Writing programs.** Build C programs with `tools/xcc`, a cross-compiler wrapper against the
 sysroot. A program written for OpenBSD arm64 runs as it is. Static Linux aarch64 binaries
@@ -89,7 +92,7 @@ Measured on the board unless it says QEMU.
 | Sound: `/dev/audio0`, `play`, `volume`, mixed, to a Bluetooth speaker | mixer only | yes (Sony SRS-XB12); `/dev/audio0` not yet listened to on one |
 | Wi-Fi (WCN3990): WPA2, 2.4 and 5 GHz, station only | n/a | yes, about 20 MB/s, comes back by itself after a firmware crash; runs Qualcomm's own firmware, which is included |
 | sshd (keys only), ntpd | builds | yes |
-| SuperSpeed USB | n/a | no: the ANX7625 crossbar never loads its firmware |
+| SuperSpeed USB | n/a | no: the ANX7625 chip on this board is faulty ([known-issues.md](docs/known-issues.md#network)) |
 
 ## unoq and Linux
 
@@ -146,7 +149,7 @@ sys/            kernel (about 233k lines, more than half of it OpenBSD's network
   net, netinet  OpenBSD's stack on unoq's shims in sys/netcompat
 stand/efiboot   the EFI loader that embeds the kernel
 contrib/        third-party sources, untouched (OpenBSD base, mtools); our changes are in patches/
-userland/       unoq's own programs (init, emmcctl, hassh64)
+userland/       unoq's own programs (init, pkg, btd, btctl, modemd, emmcctl, fstrim, kmemstat, waitstat, play, hassh64)
 profiles/       what goes into an image: base, infer
 tools/          build, QEMU, board and console scripts
 tests/          one directory per area, run under QEMU unless it says board
@@ -167,6 +170,7 @@ Makefiles run through a small bmake shim, against a sysroot generated from the v
 | `tests/soak/soak.sh` | hours of mixed load on the board, every result checked |
 | `tests/fs/powercut.sh` | the machine killed while it writes, again and again: it must come back by itself, nothing lost |
 | `tools/realapps/` | real programs, timed on unoq and on Linux, outputs checked |
+| `tests/pkg/pkgtest.sh` | 57 OpenBSD packages on the board, 64 checks |
 | `tests/net/qemu-net-test.sh` | ping, UDP and TCP both ways, 100 MiB checked by sha256 |
 | `tests/net/ncm-bench.sh` | board USB throughput, sha256 checked |
 | `tests/leak/qemu-leak.sh` | kernel memory leaks: 34 workloads in loops, growth per malloc site and pool |
@@ -183,7 +187,8 @@ The images are made by `tools/media/terminal.py` (QEMU recordings) and `tools/me
 | | |
 |---|---|
 | [linux.md](docs/linux.md) | unoq next to Linux: speed, hardware, features, security, reliability |
-| [packages.md](docs/packages.md) | installing programs, and which ones were tried |
+| [pkg.md](docs/pkg.md) | using `pkg`: commands, setup, mirrors, `rcctl` and troubleshooting |
+| [packages.md](docs/packages.md) | packages tried on the board and what the kernel needed |
 | [performance.md](docs/performance.md) | every measurement and how to repeat it |
 | [known-issues.md](docs/known-issues.md) | what does not work, kept current |
 | [profiles.md](docs/profiles.md) | the base and infer images |
