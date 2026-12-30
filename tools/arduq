@@ -4,6 +4,7 @@
   arduq                  a shell on the board
   arduq CMD [ARG ...]    run a command there; its exit status is arduq's
   arduq put FILE [PATH]  copy a file to the board (default /root/)
+  arduq put FILE FILE... DIR   copy several (the last name is always the target)
   arduq get PATH [FILE]  copy a file from the board (default .)
   arduq status           which ways work, and how the board is doing
   arduq host NAME        the board's address on the network (once per PC)
@@ -49,23 +50,36 @@ def find_dev(wait):
             return None
 
 
-def setup(fd):
-    """Tell the board's shell our window size and give it line editing."""
+def setup_line():
+    """Tells the board's shell our window size and gives it line editing."""
     cols, rows = shutil.get_terminal_size((80, 24))
-    os.write(fd, b'\x15stty rows %d columns %d; set -o emacs\r' % (rows, cols))
+    return b'\x15stty rows %d columns %d; set -o emacs\r' % (rows, cols)
+
+
+def send(fd, data):
+    """Write to the board.  When it has just gone away the keys are lost, and
+    the next read notices."""
+    try:
+        while data:
+            data = data[os.write(fd, data):]
+    except OSError:
+        pass
 
 
 def console():
     fd = find_dev(wait=False)
     if fd is None:
         sys.exit('arduq: no UNO Q console (%s); is the board plugged in and booted?' % PATTERN)
+    if not sys.stdin.isatty():
+        os.close(fd)
+        sys.exit('arduq: the console needs a terminal; to run a command: arduq -c CMD')
     old = termios.tcgetattr(0)
     tty.setraw(0)
     out = sys.stdout.buffer
     try:
         out.write(b'[arduq: connected, Ctrl-D quits]\r\n')
         out.flush()
-        setup(fd)
+        send(fd, setup_line())
         while True:
             try:
                 r, _, _ = select.select([0, fd], [], [], 0.5)
@@ -75,10 +89,9 @@ def console():
                 data = os.read(0, 4096)
                 if EXIT in data:
                     data = data[:data.index(EXIT)]
-                    if data:
-                        os.write(fd, data)
+                    send(fd, data)
                     break
-                os.write(fd, data)
+                send(fd, data)
             if fd in r:
                 try:
                     data = os.read(fd, 65536)
@@ -92,7 +105,7 @@ def console():
                     out.write(b'[arduq: reconnected]\r\n')
                     out.flush()
                     time.sleep(0.5)
-                    setup(fd)
+                    send(fd, setup_line())
                     continue
                 out.write(data)
                 out.flush()
@@ -173,7 +186,9 @@ def status():
     print('ssh, network     %s (%s)' % ('yes' if ok['w'] else 'no', n or 'no address set'))
     print('USB console      %s' % ('yes' if ok['c'] else 'no'))
     cmd = ('uname -sr; date; uptime; for i in wcn0 ecm0; do ifconfig $i 2>/dev/null |'
-           ' sed -n "s/^.*inet \\([0-9.]*\\).*/$i \\1/p"; done; df -h / /home')
+           ' sed -n "s/^.*inet \\([0-9.]*\\).*/$i \\1/p"; done; df -h / /home;'
+           ' sysctl hw.sensors 2>/dev/null | head -1;'
+           ' ls /var/crash/*.panic 2>/dev/null | sed "s/^/panic log: /"')
     if ok['u'] or ok['w']:
         print(flush=True)
         return subprocess.call(['ssh', *ssh_opts(c if ok['u'] else n), 'unoq', cmd])
@@ -181,6 +196,23 @@ def status():
         print(flush=True)
         return con('sh', cmd)
     return 1
+
+
+def put_many(files, there, way):
+    """Copy several files into a directory on the board."""
+    for f in files:
+        if not os.path.isfile(f):
+            sys.exit('arduq: %s is not a file' % f)
+    there = there.rstrip('/') + '/'
+    w, host = pick(way)
+    if w != 'c':
+        return subprocess.call(['scp', '-p', *ssh_opts(host), '--',
+                                *map(os.path.abspath, files), 'unoq:' + there])
+    for f in files:
+        rc = con('put', f, there + os.path.basename(f))
+        if rc:
+            return rc
+    return 0
 
 
 def main():
@@ -205,8 +237,11 @@ def main():
         print(network() or 'no address set')
         return 0
     if word in ('put', 'get'):
+        if word == 'put' and len(a) > 3:
+            return put_many(a[1:-1], a[-1], way)
         if len(a) not in (2, 3):
-            sys.exit('usage: arduq put FILE [PATH] | arduq get PATH [FILE]')
+            sys.exit('usage: arduq put FILE [PATH] | arduq put FILE FILE... DIR | '
+                     'arduq get PATH [FILE]')
         src, dst = a[1], a[2] if len(a) == 3 else '/root/' if word == 'put' else '.'
         if word == 'put' and not os.path.isfile(src):
             sys.exit('arduq: %s is not a file' % src)
