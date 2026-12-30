@@ -231,7 +231,7 @@ files)	[ $# = 1 ] || usage
 	ready; pkg_info -L "$1" ;;
 which)	[ $# = 1 ] || usage
 	ready; pkg_info -E "$1" ;;
-upgrade) need_root; ready; pkg_add -u "$@"; /sbin/ldconfig -R ;;
+upgrade) need_root; ready; pkg_add -u "$@"; rc=$?; /sbin/ldconfig -R; exit $rc ;;
 clean)	need_root; ready; pkg_delete -a ;;
 setup)	need_root
 	case $1 in
