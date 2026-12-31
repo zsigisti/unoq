@@ -12,5 +12,6 @@ _shadow:*:65:
 _tcpdump:*:76:
 _dhcp:*:77:
 sshd:*:27:
+crontab:*:66:
 _syslogd:*:73:
 _ntp:*:83:

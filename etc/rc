@@ -172,6 +172,7 @@ for u in '_tcpdump:76:tcpdump privsep' '_dhcp:77:DHCP programs' \
 	    "$n:*:$id:$id::0:0:$gecos:/var/empty:/sbin/nologin" >> /etc/master.passwd
 	grep -q "^$n:" /etc/group || echo "$n:*:$id:" >> /etc/group
 done
+grep -q '^crontab:' /etc/group || echo 'crontab:*:66:' >> /etc/group
 pwd_mkdb -p /etc/master.passwd 2>/dev/null
 umask 022
 
@@ -351,6 +352,13 @@ yes "$ntpd" && [ -x /usr/sbin/ntpd ] && [ -f /etc/ntpd.conf ] &&
 if yes "$sshd" && [ -x /usr/sbin/sshd ] && [ -s /root/.ssh/authorized_keys ]; then
 	mkdir -p /var/empty
 	(ssh-keygen -A >/dev/null; /usr/sbin/sshd) &
+fi
+
+if yes "$cron" && [ -x /usr/sbin/cron ]; then
+	mkdir -p /var/cron/tabs /var/cron/atjobs /var/run
+	chown root:crontab /var/cron/tabs /var/cron/atjobs &&
+	    chmod 1730 /var/cron/tabs && chmod 1770 /var/cron/atjobs
+	/usr/sbin/cron
 fi
 
 # vi(1) crash recovery area, as OpenBSD's rc creates it

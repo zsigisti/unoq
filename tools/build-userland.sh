@@ -112,6 +112,13 @@ extra_syslogd() {
 	$B prog usr.bin/logger --out $R/usr/bin/logger >/dev/null 2>&1 || return 1
 	cp etc/syslog.conf etc/newsyslog.conf $R/etc/
 }
+# cron(8) and crontab(1); no setgid crontab, so root's only
+extra_cron() {
+	$B prog usr.sbin/cron --hard --out $R/usr/sbin/cron >/dev/null 2>&1 &&
+	$B prog usr.bin/crontab --hard --out $R/usr/bin/crontab >/dev/null 2>&1 || return 1
+	cp etc/crontab $R/etc/
+	install -m 755 etc/sendmail.sh $R/usr/sbin/sendmail
+}
 # OpenSSH: server and client
 extra_ssh() {
 	mkdir -p $R/usr/libexec $R/etc/ssh

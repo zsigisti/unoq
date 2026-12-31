@@ -1,0 +1,3 @@
+# The system's jobs: minute hour mday month wday user command.
+# Your own go in root's crontab: crontab -e.
+0	*	*	*	*	root	/usr/bin/newsyslog
