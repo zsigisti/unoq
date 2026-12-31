@@ -7,7 +7,7 @@ bad=0; n=0
 x() { n=$((n+1)); "$@" > out 2>&1 < in; r=$?; [ $r -le 128 ] || [ $r -gt 160 ] || { bad=$((bad+1)); echo "FAIL $r: $*"; tail -2 out; }; }
 printf 'b 2\na 1\nc 3\na 1\n' > in; cp in f; echo other > g; mkdir d; echo x > d/h
 dmesg > before
-x cat f; x cat -n f; x chmod 644 f; x cp f f2; x cp -R d d2; x cp -p f f3; x date; x date +%s; x dd if=f of=f4 bs=2 count=3
+x cat f; x cat -n f; x chmod 644 f; x chown root:wheel f; x chgrp wheel f; x cp f f2; x cp -R d d2; x cp -p f f3; x date; x date +%s; x dd if=f of=f4 bs=2 count=3
 x df; x df -h /; x echo hi; x expr 1 + 2; x kill -l; x kill -0 $$; x sh -c 'echo $PPID; cat f | cat'; x ksh -c 'set -o; ulimit -a; cd d; pwd'
 x ln f l; x ln -s f sl; x ls; x ls -laR .; x ls -ln /dev; x ls -lT f; x md5 f; x sha256 f; x cksum f; x sha256 -C in f; x mkdir -p p/q/r; x rmdir p/q/r
 x mv f4 f5; x mv f5 d/; x pax -wf a.pax f d; x pax -rf a.pax -s,^,z,; x tar cf a.tar f d; x tar tvf a.tar; x tar xf a.tar; x tar czf a.tgz f d; x tar xzf a.tgz; x sh -c 'echo f | cpio -o > a.cpio'; x sh -c 'cpio -it < a.cpio'

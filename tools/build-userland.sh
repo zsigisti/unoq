@@ -384,6 +384,8 @@ lnk() {	# lnk target dir name...: only if dir/target was built
 	for n; do ln -sf $t $R/$d/$n; done
 }
 lnk test bin [
+lnk chmod bin chgrp
+[ -e $R/bin/chmod ] && ln -sf ../bin/chmod $R/sbin/chown
 lnk md5 bin sha1 sha256 sha512 cksum
 lnk pax bin tar cpio
 lnk w usr/bin uptime
