@@ -15,6 +15,7 @@
 #include <machine/cpu.h>
 #include <sys/fstrim.h>
 #include <ufs/ffs/ffs_var.h>
+#include <ufs/ffs/journal.h>
 
 #define MNT_RDONLY_FLAG	0x00000001
 #define MNT_UPDATE_FLAG	0x00010000
@@ -22,13 +23,53 @@
 
 void	ffs_specops_init(void);
 
-/* Write the cylinder-group summary and the superblock. */
-static int
-ffs_sbupdate(struct ffsmount *ump)
+static void
+ffs_stamp(struct fs *fs)
+{
+	fs->fs_time = nsecrealtime() / 1000000000LL;
+}
+
+/* the superblock as it goes to the disk, into buf (SBLOCKSIZE bytes) */
+static void
+sb_fill(struct fs *fs, void *buf)
+{
+	struct fs *dfs = buf;
+
+	memset(buf, 0, SBLOCKSIZE);
+	memcpy(buf, fs, fs->fs_sbsize);
+	/* in-core pointers must not reach the disk */
+	dfs->fs_csp = NULL;
+	dfs->fs_maxcluster = NULL;
+	dfs->fs_contigdirs = NULL;
+	dfs->fs_active = NULL;
+	dfs->fs_ronly = 0;
+	dfs->fs_fmod = 0;
+}
+
+/* what ffs_sbupdate() is about to write sums up to this */
+uint64_t
+ffs_sbsum(struct ffsmount *ump)
+{
+	struct fs *fs = ump->um_fs;
+	void *buf = malloc(SBLOCKSIZE, M_TEMP, M_WAITOK);
+	uint64_t sum;
+
+	sb_fill(fs, buf);
+	sum = ffsj_sum(FFSJ_SUMINIT, buf, fs->fs_sbsize);
+	free(buf, M_TEMP, SBLOCKSIZE);
+	return sum;
+}
+
+/*
+ * Write the cylinder-group summary and the superblock, or with journal give
+ * them to the next transaction.  Returns the superblock's sum (0: error).
+ */
+uint64_t
+ffs_sbupdate(struct ffsmount *ump, int journal)
 {
 	struct fs *fs = ump->um_fs;
 	struct buf *bp;
-	int err = 0;
+	uint64_t sum;
 
 	/* summary area, in block-sized pieces */
 	char *cs = (char *)fs->fs_csp;
@@ -39,36 +80,31 @@ ffs_sbupdate(struct ffsmount *ump)
 		memset(bp->b_data, 0, fragroundup(fs, n));
 		memcpy(bp->b_data, cs + i, n);
 		BUF_SET(bp, B_DONE);
-		if ((err = bwrite(bp)) != 0)
-			return err;
+		if (journal)
+			bdwrite_journal(bp);
+		else if (bwrite(bp) != 0)
+			return 0;
 	}
-	fs->fs_time = nsecrealtime() / 1000000000LL;
 	fs->fs_fmod = 0;
 	bp = getblk(ump->um_dev, SBLOCK_UFS2 / DEV_BSIZE, SBLOCKSIZE);
-	memset(bp->b_data, 0, SBLOCKSIZE);
-	memcpy(bp->b_data, fs, fs->fs_sbsize);
-	/* in-core pointers must not reach the disk */
-	struct fs *dfs = bp->b_data;
-	dfs->fs_csp = NULL;
-	dfs->fs_maxcluster = NULL;
-	dfs->fs_contigdirs = NULL;
-	dfs->fs_active = NULL;
-	dfs->fs_ronly = 0;
-	dfs->fs_fmod = 0;
+	sb_fill(fs, bp->b_data);
+	sum = ffsj_sum(FFSJ_SUMINIT, bp->b_data, fs->fs_sbsize);
 	BUF_SET(bp, B_DONE);
-	return bwrite(bp);
+	if (journal)
+		bdwrite_journal(bp);
+	else if (bwrite(bp) != 0)
+		return 0;
+	return sum;
 }
 
-static int
-ffs_sync(struct mount *mp)
+/* Every changed inode into its buffer.  The mount lock is held for itself. */
+void
+ffs_flush_inodes(struct ffsmount *ump)
 {
-	struct ffsmount *ump = mp->mnt_data;
+	struct mount *mp = ump->um_mount;
 	struct inode *ip;
-
 	u_int passes = 0;
 
-	if (ump->um_ronly)
-		return 0;
 	/*
 	 * ffs_iupdate can sleep in bread, and meanwhile another thread can
 	 * free that inode (last close of a removed file) or others: hold a
@@ -98,10 +134,39 @@ again:
 		break;
 	}
 	mtx_leave(&mp->mnt_vmtx);
+}
+
+static int
+ffs_sync(struct mount *mp)
+{
+	struct ffsmount *ump = mp->mnt_data;
+
+	if (ump->um_ronly)
+		return 0;
+	if (ump->um_j != NULL) {
+		ffs_commit(ump);
+		return 0;
+	}
+	ffs_flush_inodes(ump);
 	bflush(ump->um_dev);
-	if (ump->um_fs->fs_fmod)
-		ffs_sbupdate(ump);
+	if (ump->um_fs->fs_fmod) {
+		ffs_stamp(ump->um_fs);
+		ffs_sbupdate(ump, 0);
+	}
 	return 0;
+}
+
+/* everything home and the file system marked clean */
+static void
+ffs_clean(struct ffsmount *ump)
+{
+	ffs_sync(ump->um_mount);
+	bflush(ump->um_dev);	/* what the commit left in the cache */
+	ump->um_fs->fs_clean = 1;
+	ffs_stamp(ump->um_fs);
+	ffs_sbupdate(ump, 0);
+	bflush(ump->um_dev);
+	ffs_journal_stop(ump);
 }
 
 static int
@@ -135,10 +200,7 @@ ffs_shutdown(struct mount *mp)
 	if ((n = ffs_reap_unlinked(ump)) > 0)
 		printf("ffs: freed %d removed-but-open file%s on %s\n", n,
 		    n == 1 ? "" : "s", mp->mnt_on);
-	ffs_sync(mp);
-	ump->um_fs->fs_clean = 1;
-	ffs_sbupdate(ump);
-	bflush(ump->um_dev);
+	ffs_clean(ump);
 	return 0;
 }
 
@@ -151,9 +213,12 @@ ffs_statfs(struct mount *mp, void *arg)
 	sf->f_bsize = fs->fs_fsize;
 	sf->f_iosize = fs->fs_bsize;
 	sf->f_blocks = fs->fs_dsize;
+	/* with what waits for a commit to be free */
+	uint64_t pending = ffs_journal_pending(mp->mnt_data);
+
 	sf->f_bfree = blkstofrags(fs, fs->fs_cstotal.cs_nbfree) +
-	    fs->fs_cstotal.cs_nffree;
-	sf->f_bavail = freespace(fs, fs->fs_minfree);
+	    fs->fs_cstotal.cs_nffree + pending;
+	sf->f_bavail = freespace(fs, fs->fs_minfree) + pending;
 	sf->f_files = (uint64_t)fs->fs_ncg * fs->fs_ipg - ROOTINO;
 	sf->f_ffree = sf->f_favail = fs->fs_cstotal.cs_nifree;
 	sf->f_namemax = MAXNAMLEN;
@@ -181,13 +246,9 @@ ffs_unmount(struct mount *mp)
 		return EBUSY;
 	}
 	mtx_leave(&mp->mnt_vmtx);
-	ffs_sync(mp);
 	nc_purge(ump);
-	if (!ump->um_ronly) {
-		ump->um_fs->fs_clean = 1;
-		ffs_sbupdate(ump);
-	}
-	bflush(ump->um_dev);
+	if (!ump->um_ronly)
+		ffs_clean(ump);
 	binval(ump->um_dev);
 	for (ip = TAILQ_FIRST(&ump->um_inodes); ip; ip = nip) {
 		nip = TAILQ_NEXT(ip, i_list);
@@ -212,6 +273,8 @@ ffs_mountfs(dev_t dev, int ronly, const char *from, struct mount **mpp)
 	struct mount *mp;
 	struct buf *bp;
 	struct fs *fs;
+	uint64_t *orphan = NULL;
+	uint32_t norphan = 0;
 	int err;
 
 	if (!inited) {
@@ -221,6 +284,8 @@ ffs_mountfs(dev_t dev, int ronly, const char *from, struct mount **mpp)
 	/* a read-write mount on a disk that drops writes destroys it */
 	if (!ronly && disk_isreadonly(dev))
 		return EROFS;
+	if (!ronly)
+		norphan = ffs_journal_replay(dev, from, &orphan);
 	if ((err = bread(dev, SBLOCK_UFS2 / DEV_BSIZE, SBLOCKSIZE, &bp)) != 0) {
 		brelse(bp);
 		return err;
@@ -294,10 +359,17 @@ ffs_mountfs(dev_t dev, int ronly, const char *from, struct mount **mpp)
 		free(mp, M_DEVBUF, sizeof(*mp));
 		goto bad;
 	}
-	if (!ronly) {
-		fs->fs_clean = 0;	/* dirty while mounted read-write */
-		ffs_sbupdate(ump);
+	if (!ronly)
+		ffs_journal_start(ump);	/* dirty while mounted read-write */
+	/* removed files that were still open: their last close is now */
+	for (uint32_t i = 0; i < norphan && !ronly; i++) {
+		struct vnode *vp;
+
+		if (ffs_iget(ump, orphan[i], &vp) == 0)
+			vrele(vp);
 	}
+	if (orphan != NULL)
+		free(orphan, M_TEMP, 0);
 	*mpp = mp;
 	return 0;
 bad:

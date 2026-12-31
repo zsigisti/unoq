@@ -144,8 +144,9 @@ whole comparison, part by part.
 ## When to use something else
 
 - **Anything but this board.** There are drivers for the UNO Q and for QEMU, nothing else.
-- **Data you can't lose.** A power cut is repaired by `fsck`, there is no journal, and the
-  whole thing is weeks old. What was `fsync`ed has survived every power cut tried in QEMU.
+- **Data you can't lose.** The file system journals its metadata ([docs/journal.md](docs/journal.md)),
+  but the whole thing is weeks old and power cuts were only tried in QEMU, where what was
+  `fsync`ed has survived every one.
 - **Fast USB.** It tops out at USB 2.0 until the ANX7625 problem is solved.
 
 ## Design

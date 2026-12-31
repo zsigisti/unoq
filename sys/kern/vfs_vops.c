@@ -61,6 +61,9 @@ fs_unlock(struct mount *mp)
 {
 	if (mp == NULL)
 		return;
+	if (mp->mnt_jcheck != NULL && curproc->p_fsdepth == 1 &&
+	    srw_held_excl(&mp->mnt_lock))
+		mp->mnt_jcheck(mp);
 	curproc->p_fsdepth--;
 	srw_exit(&mp->mnt_lock);
 }
@@ -493,6 +496,18 @@ vfs_sync_mount(struct mount *mp)
 	curproc->p_fsdepth--;
 	srw_exit(&mp->mnt_lock);
 	return err;
+}
+
+void
+vfs_commit_journals(void)
+{
+	struct mount *mp;
+
+	srw_enter_shared(&vfs_mountlock);
+	TAILQ_FOREACH(mp, &mountlist, mnt_list)
+		if (mp->mnt_jpending != NULL && mp->mnt_jpending(mp))
+			vfs_sync_mount(mp);
+	srw_exit(&vfs_mountlock);
 }
 
 int

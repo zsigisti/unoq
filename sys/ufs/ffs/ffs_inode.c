@@ -141,7 +141,7 @@ ffs_iupdate(struct inode *ip)
 	((struct ufs2_dinode *)bp->b_data)[ino_to_fsbo(fs, ip->i_number)] =
 	    ip->i_din;
 	ip->i_flag &= ~IN_MODIFIED;
-	bdwrite_part(bp, ino_to_fsbo(fs, ip->i_number) *
+	ffs_mdwrite_part(ip->i_ump, bp, ino_to_fsbo(fs, ip->i_number) *
 	    sizeof(struct ufs2_dinode), sizeof(struct ufs2_dinode));
 	return 0;
 }
@@ -239,7 +239,7 @@ bmap_ind(struct inode *ip, daddr_t lbn, int alloc, daddr_t *bnp, int *runp)
 		    fs->fs_bsize);
 		memset(nbp->b_data, 0, fs->fs_bsize);
 		BUF_SET(nbp, B_DONE);
-		bdwrite(nbp);
+		ffs_mdwrite(ump, nbp);
 		DIP(ip)->di_ib[levels - 1] = bn;
 		ip->i_flag |= IN_MODIFIED;
 	}
@@ -261,9 +261,12 @@ bmap_ind(struct inode *ip, daddr_t lbn, int alloc, daddr_t *bnp, int *runp)
 			    fs->fs_bsize);
 			memset(nbp->b_data, 0, fs->fs_bsize);
 			BUF_SET(nbp, B_DONE);
-			bdwrite(nbp);
+			if (l == levels - 1)	/* the file's own block */
+				ffs_dwrite(ip, nbp);
+			else
+				ffs_mdwrite(ump, nbp);
 			ent[idx[l]] = nb;
-			bdwrite_part(bp, idx[l] * sizeof(ent[0]),
+			ffs_mdwrite_part(ump, bp, idx[l] * sizeof(ent[0]),
 			    sizeof(ent[0]));
 		} else {
 			if (runp != NULL && nb != 0 && l == levels - 1)
@@ -307,7 +310,7 @@ zero_new(struct inode *ip, daddr_t bn, long size)
 
 	memset(bp->b_data, 0, size);
 	BUF_SET(bp, B_DONE);
-	bdwrite(bp);
+	ffs_dwrite(ip, bp);
 	return 0;
 }
 
@@ -408,7 +411,7 @@ free_ind(struct inode *ip, daddr_t bn, int level, daddr_t base,
 			empty = 0;
 	}
 	if (dirty && !empty)
-		bdwrite(bp);
+		ffs_mdwrite(ip->i_ump, bp);
 	else
 		brelse(bp);
 	return empty;
@@ -504,7 +507,7 @@ ffs_truncate(struct inode *ip, off_t length)
 			if (bread(ip->i_ump->um_dev, fsbtodb(fs, bn), bs, &bp) == 0) {
 				memset((char *)bp->b_data + blkoff(fs, length), 0,
 				    bs - blkoff(fs, length));
-				bdwrite(bp);
+				ffs_dwrite(ip, bp);
 			} else
 				brelse(bp);
 		}
@@ -658,14 +661,20 @@ ffs_rdwr(struct inode *ip, struct uio *uio, int ioflag)
 			brelse(bp);
 			break;
 		}
-		if (ioflag & IO_SYNC)
+		if (ip->i_ump->um_j != NULL && !S_ISREG(DIP(ip)->di_mode))
+			bdwrite_journal(bp);
+		else if (ioflag & IO_SYNC)
 			bwrite(bp);
 		else
 			bdwrite_part(bp, off, n);
 	}
 	ffs_itimes(ip, 0, 1, 1);
-	if (ioflag & IO_SYNC)
+	if (ioflag & IO_SYNC) {
 		ffs_iupdate(ip);
+		/* a directory is written inside a larger operation */
+		if (ip->i_ump->um_j != NULL && S_ISREG(DIP(ip)->di_mode))
+			ffs_commit(ip->i_ump);
+	}
 	return err;
 }
 

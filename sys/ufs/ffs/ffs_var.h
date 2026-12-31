@@ -30,6 +30,7 @@ struct ffsmount {
 					   free in it (NULL: none does) */
 	LIST_HEAD(inohash, inode) *um_ihash;	/* by i_number */
 	u_int		 um_ihashmask;
+	struct ffsjournal *um_j;	/* NULL: no journal */
 };
 #define FFS_IHASHHEAD(ump, ino) \
 	(&(ump)->um_ihash[khash2(0, (ino)) & (ump)->um_ihashmask])
@@ -76,4 +77,47 @@ u_int	ffs_icache_max(void);
 int	ffs_rdwr(struct inode *, struct uio *, int ioflag);
 void	ffs_itimes(struct inode *, int acc, int mod, int chg);
 extern const struct vops ffs_vops;
+
+/* ffs_vfsops.c */
+void	ffs_flush_inodes(struct ffsmount *);
+uint64_t ffs_sbupdate(struct ffsmount *, int journal);
+uint64_t ffs_sbsum(struct ffsmount *);
+
+/* ffs_journal.c */
+void	ffs_commit(struct ffsmount *);
+void	ffs_journal_start(struct ffsmount *);
+void	ffs_journal_stop(struct ffsmount *);
+int	ffs_journal_free(struct ffsmount *, daddr_t bno, long size);
+uint64_t ffs_journal_pending(struct ffsmount *);
+uint32_t ffs_journal_replay(dev_t, const char *, uint64_t **);
+
+/* a changed block of metadata */
+static inline void
+ffs_mdwrite(struct ffsmount *ump, struct buf *bp)
+{
+	if (ump->um_j != NULL)
+		bdwrite_journal(bp);
+	else
+		bdwrite(bp);
+}
+
+/* a block of ip's contents: metadata unless ip is an ordinary file */
+static inline void
+ffs_dwrite(struct inode *ip, struct buf *bp)
+{
+	if ((ip->i_din.di_mode & 0170000) != 0100000)	/* not S_IFREG */
+		ffs_mdwrite(ip->i_ump, bp);
+	else
+		bdwrite(bp);
+}
+
+/* ... of which only len bytes at off changed */
+static inline void
+ffs_mdwrite_part(struct ffsmount *ump, struct buf *bp, size_t off, size_t len)
+{
+	if (ump->um_j != NULL)
+		bdwrite_journal(bp);
+	else
+		bdwrite_part(bp, off, len);
+}
 #endif

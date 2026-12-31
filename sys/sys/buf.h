@@ -32,6 +32,7 @@ struct buf {
 	int		 b_mapped;	/* data pages may be in page tables */
 	RB_ENTRY(buf)	 b_dnode;	/* B_DELWRI buffers, same order */
 	size_t		 b_doff, b_dend; /* B_DELWRI: what was changed */
+	size_t		 b_jlen;	/* B_JOURNAL: counted in bj_bytes() */
 };
 
 /* neighbouring blocks moved by one disk command, in bytes and buffers */
@@ -49,6 +50,7 @@ struct buf {
 #define B_ASYNC		0x0080
 #define B_RAW		0x0100		/* uncached transfer (physio) */
 #define B_LAZY		0x0200		/* B_DELWRI, but fsync can do without */
+#define B_JOURNAL	0x0400		/* changed: not home before the journal */
 
 /*
  * b_flags changes from several places at once (the owner of a busy
@@ -107,4 +109,14 @@ void		 bstrategy_run(struct buf **, int);
 size_t		 buf_stats(char *, size_t);
 int		 buf_drain(void);
 size_t		 buf_shrink(size_t);	/* pagedaemon: free clean buffers */
+
+/*
+ * For a journaled file system (ffs_journal.c).  A buffer given back with
+ * bdwrite_journal() stays in the cache, unwritten, until the journal has it.
+ */
+void		 bdwrite_journal(struct buf *);
+int		 bj_collect(dev_t, struct buf **, int max);
+void		 bj_done(struct buf *);	/* journaled: an ordinary delayed write */
+size_t		 bj_bytes(dev_t);
+int		 bwrite_through(struct buf **, int);	/* write and forget */
 #endif

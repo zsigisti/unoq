@@ -451,9 +451,15 @@ havelabel:
 		nsecs = fssize_input / sectorsize;
 		if (fssize_input % sectorsize != 0)
 			nsecs++;
-	} else if (fssize_input == 0)
+	} else if (fssize_input == 0) {
 		nsecs = DL_GETPSIZE(pp);
-	else
+		/*
+		 * unoq: the kernel puts its metadata journal in what is left
+		 * behind the file system (sys/ufs/ffs/journal.h).
+		 */
+		if (!mfs && nsecs >= (128LL << 20) / sectorsize)
+			nsecs -= MINIMUM(nsecs / 16, (64LL << 20) / sectorsize);
+	} else
 		nsecs = fssize_input;
 
 	if (nsecs > DL_GETPSIZE(pp) && !mfs)

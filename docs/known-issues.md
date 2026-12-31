@@ -298,9 +298,12 @@ first within each section.
   only on a card that was trimmed just before. Tried without effect: the
   power-off notification (byte 34), HPI (161), the controller's CLK_PWRSAVE.
   Bytes 162 and 163 (bit 0) can be written only once, ever: don't.
-- FFS writes blocks in no particular order and fsck repairs what a power cut
-  leaves; what was fsync()ed is there. Checked by cutting QEMU's power
-  (tests/fs/powercut.sh, trimming all the while), not on the real card.
+- A power cut: the metadata journal is replayed at the next mount (journal.md).
+  Only a partition with 8 MiB behind the file system has one; without it fsck
+  repairs, as before. Checked by cutting QEMU's power (tests/fs/powercut.sh,
+  trimming all the while), not on the real card.
+- With the journal every fsync() commits everything that changed, so programs
+  that fsync a lot (databases) are slower than without it.
 
 ## IPC / tty
 - FIFOs were tested on /tmp (tmpfs) only in this round, not on FFS.

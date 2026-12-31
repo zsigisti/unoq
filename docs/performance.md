@@ -165,8 +165,8 @@ Things to know before quoting this:
 
 - unoq is made for this one board, and Linux for everything. The Linux here is what Arduino ships,
   with its settings, not a tuned one.
-- unoq's FFS writes blocks in no particular order and relies on `fsck` after a power cut. ext4
-  has a journal, which likely costs it some of the time in the disk table. `fsync` waits for the card
+- When these were measured unoq's FFS had no journal and relied on `fsck` after a power cut. ext4
+  has one, which likely costs it some of the time in the disk table. `fsync` waits for the card
   on both.
 - unoq's `malloc` randomises less than OpenBSD's (see
   [below](#the-second-round-against-linux-2026-12-23-and-24)).

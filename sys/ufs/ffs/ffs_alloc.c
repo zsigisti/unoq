@@ -55,7 +55,10 @@ cg_done(struct ffsmount *ump, struct buf *bp, struct cg *cgp)
 	ump->um_fs->fs_fmod = 1;
 	/* fsck rebuilds the maps from the inodes, but it looks for inodes only
 	 * up to cg_initediblk: ffs_ialloc writes that one for real */
-	bdwrite_lazy(bp);
+	if (ump->um_j != NULL)
+		bdwrite_journal(bp);
+	else
+		bdwrite_lazy(bp);
 }
 
 /* frag-sized "block" helpers on the cg free map */
@@ -401,7 +404,7 @@ ffs_realloccg(struct inode *ip, daddr_t lbn, daddr_t bprev, int osize,
 	    numfrags(fs, nsize)) == 0) {
 		cg_done(ump, bp, cgp);
 		bgrow(obp, nsize);
-		bdwrite(obp);
+		ffs_dwrite(ip, obp);
 		DIP(ip)->di_blocks += btodb(nsize - osize);
 		ip->i_flag |= IN_MODIFIED;
 		*bnp = bprev;
@@ -420,7 +423,7 @@ ffs_realloccg(struct inode *ip, daddr_t lbn, daddr_t bprev, int osize,
 	BUF_SET(nbp, B_DONE);
 	BUF_SET(obp, B_INVAL);
 	brelse(obp);
-	bdwrite(nbp);
+	ffs_dwrite(ip, nbp);
 	ffs_blkfree(ump, bprev, osize);
 	DIP(ip)->di_blocks -= btodb(osize);
 	*bnp = nb;
@@ -441,6 +444,8 @@ ffs_blkfree(struct ffsmount *ump, daddr_t bno, long size)
 	bdiscard(ump->um_dev, fsbtodb(fs, bno), size);
 	if (ump->um_trimmed != NULL)
 		ump->um_trimmed[cg] = 0;
+	if (ffs_journal_free(ump, bno, size))
+		return;
 	if (cg_read(ump, cg, &bp, &cgp) != 0)
 		return;
 	uint8_t *map = cg_blksfree(cgp);
@@ -598,7 +603,7 @@ ffs_ialloc(struct inode *pip, mode_t mode, ino_t *inop)
 		}
 		if (newino) {
 			ump->um_fs->fs_fmod = 1;
-			bdwrite(bp);
+			ffs_mdwrite(ump, bp);
 		} else
 			cg_done(ump, bp, cgp);
 		*inop = (ino_t)cg * fs->fs_ipg + found;

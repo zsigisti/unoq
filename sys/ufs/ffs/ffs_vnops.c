@@ -685,6 +685,10 @@ static int
 ffs_fsync(struct vnode *vp)
 {
 	struct inode *ip = VTOI(vp);
+	if (ip->i_ump->um_j != NULL) {
+		ffs_commit(ip->i_ump);
+		return 0;
+	}
 	int err = ffs_iupdate(ip), e = bflush_fsync(ip->i_ump->um_dev);
 
 	return err ? err : e;
@@ -865,6 +869,8 @@ again:
 	mtx_leave(&mp->mnt_vmtx);
 out:
 	if (locked) {
+		if (mp->mnt_jcheck != NULL && p->p_fsdepth == 1)
+			mp->mnt_jcheck(mp);
 		p->p_fsdepth--;
 		srw_exit(&mp->mnt_lock);
 	}

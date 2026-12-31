@@ -45,7 +45,8 @@ Every number, the method and how to repeat it are in [performance.md](performanc
 What to know before quoting this:
 
 - **Part of the lead is bought.** unoq's `malloc` randomises less than OpenBSD's, and its file system
-  has no journal (see [Storage](#storage) and [Security](#security)).
+  had no journal when these were measured, which now makes `fsync` cost more (see
+  [Storage](#storage) and [Security](#security)).
 - **Linux's settings are Arduino's, not tuned.** The 2 ms sleep is the clearest case: Linux wakes
   59 us late and unoq 2.6 us, but Linux lets ordinary threads sleep up to 50 us longer on purpose, to
   save power. A program can turn that off (`PR_SET_TIMERSLACK`); we did not measure it that way.
@@ -106,7 +107,7 @@ Wi-Fi, Bluetooth and the modem processor need Qualcomm's firmware on both system
 | | unoq | Linux |
 |---|---|---|
 | File systems | FFS and tmpfs | ext4, Btrfs, FAT, exFAT, NFS, SquashFS, FUSE and more |
-| After a power cut | `fsck` repairs; what was `fsync`ed is there | the journal is replayed |
+| After a power cut | the metadata journal is replayed ([journal.md](journal.md)); what was `fsync`ed is there | the journal is replayed |
 | FAT partition (boot) | only with the `mtools` programs | mounted |
 | Software RAID, volumes | no | yes |
 | Disk encryption | no | not in Arduino's kernel (`DM_CRYPT` is off) |

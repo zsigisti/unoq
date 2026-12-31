@@ -88,29 +88,34 @@ case "$*" in
 	fi
 	;;
 esac
-# The other file systems in /etc/fstab: repair unclean ones, then mount.
+# The other file systems in /etc/fstab.  Mount first: the kernel brings one
+# with a journal up to date itself, which fsck would throw away.  Only what
+# still comes up read-only, unasked, is checked and mounted again.
 # The root is already mounted read-write (checked above): fsck must never
 # touch it behind the kernel's back, and it can't be mounted twice.
 if [ -s /etc/fstab ]; then
-	check= auto= devs=
 	while read -r dev mnt type opts freq pass; do
 		case $dev in ""|\#*) continue;; esac
 		[ "$mnt" = / ] && continue
-		[ "${pass:-0}" -gt 0 ] &&
-		    check="$check $mnt" devs="$devs ${dev%/*}/r${dev##*/}"
-		case ",$opts," in *,noauto,*) ;; *) auto="$auto $mnt";; esac
-	done < /etc/fstab
-	if [ -n "$check" ]; then
+		case ",$opts," in *,noauto,*) continue;; esac
+		mount $mnt || echo "rc: $mnt did not mount"
+		[ "${pass:-0}" -gt 0 ] || continue
+		case ",$opts," in *,ro,*) continue;; esac
+		case $(mount | grep " on $mnt ") in
+		*read-only*)	umount $mnt || continue;;
+		*" on "*)	continue;;
+		esac
 		# -p stops at damage it can't repair without losing something.
-		# Nobody is there to answer, and an unclean one mounts read-only.
-		fsck -p $check || for d in $devs; do
-			echo "rc: fsck -p failed, repairing $d"
-			fsck_ffs -y $d || echo "rc: $d is still damaged"
-		done
-	fi
-	for m in $auto; do
-		mount $m || echo "rc: $m did not mount"
-	done
+		# Nobody is there to answer, and an unclean one mounts
+		# read-only.
+		raw=${dev%/*}/r${dev##*/}
+		fsck_ffs -p $raw </dev/null || {
+			echo "rc: fsck -p failed, repairing $raw"
+			fsck_ffs -y $raw </dev/null ||
+			    echo "rc: $raw is still damaged"
+		}
+		mount $mnt || echo "rc: $mnt did not mount"
+	done < /etc/fstab
 fi
 
 # wall clock from the RTC counter and the saved offset (set it once with

@@ -1,9 +1,10 @@
 #!/bin/bash
 # Pull the plug on a disk-root system again and again while it writes, and
 # see that it always comes back by itself: root and /home read-write, no
-# file lost that nobody was touching or that was fsync()ed.  Kills QEMU, so everything the guest
-# wrote before the cut is there in order; what a real eMMC loses from its
-# own cache is not covered.
+# file lost that nobody was touching or that was fsync()ed, and nothing for
+# fsck to do once the journal is replayed (checked on a copy of the disk).
+# Kills QEMU, so everything the guest wrote before the cut is there in
+# order; what a real eMMC loses from its own cache is not covered.
 #
 #   tests/fs/powercut.sh [cuts per lane] [lanes]     (after make)
 #   KEEP=1 leaves the images and logs behind
@@ -64,6 +65,21 @@ for w in 1 2 3; do for d in /root /home; do
 	done
 	rm -rf $d/w$w
 done) & done; done
+for d in /root /home; do
+# big files (indirect blocks), cut short and removed; directories moving
+# about; removed files that are still open
+(while :; do
+	dd if=/dev/zero of=$d/big bs=64k count=200 2>/dev/null
+	dd if=/dev/zero of=$d/big bs=1k count=1 2>/dev/null
+	dd if=/dev/zero of=$d/big bs=64k count=40 seek=100 conv=notrunc 2>/dev/null
+	rm $d/big
+done) &
+(mkdir -p $d/p1 $d/p2; while :; do
+	mkdir $d/p1/sub && mv $d/p1/sub $d/p2/sub && rmdir $d/p2/sub
+	ln -s $d/p1 $d/p2/l; rm $d/p2/l
+done) &
+(dd if=/dev/zero of=$d/open bs=64k count=20 2>/dev/null; exec 5< $d/open; rm $d/open; sleep 1000) &
+done
 (while :; do sync; sleep 1; done) &
 # a block trimmed too early would come back full of zeros
 (while :; do fstrim -v -m 0 -a > /tmp/t 2>&1; echo "TRIM $? $(tail -1 /tmp/t)"; done) > /dev/console &
@@ -72,6 +88,26 @@ cd /; umount /mnt && echo INSTALL''ED; reboot
 G
 waitfor '^INSTALLED' "$T/install.log" 150 || { tail -20 "$T/install.log"; echo "FAIL install"; exit 1; }
 wait $q; exec 3>&-
+
+# mount the copy (the journal is replayed), unmount, check: any question
+# fsck asks is a fault
+esp "$T/check" "panic=reboot"
+checked() { # <image> <log>
+	local d=${1%/*} ok=1
+	mkdir -p "$d/check"; cp -r "$T/check/esp" "$d/check/"
+	cp --sparse=always "$1" "$d/check/disk.img"
+	rm -f "$d/check/in"; mkfifo "$d/check/in"
+	start "$d/check" "$2" "$d/check/in"
+	exec 4> "$d/check/in"
+	waitfor ':~# ' "$2" 90 || ok=
+	cat >&4 <<'G'
+for p in a b; do mount /dev/vd0$p /mnt && umount /mnt; fsck_ffs -fn /dev/rvd0$p; done; echo CHECK''ED; reboot
+G
+	waitfor '^CHECKED' "$2" 90 || ok=
+	wait $q; exec 4>&-
+	[ "$(grep -ac 'Phase 5' "$2")" = 2 ] &&
+	    ! grep -aqE '\? no|CANNOT|UNEXPECTED|run fsck' "$2" && [ -n "$ok" ]
+}
 
 # --- the cuts
 lane() {
@@ -96,6 +132,11 @@ lane() {
 		fi
 		sleep $((RANDOM % 4 + 1)).$((RANDOM % 10))
 		kill -9 $q; wait $q 2>/dev/null
+		if ! checked "$d/disk.img" "$d/$c.check.log"; then
+			echo "FAIL lane $1 cut $c: fsck after replay ($d/$c.check.log)"
+			bad=1; tr -d '\r' < "$d/$c.check.log" | grep -a -B3 '?' | head -40
+			break
+		fi
 	done
 	[ $bad = 0 ] && echo "PASS lane $1: $cuts cuts, $repaired root repairs"
 	return $bad

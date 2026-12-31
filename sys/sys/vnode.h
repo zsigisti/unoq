@@ -165,6 +165,11 @@ struct mount {
 	int		 (*mnt_unmount)(struct mount *);
 	/* optional: tell the disk what is free in one group (sys/fstrim.h) */
 	int		 (*mnt_trim)(struct mount *, struct fs_trim *);
+	/* a journaled one: commits.  jcheck is called as the exclusive hold
+	 * ends, with the file system consistent, and commits if it is due;
+	 * the syncer calls mnt_sync where jpending says so */
+	void		 (*mnt_jcheck)(struct mount *);
+	int		 (*mnt_jpending)(struct mount *);
 	int		 (*mnt_shutdown)(struct mount *);	/* reboot: leave clean */
 	struct srwlock	 mnt_lock;	/* the file system (see above) */
 	struct mutex	 mnt_vmtx;	/* vnode cache, last references */
@@ -286,6 +291,7 @@ int	vopw_getpages(struct vnode *, off_t, int, paddr_t *);
 int	vopw_pagein(struct vnode *, off_t, int, paddr_t);	/* uvn_fill */
 int	vopw_flushpages(struct vnode *, off_t from, off_t to, char *buf);
 int	vfs_sync_mount(struct mount *);		/* mnt_sync, locked */
+void	vfs_commit_journals(void);		/* the syncer's part */
 int	vfs_trim_mount(struct mount *, struct fs_trim *); /* mnt_trim, locked */
 int	vfs_statfs_mount(struct mount *, void *);	/* mnt_statfs, locked */
 #endif

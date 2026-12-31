@@ -17,6 +17,7 @@
 #include <sys/conf.h>
 #include <sys/lock.h>
 #include <sys/hash.h>
+#include <sys/vnode.h>
 #include <uvm/uvm_page.h>
 #include <machine/bootinfo.h>
 
@@ -69,6 +70,8 @@ static struct dirtytree	 dirtyrb = RB_INITIALIZER(&dirtyrb);
 
 static LIST_HEAD(, buf)	 bufinval;	/* invalid buffers: no bucket */
 static TAILQ_HEAD(freelist_head, buf) freelist = TAILQ_HEAD_INITIALIZER(freelist);
+/* idle B_JOURNAL buffers: cached, but nobody may write or reuse them */
+static struct freelist_head jlist = TAILQ_HEAD_INITIALIZER(jlist);
 static int		 nbufs, ndirty;
 static size_t		 bufbytes;	/* b_bufsize summed over all buffers */
 extern int		 physmem;
@@ -130,6 +133,27 @@ bundirty(struct buf *bp)
 		BUF_CLR(bp, B_DELWRI | B_LAZY);
 		RB_REMOVE(dirtytree, &dirtyrb, bp);
 		CNT_ADD(ndirty, -1);
+	}
+}
+
+/* an idle buffer leaves whichever list it is on */
+static void
+bunlist(struct buf *bp)
+{
+	BC_ASSERT();
+	if (bp->b_flags & B_JOURNAL)
+		TAILQ_REMOVE(&jlist, bp, b_lru);
+	else
+		TAILQ_REMOVE(&freelist, bp, b_lru);
+}
+
+static void
+bunjournal(struct buf *bp)
+{
+	BC_ASSERT();
+	if (bp->b_flags & B_JOURNAL) {
+		BUF_CLR(bp, B_JOURNAL);
+		bp->b_jlen = 0;
 	}
 }
 
@@ -397,12 +421,17 @@ getblk(dev_t dev, daddr_t blkno, size_t size)
 				msleep(bp, &bcache_mtx, 0, "getblk", 0);
 				continue;
 			}
-			TAILQ_REMOVE(&freelist, bp, b_lru);
+			bunlist(bp);
 			BUF_SET(bp, B_BUSY);
 			mtx_leave(&bcache_mtx);
 			if (nbp != NULL)	/* lost a race: give it back */
 				brelse(nbp);
-			if (bp->b_bcount != size) {
+			if (bp->b_bcount != size && (bp->b_flags & B_JOURNAL)) {
+				/* may not be written yet: resize in place */
+				if (size > bp->b_bcount)
+					bgrow(bp, size);
+				bp->b_bcount = size;
+			} else if (bp->b_bcount != size) {
 				/* size changed (FFS fragments): flush, redo */
 				if (bp->b_flags & B_DELWRI) {
 					bwrite(bp);
@@ -731,6 +760,11 @@ bwrite_run(struct buf **run, int n)
 int
 bwrite(struct buf *bp)
 {
+	if (bp->b_flags & B_JOURNAL) {	/* the caller means now */
+		mtx_enter(&bcache_mtx);
+		bunjournal(bp);
+		mtx_leave(&bcache_mtx);
+	}
 	bp->b_doff = 0;		/* the caller may have changed any of it */
 	bp->b_dend = bp->b_bcount;
 	return bwrite_run(&bp, 1);
@@ -746,7 +780,9 @@ bawrite(struct buf *bp)
 static void
 bdirty(struct buf *bp, size_t off, size_t len, int lazy)
 {
-	if (!(bp->b_flags & B_DELWRI)) {
+	if (bp->b_flags & B_JOURNAL) {
+		/* goes home after the journal, all of it */
+	} else if (!(bp->b_flags & B_DELWRI)) {
 		bp->b_doff = off;
 		bp->b_dend = off + len;
 		mtx_enter(&bcache_mtx);
@@ -799,11 +835,14 @@ brelse(struct buf *bp)
 	if (bp->b_flags & B_INVAL) {
 		/* an invalidated buffer has nothing left to write */
 		bundirty(bp);
+		bunjournal(bp);
 		bremhash(bp);
 		LIST_INSERT_HEAD(&bufinval, bp, b_hash);
 		bp->b_dev = NODEV;
 		TAILQ_INSERT_HEAD(&freelist, bp, b_lru);
-	} else
+	} else if (bp->b_flags & B_JOURNAL)
+		TAILQ_INSERT_TAIL(&jlist, bp, b_lru);
+	else
 		TAILQ_INSERT_TAIL(&freelist, bp, b_lru);
 	wanted = __atomic_fetch_and(&bp->b_flags,
 	    ~(B_BUSY | B_WANTED | B_ASYNC), __ATOMIC_ACQ_REL) & B_WANTED;
@@ -906,7 +945,8 @@ binvalidate(struct buf *bp)
 	bremhash(bp);
 	LIST_INSERT_HEAD(&bufinval, bp, b_hash);
 	bp->b_dev = NODEV;
-	TAILQ_REMOVE(&freelist, bp, b_lru);
+	bunlist(bp);
+	bunjournal(bp);
 	TAILQ_INSERT_HEAD(&freelist, bp, b_lru);
 }
 
@@ -962,6 +1002,87 @@ again:
 	mtx_leave(&bcache_mtx);
 }
 
+/* Changed metadata of a journaled file system. */
+void
+bdwrite_journal(struct buf *bp)
+{
+	mtx_enter(&bcache_mtx);
+	bundirty(bp);
+	BUF_SET(bp, B_JOURNAL | B_DONE);
+	bp->b_jlen = bp->b_bcount;
+	mtx_leave(&bcache_mtx);
+	brelse(bp);
+}
+
+/*
+ * Up to max of dev's journaled buffers, busy, for the caller to copy and
+ * give to bj_done().  Returns how many.
+ */
+int
+bj_collect(dev_t dev, struct buf **vec, int max)
+{
+	struct buf *bp, *nbp;
+	int n = 0;
+
+	mtx_enter(&bcache_mtx);
+	TAILQ_FOREACH_SAFE(bp, &jlist, b_lru, nbp) {
+		if (n == max)
+			break;
+		if (bp->b_dev != dev)
+			continue;
+		TAILQ_REMOVE(&jlist, bp, b_lru);
+		BUF_SET(bp, B_BUSY);
+		vec[n++] = bp;
+	}
+	mtx_leave(&bcache_mtx);
+	return n;
+}
+
+void
+bj_done(struct buf *bp)
+{
+	mtx_enter(&bcache_mtx);
+	bunjournal(bp);
+	mtx_leave(&bcache_mtx);
+	bdwrite(bp);
+}
+
+/* Bytes of dev waiting for the journal (idle buffers). */
+size_t
+bj_bytes(dev_t dev)
+{
+	struct buf *bp;
+	size_t n = 0;
+
+	mtx_enter(&bcache_mtx);
+	TAILQ_FOREACH(bp, &jlist, b_lru)
+		if (bp->b_dev == dev)
+			n += bp->b_jlen;
+	mtx_leave(&bcache_mtx);
+	return n;
+}
+
+/*
+ * Write n busy buffers, adjacent on the disk, and drop them from the cache:
+ * the journal, which is only read after a crash.
+ */
+int
+bwrite_through(struct buf **run, int n)
+{
+	int err = 0, e;
+
+	for (int i = 0; i < n; i++)
+		BUF_CLR(run[i], B_READ | B_ASYNC);
+	bstrategy_run(run, n);
+	for (int i = 0; i < n; i++) {
+		if ((e = biowait(run[i])) != 0)
+			err = e;
+		BUF_SET(run[i], B_INVAL);
+		brelse(run[i]);
+	}
+	return err;
+}
+
 void
 bufsync(void)
 {
@@ -976,6 +1097,7 @@ syncer(void *arg)
 	for (;;) {
 		static int chan;
 		tsleep(&chan, 0, "syncer", 5 * hz);
+		vfs_commit_journals();
 		if (ndirty)
 			bufsync();
 	}
