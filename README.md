@@ -25,14 +25,6 @@ Install it on a board, or update one, from a Linux PC with the board plugged in
 curl -fsSL https://raw.githubusercontent.com/zsigisti/unoq/main/install.sh | bash
 ```
 
-Or build it yourself:
-
-```sh
-tools/build-userland.sh        # OpenBSD libs and programs, packed into a ramdisk
-make                           # kernel + EFI loader, ramdisk embedded
-tools/qemu-run.sh 40 input.txt # boot it in QEMU and type input.txt into the shell
-```
-
 - **OpenBSD ABI:** the kernel speaks OpenBSD's arm64 syscall interface, so libc, ksh, tmux,
   tcpdump and dhcpleased are built from OpenBSD's sources ([details](#design)). The few
   changes, a faster `malloc` above all, are in `patches/openbsd/`.
