@@ -99,6 +99,7 @@ NETOBJS	 = $(filter $(OBJ)/sys/net/% $(OBJ)/sys/netinet/% $(OBJ)/sys/netinet6/% 
 	   $(OBJ)/sys/kern/uipc_% $(OBJ)/sys/kern/sys_socket.c.o \
 	   $(OBJ)/sys/kern/kern_pfcompat.c.o $(OBJ)/sys/kern/kern_pledge.c.o $(OBJ)/sys/kern/subr_tree.c.o \
 	   $(OBJ)/sys/kern/kern_event.c.o $(OBJ)/sys/kern/kern_ktrace.c.o \
+	   $(OBJ)/sys/kern/subr_log.c.o \
 	   $(OBJ)/sys/dev/virtio/vionet.c.o, $(KOBJS))
 $(NETOBJS): KCFLAGS += $(NETCFLAGS)
 # sends mbufs, but is our own: with all warnings

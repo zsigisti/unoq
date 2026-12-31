@@ -167,6 +167,7 @@ vfs_init_root(void)
 
 	mount_on("/dev", tmpfs_mount("dev", 0755));
 	make_node("/dev/console", VCHR, 0600, makedev(CDEV_CONS, 0));
+	make_node("/dev/klog", VCHR, 0600, makedev(CDEV_KLOG, 0));
 	make_node("/dev/ttyS0", VCHR, 0600, makedev(CDEV_CONS, 0));
 	make_node("/dev/tty", VCHR, 0666, makedev(CDEV_CTTY, 0));
 	make_node("/dev/null", VCHR, 0666, makedev(CDEV_MEM, 2));
@@ -322,6 +323,7 @@ main(void)
 	khash_init();
 	uvm_init();
 	cdev_init();
+	log_init();
 	disk_init();
 	sched_init();
 	{

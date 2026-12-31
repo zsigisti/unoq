@@ -24,10 +24,56 @@ cn_register(struct consdev *cn)
 		cons[ncons++] = cn;
 }
 
+/*
+ * /dev/klog's ring: what the kernel printed, without the terminal output that
+ * the message buffer also holds.  The counters run freely; a reader that falls
+ * behind loses the oldest text.
+ */
+static char		klog_buf[32768];
+static uint32_t		klog_w, klog_r;		/* prf_lock */
+
+static uint64_t
+prf_enter(void)
+{
+	uint64_t daif = intr_disable();
+
+	while (__atomic_exchange_n(&prf_lock, 1, __ATOMIC_ACQUIRE))
+		;
+	return daif;
+}
+
+static void
+prf_leave(uint64_t daif)
+{
+	__atomic_store_n(&prf_lock, 0, __ATOMIC_RELEASE);
+	intr_restore(daif);
+}
+
+size_t
+klog_read(char *buf, size_t len)
+{
+	uint64_t daif = prf_enter();
+	size_t n;
+
+	for (n = 0; n < len && klog_r != klog_w; n++)
+		buf[n] = klog_buf[klog_r++ % sizeof(klog_buf)];
+	prf_leave(daif);
+	return n;
+}
+
+size_t
+klog_avail(void)
+{
+	return klog_w - klog_r;
+}
+
 static void
 cnputc_raw(int c)
 {
 	msgbuf_putc(c);
+	klog_buf[klog_w++ % sizeof(klog_buf)] = c;
+	if (klog_w - klog_r > sizeof(klog_buf))
+		klog_r = klog_w - sizeof(klog_buf);
 	for (int i = 0; i < ncons; i++) {
 		if (c == '\n')
 			cons[i]->cn_putc(cons[i]->cn_arg, '\r');

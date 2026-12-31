@@ -165,6 +165,7 @@ umask 077
 # base.tgz keeps the local master.passwd and group)
 for u in '_tcpdump:76:tcpdump privsep' '_dhcp:77:DHCP programs' \
     '_slaacd:115:SLAAC daemon' '_ntp:83:NTP Daemon' \
+    '_syslogd:73:Syslog Daemon' \
     'sshd:27:sshd privsep'; do
 	n=${u%%:*}; id=${u#*:}; gecos=${id#*:}; id=${id%%:*}
 	grep -q "^$n:" /etc/master.passwd || echo \
@@ -173,6 +174,17 @@ for u in '_tcpdump:76:tcpdump privsep' '_dhcp:77:DHCP programs' \
 done
 pwd_mkdb -p /etc/master.passwd 2>/dev/null
 umask 022
+
+# The system log, before anything that has something to say.  syslogd does
+# not make its files, so make the ones that are missing.
+if yes "$syslogd" && [ -x /usr/sbin/syslogd ]; then
+	mkdir -p /var/log /var/cron /var/run /var/empty
+	for f in /var/log/messages:644 /var/log/daemon:640 \
+	    /var/log/authlog:640 /var/log/secure:600 /var/cron/log:600; do
+		[ -f ${f%:*} ] || { : > ${f%:*}; chmod ${f#*:} ${f%:*}; }
+	done
+	/usr/sbin/syslogd
+fi
 
 # Packet filter first, as OpenBSD does: no interface is up without the
 # rules.  When the rule set doesn't load, a block-all fallback keeps only

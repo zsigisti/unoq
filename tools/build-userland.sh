@@ -102,6 +102,16 @@ extra_ntpd() {
 	cp etc/ntpd.conf $R/etc/
 	mkdir -p $R/etc/ssl && cp etc/cert.pem $R/etc/ssl/
 }
+# syslogd(8) and the small part of it that stays root, the rotation of its
+# files, and logger(1)
+extra_syslogd() {
+	$B prog usr.sbin/syslogd/syslogd --hard --out $R/usr/sbin/syslogd >/dev/null 2>&1 &&
+	mkdir -p $R/usr/libexec &&
+	$B prog usr.sbin/syslogd/syslogd-parent --hard --out $R/usr/libexec/syslogd-parent >/dev/null 2>&1 &&
+	$B prog usr.bin/newsyslog --out $R/usr/bin/newsyslog >/dev/null 2>&1 &&
+	$B prog usr.bin/logger --out $R/usr/bin/logger >/dev/null 2>&1 || return 1
+	cp etc/syslog.conf etc/newsyslog.conf $R/etc/
+}
 # OpenSSH: server and client
 extra_ssh() {
 	mkdir -p $R/usr/libexec $R/etc/ssh
@@ -360,7 +370,7 @@ extra_nettests() {
 # link flags for programs that need more than libc
 
 rm -rf "${R:?}"; mkdir -p $R/bin $R/sbin $R/usr/bin $R/usr/sbin $R/etc $R/root $R/tmp \
-    $R/var/run $R/var/log $R/var/db $R/var/empty $R/mnt $R/dev
+    $R/var/run $R/var/log $R/var/db $R/var/empty $R/var/cron $R/mnt $R/dev
 : > $R/var/run/utmp; : > $R/var/log/wtmp
 tools/xcc -O2 -Wall -o $R/sbin/init userland/init/init.c
 $B prog bin/ksh --out $R/bin/ksh

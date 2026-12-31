@@ -40,20 +40,6 @@ sys_getentropy(SYSARGS)
 }
 
 int
-sys_sendsyslog(SYSARGS)
-{
-	char buf[256];
-	size_t n = MIN((size_t)args[1], sizeof(buf) - 1);
-	int err;
-
-	if ((err = copyin((void *)args[0], buf, n)) != 0)
-		return err;
-	buf[n] = 0;
-	printf("syslog: %s%s", buf, (n && buf[n - 1] == '\n') ? "" : "\n");
-	return 0;
-}
-
-int
 sys_sched_yield(SYSARGS)
 {
 	yield();
