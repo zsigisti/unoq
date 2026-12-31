@@ -5,4 +5,6 @@ PermitRootLogin prohibit-password
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 AuthorizedKeysFile .ssh/authorized_keys
+# welcome(1), from /etc/profile, shows /etc/motd
+PrintMotd no
 Subsystem sftp /usr/libexec/sftp-server

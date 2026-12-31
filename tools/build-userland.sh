@@ -424,6 +424,7 @@ cp etc/rc etc/rc.conf etc/profile etc/master.passwd etc/group etc/login.conf \
 chmod 600 $R/etc/master.passwd
 echo "$P" > $R/etc/unoq.profile
 install -m 755 etc/verify.sh $R/usr/sbin/unoq-verify
+install -m 755 etc/welcome.sh $R/usr/bin/welcome
 [ -n "$fail" ] && echo "failed:$fail"
 
 # manifest for unoq-verify: hassh64 of every file, from a host build

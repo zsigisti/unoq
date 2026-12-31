@@ -6,3 +6,13 @@ export LC_CTYPE
 # packages and duo (the MCU+CPU app platform) install their programs here
 PATH=$PATH:/usr/local/bin:/usr/local/sbin
 export PATH
+# an interactive shell keeps its history, and says hello at login
+case $- in
+*i*)	HISTFILE=$HOME/.ksh_history
+	HISTSIZE=5000
+	HISTCONTROL=ignoredups
+	export HISTFILE HISTSIZE HISTCONTROL
+	[ -n "$TMUX" ] || [ -e $HOME/.hushlogin ] || [ ! -x /usr/bin/welcome ] ||
+	    welcome
+	;;
+esac
