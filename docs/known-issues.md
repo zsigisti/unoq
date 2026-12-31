@@ -301,7 +301,8 @@ first within each section.
 - A power cut: the metadata journal is replayed at the next mount (journal.md).
   Only a partition with 8 MiB behind the file system has one; without it fsck
   repairs, as before. Checked by cutting QEMU's power (tests/fs/powercut.sh,
-  trimming all the while), not on the real card.
+  trimming all the while) and by resetting the board without syncing, not yet
+  by pulling the real card's power.
 - With the journal every fsync() commits everything that changed, so programs
   that fsync a lot (databases) are slower than without it.
 

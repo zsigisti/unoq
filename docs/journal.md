@@ -52,4 +52,7 @@ program that `fsync`s every file did about half as many.
 
 `tests/fs/powercut.sh` kills QEMU while files are written, moved, truncated
 and removed, then mounts a copy of the disk and checks that `fsck_ffs -fn`
-finds nothing. A real card losing its own write cache is not covered.
+finds nothing. On the board (2026-12-31) the CPU was reset in the middle of
+such a load without syncing (`reboot -nq`): the journal was replayed, every
+`fsync`ed file was whole and `fsck_ffs -fn` found nothing. Pulling the power,
+where the card can lose its write cache, has not been tried.
