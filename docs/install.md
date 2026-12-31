@@ -32,12 +32,24 @@ It goes into `~/.local/share/unoq`, with a link in `~/.local/bin`.
 ## A board that runs unoq
 
 1. `/`, `/home` and the boot partition are copied to the PC and read back.
-2. The new system is unpacked over the old one and every file checked. Settings
-   (`*.local`, `hostname.*`), accounts, packages and `/home` stay.
+2. The new system is unpacked (`tools/unpack.sh`) and every file checked. What you changed
+   stays as it is, see below.
 3. The new kernel is started once. Only when it answers and has the disk does it become the default.
    Otherwise the old kernel starts at the next reset; the programs are then the new ones already.
 
-Tested on a board on 2026-12-30: about 2 minutes with 1.6 GB in use.
+**Your changes.** An update only replaces files that are still as a release shipped them
+(`/etc/unoq.manifest` has their hashes). `/home`, `/root`, `/var`, accounts, packages and the
+files you added are not touched.
+
+- A file you edited or removed stays that way, a program as well as a setting. If the release
+  changed it too, its version is put next to yours as `FILE.new`; the installer names both.
+- A symlink that exists stays.
+- Everything in `/etc`, and every directory, keeps the owner and mode you gave it.
+
+A removed symlink comes back: releases keep no record of them.
+
+Tested on a board on 2026-12-31: about 2 minutes with 1.6 GB in use, with edited files in
+`/etc` kept.
 
 ## A board with Arduino's Linux
 

@@ -666,10 +666,16 @@ def update(b, rel, old, opt):
     head('Update')
     b.put(rel['base'], '/tmp/base.tgz', 'Sending the system')
     b.put(rel['efi'], '/tmp/unoq.efi', 'Sending the kernel')
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'unpack.sh'), 'rb') as f:
+        b.put_text(f.read(), '/tmp/unpack.sh')
     with Spinner('Installing the system'):
-        b.sh('set -e; cd /; tar -xzpf /tmp/base.tgz; rm /tmp/base.tgz; sync', 600)
+        said = b.sh('ksh /tmp/unpack.sh /tmp/base.tgz && rm /tmp/unpack.sh', 600)
+        kept = re.findall(r'^keep (/.*?)\r?$', said, re.M)
+        new = re.findall(r'^new (/.*?)\r?$', said, re.M)
         out, st = b.sh('unoq-verify', 300, check=False)
-        if st != 0:
+        # the user's files differ from the release, and should
+        bad = set(re.findall(r'^differs: (.*?)\r?$', out, re.M)) - set(kept)
+        if st != 0 and (bad or 'files checked' not in out):
             raise Stop('The files on the board differ from the release:\n%s\n'
                        'The old kernel is still the default. Backup: %s' % (out.strip(), d))
         b.sh('''set -e; E=/dev/%si
@@ -677,6 +683,10 @@ mcopy -D o -o -i $E /tmp/unoq.efi ::/EFI/unoq/unoq.efi </dev/null
 : >/tmp/try; mcopy -D o -o -i $E /tmp/try ::/EFI/unoq/try </dev/null
 rm /tmp/unoq.efi; sync''' % DISK, 300)
     ok('System installed and checked')
+    for f in kept:
+        note('left as you had it: %s' % f)
+    for f in new:
+        note('the release changed that one too, its version is in %s' % f)
     with Spinner('Starting the new kernel, once'):
         b.reboot()
         up = b.wait(300)
@@ -1128,8 +1138,8 @@ def run(opt, tmp):
         note('The board can be %s' % ('updated' if kind == 'unoq' else 'installed'))
         return
     if kind == 'unoq':
-        note('/, /home and the boot partition are backed up first; settings, accounts and '
-             'packages stay')
+        note('/, /home and the boot partition are backed up first; your files, settings, '
+             'accounts and packages stay as they are')
         if not opt.yes and not ask('Update %s to %s?' % (old.split('-')[1], tag[-7:])):
             raise Stop('Not updated.' if sys.stdin.isatty() else
                        'There is no terminal to ask on; --yes updates without asking.')

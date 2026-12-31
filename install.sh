@@ -30,7 +30,7 @@ main() {
 	sha=$(curl -fsSL "https://github.com/$repo.git/info/refs?service=git-upload-pack" |
 	    tr -d '\0' | sed -n 's/^.*\([0-9a-f]\{40\}\) refs\/heads\/main$/\1/p') || sha=
 	raw=${UNOQ_RAW:-https://raw.githubusercontent.com/$repo/${sha:-main}}
-	for f in install.py con.py; do
+	for f in install.py con.py unpack.sh; do
 		curl -fsSL "$raw/tools/$f" -o "$tmp/$f" ||
 		    { say "can't download $f"; exit 1; }
 	done

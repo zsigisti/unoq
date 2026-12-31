@@ -8,7 +8,7 @@
 cd "$(dirname "$0")/../.." || exit 1
 REL=$(realpath "${1:-obj/base}"); ESP_TGZ=${ESP_TGZ:-../backup/esp.tgz}
 [ -f "$ESP_TGZ" ] || { echo "SKIP no $ESP_TGZ"; exit 0; }
-T=$(mktemp -d "${TMPDIR:-/var/tmp}/unoq-install.XXXXXX"); fails=0
+T=$(mktemp -d "${TMPDIR:-/var/tmp}/unoq-qemu.XXXXXX"); fails=0
 trap 'kill $(cat $T/qemu.pid 2>/dev/null) 2>/dev/null; [ -n "$KEEP" ] || rm -rf "$T"' EXIT
 pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; fails=$((fails + 1)); }
@@ -149,9 +149,39 @@ check "GPT is valid" sgdisk -v "$T/disk.img"
 sgdisk -p "$T/disk.img" | tail -3
 
 board 'echo mine >/etc/rc.conf.local; echo hello >/home/file; sync' >/dev/null
+# what a user can do to shipped files.  A manifest entry changed to match (or
+# not) plays the part of an older release.
+board 'set -e
+as_shipped() { h=$(hassh64 -f $1); sed -i "s|^.* $1\$|${h%% *} $1|" /etc/unoq.manifest; }
+echo "# mine" >>/etc/rc.conf
+rm /etc/ntpd.conf
+chmod 600 /etc/services
+echo "# old release" >>/etc/profile; chmod 600 /etc/profile; as_shipped /etc/profile
+echo "# mine" >>/etc/hosts
+sed -i "s|^.* /etc/hosts\$|0000000000000000 /etc/hosts|" /etc/unoq.manifest
+rm /usr/bin/uptime; ln -s /bin/ls /usr/bin/uptime
+sync' >/dev/null
 inst - third --force && pass "update" || fail "update"
 check "update: backup has /home" sh -c "zstd -dcq $T/backup/*-files/home.tar.zst | tar -xO ./file | grep -qx hello"
 check "update: backup has /" sh -c "zstd -dcq $T/backup/*-files/root.tar.zst | tar -tf - | grep -qx ./etc/rc"
 board 'cat /etc/rc.conf.local /home/file' >"$T/state"
 check "update: settings and /home kept" sh -c "grep -qx mine $T/state && grep -qx hello $T/state"
+board 'grep -qx "# mine" /etc/rc.conf && echo edit-kept
+[ -e /etc/rc.conf.new ] || echo no-needless-new
+[ -e /etc/ntpd.conf ] || echo removed-stays
+[ $(stat -f %Lp /etc/services) = 600 ] && echo mode-untouched
+grep -q "old release" /etc/profile || echo unedited-replaced
+[ $(stat -f %Lp /etc/profile) = 600 ] && echo mode-kept
+grep -qx "# mine" /etc/hosts && echo conflict-kept
+[ -f /etc/hosts.new ] && ! grep -q mine /etc/hosts.new && echo conflict-new
+[ $(stat -f %Y /usr/bin/uptime) = /bin/ls ] && echo link-kept
+[ -e /var/unoq-update ] || [ -e /var/db/unoq-update.manifest ] || echo nothing-left
+unoq-verify || true' >"$T/state"
+for c in edit-kept no-needless-new removed-stays mode-untouched unedited-replaced mode-kept \
+    conflict-kept conflict-new link-kept nothing-left; do
+	check "update: $c" grep -q "^$c" "$T/state"
+done
+check "update: only the user's files differ" test "$(grep '^differs:' "$T/state" |
+    tr -d '\r' | cut -d' ' -f2 | paste -sd' ')" = "/etc/hosts /etc/ntpd.conf /etc/rc.conf"
+check "update: it says what it kept" grep -q 'left as you had it: /etc/rc.conf' "$T/third.log"
 [ $fails = 0 ] && echo "install: all passed" || { echo "install: $fails failed, logs in $T"; KEEP=1; exit 1; }
