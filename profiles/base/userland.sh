@@ -14,5 +14,5 @@ USBIN="pwd_mkdb arp dhcpleasectl tcpdump gpioctl"
 UBIN="login su w mg top tput basename cmp compress cut diff dirname du env false find grep head hexdump id
     nice printf readlink sed seq sort stat tail tee time touch tr true
     uname uniq uudecode uuencode wc which xargs yes
-    ipcs ipcrm script tmux netstat nc vmstat"
+    ipcs ipcrm script tmux netstat nc vmstat awk pkill"
 EXTRAS="less vi hassh64 emmcctl fstrim btd play audiotest pledgetest modemd ntpd ssh kmemstat waitstat mtools locale thrtest ipctests nettests kqtest devkqtest ktrace pttest polltest malloctest dynlink pkg swaptest glocktest flocktest fcntltest nameracetest churntest storetest fsynctest parreadtest rwmix forktest thrmemtest hugetest reaptest sigiotest memtest rawtest linux leaksoak schedtest preempttest intrload regtest strtest smpstress filemaptest sharemaptest tmpfstest abitest clocktest idletest"

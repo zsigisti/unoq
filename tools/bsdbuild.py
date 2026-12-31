@@ -174,12 +174,12 @@ def build(kind, d, name=None, out=None, extra=(), libs=()):
                 link.symlink_to(sib)
         cross = ' '.join(BASE[:5] + ['-D__OpenBSD__'])
         env = dict(os.environ, MAKEOBJDIR=str(gdir))
+        gvars = ['CC=' + cross, 'CPP=' + cross + ' -E', 'HOSTCC=cc',
+                 'AWK=awk', 'YACC=' + str(OBJ / 'host' / 'yacc'),
+                 'HOSTCFLAGS=-O1 -I' + str(d) + ' -I' + str(gdir)]
         r = subprocess.run(['bmake', '-m', str(MK), '-C', str(d),
                             'MACHINE=arm64', 'MACHINE_ARCH=aarch64',
-                            'MACHINE_CPU=aarch64', 'CC=' + cross,
-                            'CPP=' + cross + ' -E', 'HOSTCC=cc',
-                            'AWK=awk', 'HOSTCFLAGS=-O1 -I' + str(d) +
-                            ' -I' + str(gdir), *extra, *gens],
+                            'MACHINE_CPU=aarch64', *gvars, *extra, *gens],
                            env=env, capture_output=True, text=True)
         if r.returncode:
             sys.exit(f'generating {gens} failed:\n{r.stdout}\n{r.stderr}')
@@ -238,7 +238,9 @@ def build(kind, d, name=None, out=None, extra=(), libs=()):
             gdir = outdir / 'gen'
             gdir.mkdir(parents=True, exist_ok=True)
             r = subprocess.run(['bmake', '-m', str(MK), '-C', str(d),
-                                'MACHINE=arm64', *extra, s],
+                                'MACHINE=arm64', 'HOSTCC=cc',
+                                'HOSTCFLAGS=-O1 -DHAS_ISBLANK -I' + str(d) +
+                                ' -I' + str(gdir), *extra, s],
                                env=dict(os.environ, MAKEOBJDIR=str(gdir)),
                                capture_output=True, text=True)
             if r.returncode == 0 and (gdir / s).exists():

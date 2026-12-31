@@ -13,7 +13,7 @@ R=$O/root
 
 # --- shared: sysroot and libraries -------------------------------------
 if [ ! -f obj/mirror/.stamp ] ||
-    [ -n "$(find patches tools/mkmirror.sh -newer obj/mirror/.stamp)" ]; then
+    [ -n "$(find contrib/openbsd patches tools/mkmirror.sh -newer obj/mirror/.stamp)" ]; then
 	tools/mkmirror.sh
 fi
 tools/mksysroot.sh
@@ -389,6 +389,7 @@ lnk chmod bin chgrp
 lnk md5 bin sha1 sha256 sha512 cksum
 lnk pax bin tar cpio
 lnk w usr/bin uptime
+lnk pkill usr/bin pgrep
 lnk compress usr/bin gzip gunzip gzcat zcat uncompress
 lnk uudecode usr/bin b64decode
 lnk uuencode usr/bin b64encode
