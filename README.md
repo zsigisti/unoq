@@ -90,7 +90,7 @@ Measured on the board unless it says QEMU.
 | Area | QEMU | Board |
 |---|---|---|
 | Boot, SMP (4 CPUs), threads | yes | yes |
-| eMMC (ADMA2 DMA, PIO fallback), FFS root and `/home` | yes | yes (HS400, DMA 240 MB/s raw read) |
+| eMMC (ADMA2 DMA, PIO fallback), FFS with a metadata journal | yes | yes (HS400, DMA 240 MB/s raw read) |
 | pty, FIFO, SysV IPC, fd passing, kqueue, tmux | yes | yes |
 | Swap (anonymous pages, `swapctl(2)` in OpenBSD's ABI) | yes | yes |
 | TCP/UDP, DHCP, resolvd, tcpdump | yes (`vio0`) | yes, over `ecm0` (USB CDC-NCM) |

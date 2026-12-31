@@ -141,12 +141,14 @@ grep -q 'was interrupted' "$T/second.log" && pass "it was noticed" || fail "it w
 check "no second backup" test "$(ls "$T/backup" | wc -l)" = 1
 board 'mount; unoq-verify | tail -1; mdir -b -i /dev/vd0i ::/loader/entries' >"$T/state"
 check "root on the disk" grep -q '^/dev/vd0a on / ' "$T/state"
-check "/home on the disk" grep -q '^/dev/vd0d on /home ' "$T/state"
+check "one partition" sh -c "! grep -q ' on /home ' $T/state"
 check "files are right" grep -q ' 0 differ' "$T/state"
 check "only our boot entry" test "$(grep -c '^::/loader/entries/..*conf' "$T/state")" = 1
 check "arduq installed" "$T/home/.local/bin/arduq" -h
 check "GPT is valid" sgdisk -v "$T/disk.img"
 sgdisk -p "$T/disk.img" | tail -3
+check "the two Linux partitions are one" test "$(sgdisk -p "$T/disk.img" | grep -c ' userdata$')" = 0
+check "it has a journal" grep -q 'ffs: /dev/vd0a: new .* journal' "$T/console.log"
 
 board 'echo mine >/etc/rc.conf.local; echo hello >/home/file; sync' >/dev/null
 # what a user can do to shipped files.  A manifest entry changed to match (or
@@ -162,7 +164,7 @@ sed -i "s|^.* /etc/hosts\$|0000000000000000 /etc/hosts|" /etc/unoq.manifest
 rm /usr/bin/uptime; ln -s /bin/ls /usr/bin/uptime
 sync' >/dev/null
 inst - third --force && pass "update" || fail "update"
-check "update: backup has /home" sh -c "zstd -dcq $T/backup/*-files/home.tar.zst | tar -xO ./file | grep -qx hello"
+check "update: backup has /home" sh -c "zstd -dcq $T/backup/*-files/root.tar.zst | tar -xO ./home/file | grep -qx hello"
 check "update: backup has /" sh -c "zstd -dcq $T/backup/*-files/root.tar.zst | tar -tf - | grep -qx ./etc/rc"
 board 'cat /etc/rc.conf.local /home/file' >"$T/state"
 check "update: settings and /home kept" sh -c "grep -qx mine $T/state && grep -qx hello $T/state"

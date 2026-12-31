@@ -31,7 +31,8 @@ It goes into `~/.local/share/unoq`, with a link in `~/.local/bin`.
 
 ## A board that runs unoq
 
-1. `/`, `/home` and the boot partition are copied to the PC and read back.
+1. The files (`/`, and `/home` where it is a partition of its own) and the boot partition are
+   copied to the PC and read back.
 2. The new system is unpacked (`tools/unpack.sh`) and every file checked. What you changed
    stays as it is, see below.
 3. The new kernel is started once. Only when it answers and has the disk does it become the default.
@@ -48,6 +49,9 @@ files you added are not touched.
 
 A removed symlink comes back: releases keep no record of them.
 
+An update does not touch the partitions. A board installed before 2026-12-31 keeps its separate
+`/home`, and its file systems have no [journal](journal.md).
+
 Tested on a board on 2026-12-31: about 2 minutes with 1.6 GB in use, with edited files in
 `/etc` kept.
 
@@ -62,7 +66,7 @@ Tested on a board on 2026-12-31: about 2 minutes with 1.6 GB in use, with edited
    Arduino's Linux back.
 2. The whole eMMC is copied to the PC and checked. Nothing on it is in use, so the copy is a clean
    one. The PC needs as much free space as the eMMC is big.
-3. Only now is the disk written: the two Linux partitions become `/home` and `/`, and the boot
+3. Only now is the disk written: the two Linux partitions become one, `/`, and the boot
    setting starts unoq.
 
 If it is interrupted during step 3, start it again: the board then runs unoq from memory, and the

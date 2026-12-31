@@ -595,7 +595,8 @@ def backup_dir(opt, kind, need):
 RESTORE_FILES = '''Backup of an UNO Q running unoq ({old}), made {date}
 before the update to {new}.
 
-root.tar  everything on /        home.tar  everything on /home
+root.tar  everything on /
+home.tar  everything on /home, on a board where that is a partition of its own
 esp.img   the boot partition ({disk}i)
 
 One file back, with arduq (NAME as "tar -t" lists it, it starts with ./):
@@ -887,6 +888,15 @@ class Gpt:
     def settype(self, i, guid):
         self.ents[(i - 1) * self.esz:(i - 1) * self.esz + 16] = guid
 
+    def merge(self, i, j):
+        """partition i takes over j, which must follow it on the disk"""
+        _, a, n, _ = self.part(i)
+        _, b, m, _ = self.part(j)
+        if a + n != b:
+            raise Stop('Partitions %d and %d of the board are not next to each other.' % (i, j))
+        struct.pack_into('<Q', self.ents, (i - 1) * self.esz + 40, b + m - 1)
+        self.ents[(j - 1) * self.esz:j * self.esz] = bytes(self.esz)
+
     def images(self):
         """[(sector, bytes)]: the copy at the end first, then the main one"""
         pad = bytes(-len(self.ents) % 512)
@@ -908,8 +918,9 @@ def read_gpt(b):
     if not m:
         raise Stop('Can\'t read the board\'s partition table.')
     g = Gpt(binascii.a2b_base64(m.group(1)))
-    for i, name in ((67, 'efi'), (68, 'rootfs'), (69, 'userdata')):
-        if g.n < i or g.part(i)[3] != name:
+    # Arduino's layout, or ours with 69 merged into 68
+    for i, names in ((67, ('efi',)), (68, ('rootfs',)), (69, ('userdata', ''))):
+        if g.n < i or g.part(i)[3] not in names:
             raise Stop('The board\'s partitions are not the ones the installer knows.')
     return g
 
@@ -949,19 +960,25 @@ def install(b, rel, opt, resumed):
 
     head('Install')
     _, esp0, espn, _ = g.part(67)
-    _, home0, homen, _ = g.part(68)
-    _, root0, rootn, _ = g.part(69)
+    # one file system over Arduino's two, unless an interrupted install has
+    # merged them already
+    _, root0, rootn, _ = g.part(68)
+    old = []
+    if g.part(69)[2] > 1:
+        _, data0, datan, _ = g.part(69)
+        g.merge(68, 69)
+        rootn += datan
+        old = [data0]
     b.put(rel['base'], '/tmp/base.tgz', 'Sending the system')
     b.put(rel['efi'], '/tmp/unoq.efi', 'Sending the kernel')
     with Spinner('Partitioning'):
-        for i in (68, 69):
-            g.settype(i, OPENBSD_GUID)
+        g.settype(68, OPENBSD_GUID)
         for i, (sec, data) in enumerate(g.images()):
             b.put_text(data, '/tmp/gpt%d' % i)
             b.sh('dd if=/tmp/gpt%d of=/dev/r%sc bs=512 seek=%d 2>/dev/null' % (i, DISK, sec))
         # what may be left of an older label would be believed
-        b.sh('dd if=/dev/zero of=/dev/r%sc bs=512 seek=%d count=16 2>/dev/null' % (DISK, root0))
-        b.sh('dd if=/dev/zero of=/dev/r%sc bs=512 seek=%d count=16 2>/dev/null' % (DISK, home0))
+        for first in [root0] + old:
+            b.sh('dd if=/dev/zero of=/dev/r%sc bs=512 seek=%d count=16 2>/dev/null' % (DISK, first))
         b.sh('disklabel -c %s >/dev/null' % DISK)
         lab = b.sh('disklabel %s 2>/dev/null' % DISK)
         i = lab.index('16 partitions:')
@@ -969,9 +986,8 @@ def install(b, rel, opt, resumed):
 #                size           offset  fstype [fsize bsize   cpg]
   a: %d %d 4.2BSD 2048 16384 1
   c: %d 0 unused
-  d: %d %d 4.2BSD 2048 16384 1
   i: %d %d MSDOS
-''' % (rootn, root0, secs, homen, home0, espn, esp0)
+''' % (rootn, root0, secs, espn, esp0)
         b.put_text(lab, '/tmp/label')
         b.sh('disklabel -R %s /tmp/label' % DISK)
         now, m = esp_of(b)
@@ -993,10 +1009,8 @@ $C /tmp/loader.conf ::/loader/loader.conf </dev/null
 rm /tmp/unoq.efi; sync''' % DISK, 300)
     with Spinner('Making the file systems'):
         b.sh('newfs -q -O 2 /dev/r%sa' % DISK, 300)
-        b.sh('newfs -q -O 2 /dev/r%sd' % DISK, 300)
     with Spinner('Installing the system'):
-        b.put_text('/dev/%sa / ffs rw 1 1\n/dev/%sd /home ffs rw,nodev,nosuid 1 2\n'
-                   % (DISK, DISK), '/tmp/fstab')
+        b.put_text('/dev/%sa / ffs rw 1 1\n' % DISK, '/tmp/fstab')
         # base.tgz leaves out what an update must not touch: the rest is here
         b.sh('''set -e; mount /dev/%sa /mnt; cd /mnt
 tar -xzpf /tmp/base.tgz
@@ -1138,7 +1152,7 @@ def run(opt, tmp):
         note('The board can be %s' % ('updated' if kind == 'unoq' else 'installed'))
         return
     if kind == 'unoq':
-        note('/, /home and the boot partition are backed up first; your files, settings, '
+        note('Your files and the boot partition are backed up first; your files, settings, '
              'accounts and packages stay as they are')
         if not opt.yes and not ask('Update %s to %s?' % (old.split('-')[1], tag[-7:])):
             raise Stop('Not updated.' if sys.stdin.isatty() else
