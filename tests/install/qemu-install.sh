@@ -12,7 +12,7 @@
 #
 #   WORK=DIR   keep the disks there; then parts can be run one by one, after "fresh"
 #   ESP_TGZ    the board's boot partition (default ../backup/esp.tgz; without
-#              it systemd-boot comes from Debian, as in CI)
+#              it systemd-boot comes from Debian)
 cd "$(dirname "$0")/../.." || exit 1
 PARTS="loader gpt2 zero label newfs root done update rollback half tried restore"
 REL=$(realpath "${1:-obj/base}"); shift

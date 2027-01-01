@@ -1,6 +1,6 @@
 #!/bin/sh
-# A boot partition like the board's, for where there is no copy of a real one
-# (CI): Debian's systemd-boot and a loader.conf.
+# A boot partition like the board's, for where there is no copy of a real one:
+# Debian's systemd-boot and a loader.conf.
 #   usage: tests/install/debian-esp.sh DIR
 set -eu
 deb=pool/main/s/systemd/systemd-boot-efi_257.13-1~deb13u1_arm64.deb

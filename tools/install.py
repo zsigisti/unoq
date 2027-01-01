@@ -314,7 +314,7 @@ def choose_release(wait, yes):
         return tag
     t0 = asked = time.time()
     built = t0 if state == 'built' else None
-    with Spinner('Waiting for the release of %s, about 15 minutes after its push'
+    with Spinner('Waiting for the release of %s, about 4 minutes after its push'
                  % sha[:7]) as sp:
         while True:
             now = time.time()
@@ -323,7 +323,7 @@ def choose_release(wait, yes):
                 if state == 'built':
                     built = built or now
             # built but not published for long: that won't come any more
-            if state == 'failed' or now - t0 > 2700 or built and now - built > 300:
+            if state == 'failed' or now - t0 > 1500 or built and now - built > 300:
                 break
             time.sleep(10)
             try:

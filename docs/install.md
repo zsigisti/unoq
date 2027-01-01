@@ -25,9 +25,9 @@ The PC needs `python3` and `curl`, and `adb` for a board with Arduino's Linux. W
 backups are smaller and faster than with `gzip`. `sudo` is used only when it has to be: to open
 the board's console, or to set up the cable's network.
 
-**Which release.** Every commit gets a release, once it has been built and the installer's tests
-have installed and updated it in QEMU; that takes about 15 minutes. If the newest commit
-has none yet, the installer asks whether to wait for it. If its build or a test failed, it takes the latest release there is.
+**Which release.** Every commit gets a release a few minutes after its push. It has been built,
+not tested. If the newest commit
+has none yet, the installer asks whether to wait for it. If its build failed, it takes the latest release there is.
 
 **The download** has to match the sha256 published with the release. Without one the installer stops.
 That finds a damaged download, not a release somebody else put on GitHub.
@@ -111,4 +111,5 @@ tell boards apart: with more than one, give each its own `--backup` directory.
 `tests/install/test_install.py` needs no board. `tests/install/qemu-install.sh RELEASEDIR` installs
 once in QEMU and keeps the disk as it was at every step of the writing; each of those is then
 started and finished, as after a power cut. Other parts cover an update, one whose kernel
-doesn't start, one that was cut off, and `--restore`. CI runs all of it before a release.
+doesn't start, one that was cut off, and `--restore`. These
+are run by hand; CI only builds.

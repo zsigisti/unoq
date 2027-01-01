@@ -73,7 +73,7 @@ jobs:
             # as it was written, and no @name in it calls anybody
             gh api "repos/$GH_REPO/commits/$sha" -q '.commit.message | split("\n")[1:] | join("\n") |
                 sub("^\\s+"; "") | select(. != "") | "~~~~text\n" + . + "\n~~~~\n"'
-            echo "Built by GitHub Actions from $sha, installed and updated in QEMU. Not tested on a board."
+            echo "Built by GitHub Actions from $sha. Not tested, in QEMU or on a board."
             echo "\`uname -v\` prints \`$uname\`."
             echo
             if gh api "repos/$GH_REPO/contents/contrib/firmware?ref=$sha" >/dev/null 2>&1; then
