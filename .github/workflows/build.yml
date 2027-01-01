@@ -1,7 +1,8 @@
 # Build check: kernel + EFI loader + userland of the base profile, from a
-# clean checkout.  No QEMU or board tests here (run those locally).  The image
-# is kept for 7 days as a run artifact; release.yml publishes it when the
-# build was of a push to main.
+# clean checkout, then the installer's tests: what was built is installed on a
+# machine in QEMU, updated, and cut off at every step.  The other tests and the
+# board are local.  The image is kept for 7 days as a run artifact; release.yml
+# publishes it when all of this passed for a push to main.
 name: build
 
 on:
@@ -71,3 +72,45 @@ jobs:
             obj/base/buildid.c
           retention-days: 7
           if-no-files-found: error
+
+  # One machine per group; they install, or start from, the same build
+  installer:
+    needs: build
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        parts:
+          - loader gpt2 zero
+          - label newfs root done
+          - update rollback
+          - half tried restore
+    steps:
+      - name: Tools
+        run: |
+          pacman -Syu --noconfirm --needed qemu-system-aarch64 edk2-aarch64 mtools \
+            dosfstools e2fsprogs gptfdisk libarchive zstd python git curl clang
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: unoq-base-${{ github.sha }}
+          path: release
+
+      - name: Without a machine
+        run: python3 tests/install/test_install.py
+
+      - name: Install, then ${{ matrix.parts }}
+        env:
+          ESP_TGZ: ""
+          WORK: /var/tmp/qt
+        run: tests/install/qemu-install.sh release fresh ${{ matrix.parts }}
+
+      - name: What the installer and the machine said
+        if: failure()
+        run: |
+          for f in /var/tmp/qt/*/console.log /var/tmp/qt/*/home/.local/state/unoq/*.log; do
+            [ -f "$f" ] && { echo "== $f"; tail -60 "$f"; }
+          done

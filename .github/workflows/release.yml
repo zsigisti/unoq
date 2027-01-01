@@ -73,7 +73,7 @@ jobs:
             # as it was written, and no @name in it calls anybody
             gh api "repos/$GH_REPO/commits/$sha" -q '.commit.message | split("\n")[1:] | join("\n") |
                 sub("^\\s+"; "") | select(. != "") | "~~~~text\n" + . + "\n~~~~\n"'
-            echo "Built by GitHub Actions from $sha. Not tested on a board."
+            echo "Built by GitHub Actions from $sha, installed and updated in QEMU. Not tested on a board."
             echo "\`uname -v\` prints \`$uname\`."
             echo
             if gh api "repos/$GH_REPO/contents/contrib/firmware?ref=$sha" >/dev/null 2>&1; then
@@ -87,14 +87,16 @@ jobs:
           } > notes.md
 
           # file#what the list of assets says
+          # the installer wants it
+          sha256sum "$name.zip" > "$name.zip.sha256"
           txt="files/buildid.txt#buildid.txt: the name uname -v prints"
           if [ -n "$there" ]; then
             [ -z "$new" ] || gh release upload "$name" "$name.zip" --clobber
-            gh release upload "$name" "$txt" --clobber
+            gh release upload "$name" "$txt" "$name.zip.sha256" --clobber
             gh release edit "$name" --notes-file notes.md
             # files it had besides these; they are in the zip
             gh release view "$name" --json assets -q '.assets[].name' | while read -r f; do
-              case $f in "$name.zip"|buildid.txt) ;;
+              case $f in "$name.zip"|"$name.zip.sha256"|buildid.txt) ;;
               efiboot.efi|base.tgz|buildid.c) gh release delete-asset "$name" "$f" --yes ;;
               *) echo "::warning::$name has a file nobody knows: $f" ;; esac
             done
@@ -108,5 +110,5 @@ jobs:
           #   git push origin SHA:refs/tags/NAME
           target="--target $sha"
           ! gh api "repos/$GH_REPO/git/ref/tags/$name" >/dev/null 2>&1 || target=
-          gh release create "$name" "$name.zip" "$txt" $target \
+          gh release create "$name" "$name.zip" "$name.zip.sha256" "$txt" $target \
               --title "$name" --notes-file notes.md --latest=$latest

@@ -172,7 +172,7 @@ Makefiles run through a small bmake shim, against a sysroot generated from the v
 | `tests/soak/soak.sh` | hours of mixed load on the board, every result checked |
 | `tests/fs/powercut.sh` | the machine killed while it writes, again and again: it must come back by itself, nothing lost |
 | `tools/realapps/` | real programs, timed on unoq and on Linux, outputs checked |
-| `tests/install/qemu-install.sh` | the installer on a machine that plays a board with Arduino's Linux: backup, interrupted install, update |
+| `tests/install/qemu-install.sh` | the installer on a machine that plays a board with Arduino's Linux: backup, a power cut at every step, update and its undoing, restore |
 | `tests/pkg/pkgtest.sh` | 57 OpenBSD packages on the board, 64 checks |
 | `tests/net/qemu-net-test.sh` | ping, UDP and TCP both ways, 100 MiB checked by sha256 |
 | `tests/net/ncm-bench.sh` | board USB throughput, sha256 checked |

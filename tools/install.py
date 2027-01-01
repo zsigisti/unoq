@@ -9,19 +9,21 @@ usage: install.sh [options]
   --backup DIR   where backups go (default ~/unoq-backup)
   --no-wait      don't ask to wait for a newer commit, take the latest release
   --force        install even if the board has this release already
+  --keep N       after an update, delete all but the N newest update backups
+  --restore DIR  put an update backup back onto a board that still starts
   --arduq        install the arduq command without asking
   --no-arduq     don't offer it
 
 A board that runs unoq: its files are backed up, the new system is unpacked
 over the old one and the new kernel started once.  Only if it comes up does it
-become the default.
+become the default; otherwise the old programs are put back.
 
 A board with Arduino's Linux: unoq is started once from memory, the whole eMMC
 is copied to this PC, and only then is the disk written.  Until that point a
 reset brings Arduino's Linux back.
 """
 import argparse, binascii, getpass, glob, hashlib, json, os, re, shlex, shutil
-import socket, struct, subprocess, sys, tempfile, threading, time, uuid, zipfile
+import signal, socket, struct, subprocess, sys, tarfile, tempfile, threading, time, uuid, zipfile
 import urllib.error, urllib.request
 
 import con
@@ -59,6 +61,68 @@ class Stop(Exception):
     """Ends the installer with a message for the user."""
 
 
+UNTOUCHED = 'Nothing on the board was changed.'
+state = UNTOUCHED       # what somebody who stops the installer now should know
+logfile = None
+
+
+def set_state(s):
+    global state
+    state = s
+    log('state: ' + s)
+
+
+def log(s):
+    if logfile:
+        logfile.write('%s %s\n' % (time.strftime('%H:%M:%S'), s.rstrip()))
+        logfile.flush()
+
+
+def open_log():
+    """A log of this run for bug reports; the last 10 are kept."""
+    global logfile
+    d = os.path.expanduser('~/.local/state/unoq')
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        for old in sorted(glob.glob(d + '/install-*.log'))[:-9]:
+            os.unlink(old)
+        path = '%s/install-%s-%d.log' % (d, time.strftime('%Y%m%d-%H%M%S'), os.getpid())
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        logfile = os.fdopen(fd, 'w', encoding='utf-8', errors='replace')
+    except OSError:
+        pass        # an install doesn't fail for that
+
+
+class Critical:
+    """Ctrl-C waits until this is through."""
+    SIGS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+    def hold(self, *a):
+        if not self.hit:
+            self.hit = True
+            warn('Stopping as soon as it is safe; please leave the board plugged in')
+
+    def __enter__(self):
+        self.hit = False
+        self.old = [(s, signal.signal(s, self.hold)) for s in self.SIGS]
+
+    def __exit__(self, kind, *a):
+        for s, h in self.old:
+            signal.signal(s, h)
+        if self.hit and kind is None:
+            raise KeyboardInterrupt
+
+
+def step(name):
+    """tests/install only: keep the disk as it is now, or die here, as if the
+    cable had been pulled"""
+    if name in TEST.get('snap', []):
+        subprocess.check_call(['cp', '--sparse=always', TEST['image'],
+                               '%s.%s' % (TEST['image'], name)])
+    if TEST.get('die') == name:
+        os._exit(9)
+
+
 def paint(code, s):
     return '\033[%sm%s\033[0m' % (code, s) if COLOR else s
 
@@ -73,6 +137,7 @@ def clear():
 
 
 def line(mark, code, s):
+    log('%s %s' % (mark, re.sub('\033\\[[0-9]*m', '', s)))
     clear()
     print('  %s %s' % (paint(code, mark), s), flush=True)
 
@@ -249,7 +314,7 @@ def choose_release(wait, yes):
         return tag
     t0 = asked = time.time()
     built = t0 if state == 'built' else None
-    with Spinner('Waiting for the release of %s, about 4 minutes after its push'
+    with Spinner('Waiting for the release of %s, about 15 minutes after its push'
                  % sha[:7]) as sp:
         while True:
             now = time.time()
@@ -258,7 +323,7 @@ def choose_release(wait, yes):
                 if state == 'built':
                     built = built or now
             # built but not published for long: that won't come any more
-            if state == 'failed' or now - t0 > 1500 or built and now - built > 300:
+            if state == 'failed' or now - t0 > 2700 or built and now - built > 300:
                 break
             time.sleep(10)
             try:
@@ -281,6 +346,23 @@ def choose_release(wait, yes):
     return tag
 
 
+def checksum(tag):
+    """The sha256 of a release, from the file next to it or GitHub's API."""
+    try:
+        with fetch('%s/releases/download/%s/%s.zip.sha256' % (WEB, tag, tag)) as r:
+            m = re.match(rb'([0-9a-f]{64})\s', r.read(200))
+        if m:
+            return m.group(1).decode()
+    except OSError:
+        pass        # releases before 2027 have no such file
+    for a in (api('/releases/tags/' + tag) or {}).get('assets', []):
+        m = re.fullmatch(r'sha256:([0-9a-f]{64})', a.get('digest') or '')
+        if a['name'] == tag + '.zip' and m:
+            return m.group(1)
+    raise Stop('GitHub gave no checksum for %s, so the download can\'t be checked. '
+               'Please try again later.' % tag)
+
+
 def download(tag, tmp):
     """Fetch and check a release: {'efi': path, 'base': path, 'id': build id}"""
     if TEST.get('release'):
@@ -288,10 +370,7 @@ def download(tag, tmp):
         m = re.search(r'"(.*)"', open(d + '/buildid.c').read())
         return {'efi': d + '/efiboot.efi', 'base': d + '/base.tgz', 'id': m.group(1)}
     path = os.path.join(tmp, tag + '.zip')
-    want = None
-    for a in (api('/releases/tags/' + tag) or {}).get('assets', []):
-        if a['name'] == tag + '.zip':
-            want = (a.get('digest') or '').partition('sha256:')[2] or None
+    want = checksum(tag)
     h = hashlib.sha256()
     with fetch('%s/releases/download/%s/%s.zip' % (WEB, tag, tag)) as r, \
             open(path, 'wb') as f:
@@ -304,16 +383,18 @@ def download(tag, tmp):
             h.update(b)
             bar.add(len(b))
         bar.done()
-    if want and h.hexdigest() != want:
+    if h.hexdigest() != want:
         raise Stop('The download is damaged (wrong sha256). Please try again.')
     names = ('efiboot.efi', 'base.tgz', 'buildid.txt')
     with zipfile.ZipFile(path) as z:
         for n in names:
             z.extract(n, tmp)       # checks the CRC
     os.unlink(path)
-    ok('Downloaded %s%s' % (size(bar.n), ', sha256 is right' if want else ''))
+    with open(tmp + '/buildid.txt') as f:
+        buildid = f.read().strip()
+    ok('Downloaded %s, sha256 is right' % size(bar.n))
     return {'efi': tmp + '/efiboot.efi', 'base': tmp + '/base.tgz',
-            'id': open(tmp + '/buildid.txt').read().strip()}
+            'id': buildid}
 
 
 # ---------- the board, running unoq ----------
@@ -356,7 +437,9 @@ class Board:
         self.fd, self.linked = None, False
 
     def sh(self, cmd, timeout=60, check=True):
+        log('board# ' + cmd)
         out, st = con.run(self.fd, cmd, timeout)
+        log('[%s] %s' % (st, out))
         if check and st != 0:
             raise Stop('The board could not do this (%s):\n    %s\n%s' % (
                 'no answer' if st is None else 'status %d' % st,
@@ -406,7 +489,7 @@ class Board:
             try:
                 if 'connect' in TEST:
                     time.sleep(2)       # QEMU accepts before the guest listens
-                    return socket.create_connection((TEST['connect'], PORT), 5)
+                    return socket.create_connection((TEST['connect'], TEST.get('port', PORT)), 5)
                 i = self.iface()
                 if i:
                     s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
@@ -455,6 +538,7 @@ class Board:
     def _pair(self, cmd, talk, connect_timeout):
         """cmd on the board, talk(socket) here, both at once."""
         res = {}
+        log('board# ' + cmd)
 
         def board():
             try:
@@ -479,6 +563,7 @@ class Board:
         t.join(600)
         if 'r' not in res:
             raise Stop('The board\'s console went away: %s' % res.get('e', 'no answer'))
+        log('[%s] %s' % (res['r'][1], res['r'][0]))
         return res['r']
 
     def _send(self, chunks, remote, connect_timeout=30):
@@ -516,6 +601,29 @@ class Board:
         b = text if isinstance(text, bytes) else text.encode()
         if self._send([b], remote) != hashlib.sha256(b).hexdigest():
             raise Stop('%s arrived damaged on the board' % remote)
+
+    def push(self, path, cmd, want, total, text):
+        """A file of a backup, unpacked, into a command on the board."""
+        self.link()
+        bar = Bar(text, total)
+
+        def talk(s):
+            for c in unpacked(path):
+                s.sendall(c)
+                bar.add(len(c))
+            s.shutdown(socket.SHUT_WR)
+            while s.recv(4096):
+                pass
+        # names of its own: a backup of / has pull()'s in its /tmp
+        r = self._pair('''cd /tmp; rm -f .ph .ps .pr; mkfifo .ph
+sha256 -q <.ph >.ps &
+%s </dev/null | tee .ph | (%s; echo $? >/tmp/.pr)
+wait; echo; echo "sum $(cat .ps) $(cat .pr)"; rm -f .ph .ps .pr''' % (self._nc(), cmd), talk, 30)
+        bar.done()
+        m = re.search(r'^sum ([0-9a-f]{64}) (\d+)', r[0] if r else '', re.M)
+        if not m or m.group(1) != want or m.group(2) != '0':
+            raise Stop('%s did not get onto the board in one piece:\n%s' % (
+                os.path.basename(path), r[0].strip() if r else 'no connection'))
 
     def pull(self, cmd, path, total, text):
         """The output of a command on the board, compressed into a file here.
@@ -579,6 +687,21 @@ wait; echo; echo "sum $(cat .s) $(cat .r)"; rm -f .h .s .r''' % (cmd, self._nc()
         return path, bar.n, bytes(first[:1 << 20])
 
 
+def unpacked(path):
+    """What is in a .zst or .gz, in pieces."""
+    tool = 'zstd' if path.endswith('.zst') else 'gzip'
+    if not shutil.which(tool):
+        raise Stop('Please install %s: the backup is packed with it.' % tool)
+    p = subprocess.Popen([tool, '-dc', path], stdout=subprocess.PIPE)
+    try:
+        yield from iter(lambda: p.stdout.read(1 << 18), b'')
+    finally:
+        p.stdout.close()
+        rc = p.wait()
+    if rc:
+        raise Stop('%s can\'t be unpacked.' % path)
+
+
 def backup_dir(opt, kind, need):
     """A new private directory, on a disk with enough room."""
     top = os.path.abspath(os.path.expanduser(opt.backup))
@@ -593,24 +716,24 @@ def backup_dir(opt, kind, need):
 
 
 RESTORE_FILES = '''Backup of an UNO Q running unoq ({old}), made {date}
-before the update to {new}.
+before {why}.
 
 root.tar  everything on /
 home.tar  everything on /home, on a board where that is a partition of its own
 esp.img   the boot partition ({disk}i)
 
+All of it back, onto a board that still starts (files added since then stay):
+    curl -fsSL https://raw.githubusercontent.com/{repo}/main/install.sh |
+        bash -s -- --restore {dir}
+
 One file back, with arduq (NAME as "tar -t" lists it, it starts with ./):
     {cat} root.tar.{ext} | tar -xO NAME > file && arduq put file /where/it/was
-
-All of / back, onto a board that still starts:
-    {cat} root.tar.{ext} | arduq -u 'cd / && tar -xpf -'     then: arduq reboot
-(-u is ssh over the cable, it needs your key on the board: tools/ssh-key.sh)
 
 The boot partition holds the kernels; good.efi is the one that starts. A board
 that doesn't start at all needs Arduino's flasher and then the installer again.
 '''
 
-RESTORE_IMAGE = '''The whole eMMC of an UNO Q with Arduino's Linux, made {date}
+RESTORE_IMAGE = '''The whole eMMC of an UNO Q ({what}), made {date}
 before unoq was installed. {bytes} bytes, sha256 in SHA256.stream.
 
 To put Arduino's Linux back without your files, use Arduino's own tool:
@@ -635,14 +758,21 @@ To put exactly this image back:
 def write_restore(d, text, path, **kw):
     ext = path.rsplit('.', 1)[1]
     with open(d + '/RESTORE.txt', 'w') as f:
-        f.write(text.format(date=time.strftime('%Y-%m-%d %H:%M'), ext=ext, disk=DISK,
+        f.write(text.format(repo=REPO, dir=shlex.quote(d), ext=ext, disk=DISK,
+                            date=time.strftime('%Y-%m-%d %H:%M'),
                             cat='zstdcat' if ext == 'zst' else 'zcat', **kw))
 
 
 # ---------- update ----------
 
-def update(b, rel, old, opt):
-    head('Backup')
+def room(b, need, what):
+    free = int(b.word("df -k / | awk 'END { print $4 }'")) * 1024
+    if free < need:
+        raise Stop('%s needs %s free on the board, and / has %s. %s' %
+                   (what, size(need), size(free), UNTOUCHED))
+
+
+def backup_files(b, opt, old, why):
     b.link()
     used = {}
     for l in b.sh('df -k / /home').splitlines():
@@ -661,49 +791,222 @@ def update(b, rel, old, opt):
     b.sh('sync')
     _, n, _ = b.pull('dd if=/dev/r%si bs=1m 2>/dev/null' % DISK, d + '/esp.img',
                      512 << 20, 'Copying boot ')
-    write_restore(d, RESTORE_FILES, path, old=old, new=rel['id'])
+    write_restore(d, RESTORE_FILES, path, old=old, why=why)
     ok('Backup of %s in %s' % (size(total + n), bold(d)))
+    return d
 
-    head('Update')
-    b.put(rel['base'], '/tmp/base.tgz', 'Sending the system')
-    b.put(rel['efi'], '/tmp/unoq.efi', 'Sending the kernel')
+
+def update_backups(top):
+    '''The finished ones, oldest first.  RESTORE.txt is written last.'''
+    return [d for d in sorted(glob.glob(glob.escape(top) + '/*-files'))
+            if re.fullmatch(r'\d{8}-\d{6}-files', os.path.basename(d)) and
+            not os.path.islink(d) and os.path.exists(d + '/RESTORE.txt')]
+
+
+def tidy_backups(opt):
+    top = os.path.abspath(os.path.expanduser(opt.backup))
+    if opt.keep:
+        for d in update_backups(top)[:-opt.keep]:
+            shutil.rmtree(d)
+            note('old backup deleted: %s' % d)
+    used = sum(os.lstat(os.path.join(p, f)).st_size
+               for p, _, files in os.walk(top) for f in files)
+    note('%s holds %s of backups%s' % (top, size(used),
+         '' if opt.keep else '; --keep N deletes old ones'))
+
+
+def undo(b):
+    '''The old programs back, from what unpack.sh saved.'''
+    with Spinner('Putting the old programs back'), Critical():
+        send_unpack(b)
+        said = b.sh('ksh /tmp/unpack.sh -u && rm -f /tmp/unpack.sh /tmp/base.tgz /tmp/unoq.efi',
+                    600)
+        b.sh('mdel -i /dev/%si ::/EFI/unoq/try </dev/null 2>/dev/null; sync' % DISK, check=False)
+    for f in re.findall(r'^keep (/.*?)\r?$', said, re.M):
+        note('edited since, left as it is: %s' % f)
+    set_state('The board has its old programs and its old kernel.')
+    ok('The old programs are back')
+
+
+def send_unpack(b):
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'unpack.sh'), 'rb') as f:
         b.put_text(f.read(), '/tmp/unpack.sh')
-    with Spinner('Installing the system'):
-        said = b.sh('ksh /tmp/unpack.sh /tmp/base.tgz && rm /tmp/unpack.sh', 600)
-        kept = re.findall(r'^keep (/.*?)\r?$', said, re.M)
-        new = re.findall(r'^new (/.*?)\r?$', said, re.M)
-        out, st = b.sh('unoq-verify', 300, check=False)
-        # the user's files differ from the release, and should
-        bad = set(re.findall(r'^differs: (.*?)\r?$', out, re.M)) - set(kept)
-        if st != 0 and (bad or 'files checked' not in out):
-            raise Stop('The files on the board differ from the release:\n%s\n'
-                       'The old kernel is still the default. Backup: %s' % (out.strip(), d))
-        b.sh('''set -e; E=/dev/%si
-mcopy -D o -o -i $E /tmp/unoq.efi ::/EFI/unoq/unoq.efi </dev/null
-: >/tmp/try; mcopy -D o -o -i $E /tmp/try ::/EFI/unoq/try </dev/null
-rm /tmp/unoq.efi; sync''' % DISK, 300)
-    ok('System installed and checked')
-    for f in kept:
-        note('left as you had it: %s' % f)
-    for f in new:
-        note('the release changed that one too, its version is in %s' % f)
+
+
+def finish(b):
+    '''The running kernel and its programs are good: no way back needed.'''
+    with Spinner('Making it the default'), Critical():
+        promote(b)
+        b.sh('rm -f /var/unoq-old/ready; rm -rf /var/unoq-old; sync', 120)
+    set_state('The update is complete.')
+
+
+def unfinished(b, old):
+    '''An update that lost the board half-way: finish or undo it.'''
+    st = b.word('cd /var/unoq-old 2>/dev/null || { echo none; exit 0; }; '
+                '[ -f ready ] || { echo early; exit 0; }; '
+                '[ -f tried ] && echo "tried $(cat id)" || echo ready')
+    if st == 'none':
+        return
+    warn('The last update was interrupted')
+    if st == 'tried ' + old:
+        finish(b)
+        ok('%s had started well and is the default now' % bold(old))
+    else:
+        undo(b)
+
+
+def trial(b, want):
+    '''Start the kernel in unoq.efi once.  None if it is good, else what is
+    wrong; the board then runs the old one.'''
     with Spinner('Starting the new kernel, once'):
         b.reboot()
         up = b.wait(300)
     if not up:
-        raise Stop('The board did not come back within 5 minutes. Unplug it and plug it in '
-                   'again: it then starts the old kernel.\n    Backup: %s' % d)
+        warn('The board did not come back within 5 minutes. Please unplug it and plug it '
+             'in again: it then starts the old kernel.')
+        with Spinner('Waiting for the board'):
+            up = b.wait(900)
+        if not up:
+            raise Stop('The board does not answer. When it does again, start the installer: '
+                       'it puts the old programs back.')
     now = b.word('uname -v')
-    if now != rel['id']:
-        raise Stop('The new kernel did not start; the board runs the old one (%s), which '
-                   'stays the default.\n    Backup: %s' % (now, d))
+    if now != want:
+        return 'The new kernel did not start; the board runs %s.' % now
     if not on_disk(b):
-        raise Stop('The new kernel did not find the disk; the old one stays the default. '
-                   'Reset the board to get it.\n    Backup: %s' % d)
-    with Spinner('Making it the default'):
-        promote(b)
-    ok('%s runs and is the default now' % bold(now))
+        with Spinner('The new kernel did not find the disk, starting the old one'):
+            b.reboot()
+            up = b.wait(300)
+        if not up or not on_disk(b):
+            raise Stop('The new kernel did not find the disk, and the old one does not '
+                       'answer. Reset the board and start the installer again.')
+        return 'The new kernel did not find the disk.'
+
+
+def arm(b, efi):
+    '''Have the loader start this file on the board once.'''
+    b.sh('''set -e; E=/dev/%si
+mcopy -D o -o -i $E %s ::/EFI/unoq/unoq.efi </dev/null
+sync; [ ! -d /var/unoq-old ] || : >/var/unoq-old/tried
+: >/tmp/try; mcopy -D o -o -i $E /tmp/try ::/EFI/unoq/try </dev/null
+rm %s; sync''' % (DISK, efi, efi), 300)
+
+
+def update(b, rel, old, opt):
+    with tarfile.open(rel['base']) as t:
+        unpacked_size = sum(m.size for m in t)
+    # both archives, and the new files next to the old ones
+    room(b, os.path.getsize(rel['base']) + os.path.getsize(rel['efi']) + unpacked_size +
+         (32 << 20), 'The update')
+    head('Backup')
+    d = backup_files(b, opt, old, 'the update to ' + rel['id'])
+
+    head('Update')
+    b.put(rel['base'], '/tmp/base.tgz', 'Sending the system')
+    b.put(rel['efi'], '/tmp/unoq.efi', 'Sending the kernel')
+    send_unpack(b)
+    set_state('The update is not complete. Start the installer again: it puts the board '
+              'right.\n    Backup: %s' % d)
+    try:
+        with Spinner('Installing the system'), Critical():
+            said = b.sh('ksh /tmp/unpack.sh /tmp/base.tgz %s && rm /tmp/unpack.sh' %
+                        shlex.quote(rel['id']), 600)
+            kept = re.findall(r'^keep (/.*?)\r?$', said, re.M)
+            new = re.findall(r'^new (/.*?)\r?$', said, re.M)
+            step('unpacked')
+            out, st = b.sh('unoq-verify', 300, check=False)
+            # the user's files differ from the release, and should
+            bad = set(re.findall(r'^differs: (.*?)\r?$', out, re.M)) - set(kept)
+            if st != 0 and (bad or 'files checked' not in out):
+                raise Stop('The files on the board differ from the release:\n%s' % out.strip())
+            arm(b, '/tmp/unoq.efi')
+        ok('System installed and checked')
+        for f in kept:
+            note('left as you had it: %s' % f)
+        for f in new:
+            note('the release changed that one too, its version is in %s' % f)
+        wrong = trial(b, rel['id'])
+        if wrong:
+            raise Stop(wrong)
+    except Stop as e:
+        if b.fd is None:
+            raise
+        line(BAD, '31', str(e))
+        undo(b)
+        raise Stop('Not updated; the board is as it was before.\n    Backup: %s' % d)
+    step('tried')
+    finish(b)
+    ok('%s runs and is the default now' % bold(rel['id']))
+    tidy_backups(opt)
+
+
+# ---------- a backup back onto the board ----------
+
+def restore(b, old, opt):
+    src = os.path.abspath(os.path.expanduser(opt.restore))
+    head('Restore')
+    files = {}
+    for n in ('root.tar', 'home.tar', 'esp.img'):
+        for ext in ('.zst', '.gz'):
+            if os.path.exists('%s/%s%s' % (src, n, ext)):
+                files[n] = '%s/%s%s' % (src, n, ext)
+    if os.path.exists(src + '/emmc.img.zst') or os.path.exists(src + '/emmc.img.gz'):
+        raise Stop('That is an image of the whole eMMC; the board has to be in flash mode '
+                   'for it. %s/RESTORE.txt says how.' % src)
+    try:
+        with open(src + '/RESTORE.txt') as f:
+            m = re.match(r'Backup of an UNO Q running unoq \((.*?)\), made (.*)', f.read())
+        with open(src + '/SHA256.stream') as f:
+            sums = {l.split()[1]: l.split()[0] for l in f if len(l.split()) == 2}
+    except OSError:
+        m = None
+    if not m or 'root.tar' not in files or 'esp.img' not in files:
+        raise Stop('%s is not a complete backup of an update.' % src)
+    total = {}
+    for n, path in files.items():
+        h, total[n] = hashlib.sha256(), 0
+        with Spinner('Checking %s' % n):
+            try:
+                for c in unpacked(path):
+                    h.update(c)
+                    total[n] += len(c)
+            except Stop as e:
+                raise Stop('%s %s' % (e, UNTOUCHED))
+        if h.hexdigest() != sums.get(n):
+            raise Stop('%s is damaged. %s' % (path, UNTOUCHED))
+    want = m.group(1)
+    ok('Backup of %s, made %s, is in order' % (bold(want), m.group(2)))
+    separate = ' on /home ' in b.sh('mount')
+    if 'home.tar' in files and not separate:
+        note('/home was a partition of its own; its files go into the /home there is now')
+    warn('Every file in the backup replaces the one on the board. Files added since stay.')
+    if not opt.yes and not ask('Put it back?', False):
+        raise Stop(UNTOUCHED if sys.stdin.isatty() else
+                   'There is no terminal to ask on; --yes restores without asking.')
+    room(b, total['esp.img'] + max(total['root.tar'] // 10, 64 << 20), 'Restoring')
+    note('What is on the board now is backed up first')
+    d = backup_files(b, opt, old, 'restoring ' + os.path.basename(src))
+    set_state('The backup is only partly on the board. Start the same command again.\n'
+              '    What was there before: %s' % d)
+    with Critical():
+        b.push(files['esp.img'], 'cat >/var/unoq-esp.img', sums['esp.img'],
+               total['esp.img'], 'Sending boot ')
+        for n, mnt in (('root.tar', '/'), ('home.tar', '/home')):
+            if n in files:
+                b.push(files[n], 'cd %s && pax -r -pe' % mnt, sums[n], total[n],
+                       'Writing %-5s' % mnt)
+        with Spinner('Writing the kernel'):
+            b.sh('''set -e; rm -rf /var/unoq-old
+mcopy -o -i /var/unoq-esp.img ::/EFI/unoq/good.efi /var/unoq.efi </dev/null
+rm /var/unoq-esp.img; sync''', 300)
+            arm(b, '/var/unoq.efi')
+    wrong = trial(b, want)
+    if wrong:
+        raise Stop('%s\n    The files are restored, the kernel is the one from before.\n'
+                   '    What was there before: %s' % (wrong, d))
+    finish(b)
+    set_state('The backup is restored.')
+    ok('The backup is back, and %s runs' % bold(want))
 
 
 def promote(b):
@@ -729,6 +1032,7 @@ class Stock:
                               stderr=subprocess.STDOUT, universal_newlines=True, **kw)
 
     def sh(self, cmd, check=True):
+        log('adb$ ' + cmd)
         r = self.adb('shell', cmd, stdin=subprocess.DEVNULL)
         if check and r.returncode:
             raise Stop('The board could not do this:\n    %s\n%s' % (cmd, r.stdout.strip()))
@@ -736,6 +1040,7 @@ class Stock:
 
     def root(self, cmd, check=True):
         """As root; the password goes over stdin, never into a command line."""
+        log('adb# ' + cmd)
         if self.password is None:
             c, inp = 'sudo -n sh -c %s' % shlex.quote(cmd), None
         else:
@@ -832,9 +1137,11 @@ mkdir -p $E/EFI/unoq $E/loader/entries
 cp $E/loader/loader.conf $E/EFI/unoq/loader.conf.orig
 cp efiboot.efi $E/EFI/unoq/good.efi
 cp unoq.conf $E/loader/entries/unoq.conf
-rm -f $E/EFI/unoq/try; sync
+rm -f $E/EFI/unoq/try $E/EFI/unoq/installing; sync
 echo "%s  $E/EFI/unoq/good.efi" | sha256sum -c --quiet
 cp loader.conf $E/loader/loader.conf; sync''' % (E, file_sha(rel['efi'])))
+    set_state('The board starts unoq from memory once; after that a reset brings '
+              'Arduino\'s Linux back. Nothing of it was overwritten.')
     with Spinner('Starting unoq from memory (nothing is overwritten yet)'):
         s.root('systemctl reboot || reboot', check=False)
         time.sleep(8)
@@ -862,17 +1169,27 @@ def file_sha(path):
 class Gpt:
     """The board's partition table, from the first MB of its disk."""
 
-    def __init__(self, head):
-        self.hdr = bytearray(head[512:1024])
+    def __init__(self, hdr, entries):
+        """the header's sector, and entries(sector, bytes) to read the rest"""
+        self.hdr = bytearray(hdr[:512])
         if self.hdr[:8] != b'EFI PART':
             raise Stop('The board\'s disk has no GPT.')
         self.hlen, = struct.unpack_from('<I', self.hdr, 12)
-        self.alt, = struct.unpack_from('<Q', self.hdr, 32)
-        self.lba, self.n, self.esz, crc = struct.unpack_from('<QIII', self.hdr, 72)
-        self.ents = bytearray(head[self.lba * 512:self.lba * 512 + self.n * self.esz])
-        if self.crc(self.hdr) != struct.unpack_from('<I', self.hdr, 16)[0] or \
-                binascii.crc32(self.ents) != crc:
+        me, other = struct.unpack_from('<QQ', self.hdr, 24)
+        lba, self.n, self.esz, crc = struct.unpack_from('<QIII', self.hdr, 72)
+        if not 92 <= self.hlen <= 512 or self.esz != 128 or not 0 < self.n <= 1024 or \
+                self.crc(self.hdr) != struct.unpack_from('<I', self.hdr, 16)[0]:
             raise Stop('The board\'s partition table is damaged.')
+        self.ents = bytearray(entries(lba, self.n * self.esz))
+        if binascii.crc32(self.ents) != crc:
+            raise Stop('The board\'s partition table is damaged.')
+        # from the copy at the end: the main one is at the usual place
+        self.alt, self.lba = (other, lba) if me == 1 else (me, 2)
+
+    @classmethod
+    def first(cls, head):
+        """from the first sectors of the disk"""
+        return cls(head[512:1024], lambda lba, n: head[lba * 512:lba * 512 + n])
 
     def crc(self, hdr):
         h = bytearray(hdr[:self.hlen])
@@ -912,12 +1229,26 @@ class Gpt:
         return out
 
 
-def read_gpt(b):
-    out = b.sh('dd if=/dev/r%sc bs=64k count=1 2>/dev/null | b64encode x' % DISK)
+def sectors(b, lba, n):
+    out = b.sh('dd if=/dev/r%sc bs=512 skip=%d count=%d 2>/dev/null | b64encode x' %
+               (DISK, lba, n))
     m = re.search(r'begin-base64 \d+ x\n(.*?)\n====', out, re.S)
     if not m:
         raise Stop('Can\'t read the board\'s partition table.')
-    g = Gpt(binascii.a2b_base64(m.group(1)))
+    return binascii.a2b_base64(m.group(1))
+
+
+def disk_size(b):
+    return int(re.search(r'total sectors: (\d+)', b.sh('disklabel %s' % DISK)).group(1))
+
+
+def read_gpt(b):
+    try:
+        g = Gpt.first(sectors(b, 0, 128))
+    except Stop:
+        # interrupted while the main one was written: the copy is complete
+        g = Gpt(sectors(b, disk_size(b) - 1, 1),
+                lambda lba, n: sectors(b, lba, (n + 511) // 512)[:n])
     # Arduino's layout, or ours with 69 merged into 68
     for i, names in ((67, ('efi',)), (68, ('rootfs',)), (69, ('userdata', ''))):
         if g.n < i or g.part(i)[3] not in names:
@@ -930,7 +1261,7 @@ def is_stock(g):
 
 
 def esp_of(b):
-    """The letter the boot partition has now: it moves with the label."""
+    '''The letter the boot partition has now: it moves with the label.'''
     for l in b.sh('disklabel %s 2>/dev/null' % DISK).splitlines():
         m = re.match(r'\s+([a-p]):\s+(\d+)\s+(\d+)\s+(\S+)', l)
         if m and m.group(4) == 'MSDOS':
@@ -939,13 +1270,44 @@ def esp_of(b):
     return None, None
 
 
-def install(b, rel, opt, resumed):
-    """The disk is not in use: unoq runs from memory."""
+def esp_dev(b, g):
+    '''The boot partition for mtools, with or without a letter.'''
+    dev, m = esp_of(b)
+    start = g.part(67)[1]
+    if dev and int(m.group(3)) == start:
+        return dev
+    return '/dev/%sc@@%d' % (DISK, start * 512)
+
+
+def interrupted(b, g):
+    '''How far an install got that was interrupted:
+    None    there was none
+    'boot'  the boot partition was prepared, Arduino's Linux is whole
+    'disk'  the disk was being written
+    'done'  the system on the disk is complete, but the board runs from memory'''
+    E = esp_dev(b, g)
+    if b.sh('mdir -b -i %s ::/EFI/unoq/installing </dev/null' % E, check=False)[1] != 0:
+        return None
+    if is_stock(g):
+        return 'boot'
+    conf = b.sh('mtype -i %s ::/loader/entries/unoq.conf </dev/null' % E)
+    return 'done' if re.search(r'^options .*\broot=', conf, re.M) else 'disk'
+
+
+def install(b, rel, opt, got):
+    '''The disk is not in use: unoq runs from memory.  got: see interrupted()'''
     if re.search(r'^/dev/%s' % DISK, b.sh('mount'), re.M):
         raise Stop('The board\'s disk is in use; reset the board and start again.')
     g = read_gpt(b)
-    secs = int(re.search(r'total sectors: (\d+)', b.sh('disklabel %s' % DISK)).group(1))
-    if not resumed:
+    secs = disk_size(b)
+    E = esp_dev(b, g)
+    if got == 'boot':
+        # as it was, so that the backup starts Arduino's Linux
+        b.sh('''set -e; E=%s
+mcopy -n -o -i $E ::/EFI/unoq/loader.conf.stock /tmp/stock.conf </dev/null
+mcopy -D o -o -i $E /tmp/stock.conf ::/loader/loader.conf </dev/null
+mdel -i $E ::/EFI/unoq/installing </dev/null; sync''' % E)
+    if got != 'disk':
         head('Backup')
         d = backup_dir(opt, 'emmc', secs * 512)
         path, n, first = b.pull('dd if=/dev/r%sc bs=1m 2>/dev/null' % DISK, d + '/emmc.img',
@@ -953,8 +1315,9 @@ def install(b, rel, opt, resumed):
         if n != secs * 512:
             raise Stop('The backup has %d bytes, the disk %d. Nothing was changed.'
                        % (n, secs * 512))
-        g = Gpt(first)
-        write_restore(d, RESTORE_IMAGE, path, bytes=n, sectors=secs)
+        g = Gpt.first(first)
+        write_restore(d, RESTORE_IMAGE, path, bytes=n, sectors=secs,
+                      what='unoq' if got == 'done' else 'Arduino\'s Linux')
         ok('Backup of the whole eMMC (%s, packed %s) in %s' %
            (size(n), size(os.path.getsize(path)), bold(d)))
 
@@ -971,14 +1334,42 @@ def install(b, rel, opt, resumed):
         old = [data0]
     b.put(rel['base'], '/tmp/base.tgz', 'Sending the system')
     b.put(rel['efi'], '/tmp/unoq.efi', 'Sending the kernel')
-    with Spinner('Partitioning'):
-        g.settype(68, OPENBSD_GUID)
-        for i, (sec, data) in enumerate(g.images()):
-            b.put_text(data, '/tmp/gpt%d' % i)
+    b.put_text(entry(BOOTOPTS), '/tmp/unoq.conf')
+    b.put_text(LOADER, '/tmp/loader.conf')
+    g.settype(68, OPENBSD_GUID)
+    table = g.images()
+    for i, (sec, data) in enumerate(table):
+        b.put_text(data, '/tmp/gpt%d' % i)
+    again = 'Start the installer again: it goes on from here, also after a reset.'
+    with Spinner('Preparing the boot partition'), Critical():
+        # Before anything of Arduino's Linux goes, every start has to be unoq,
+        # from memory until the system on the disk is complete.  loader.conf is
+        # last: until then a reset gives Arduino's Linux.  "installing" lets the
+        # installer go on.
+        b.sh('''set -e; E=%s; C="mcopy -D o -o -i $E"; : >/tmp/installing
+if [ "%s" != disk ]; then
+	mcopy -n -o -i $E ::/loader/loader.conf /tmp/stock.conf </dev/null
+	$C /tmp/stock.conf ::/EFI/unoq/loader.conf.stock </dev/null
+fi
+$C /tmp/unoq.efi ::/EFI/unoq/unoq.efi </dev/null
+$C /tmp/unoq.efi ::/EFI/unoq/good.efi </dev/null
+$C /tmp/unoq.conf ::/loader/entries/unoq.conf </dev/null
+$C /tmp/loader.conf ::/EFI/unoq/loader.conf.orig </dev/null
+$C /tmp/installing ::/EFI/unoq/installing </dev/null
+rm /tmp/unoq.efi; sync''' % (E, got), 300)
+        step('boot-files')
+        set_state('The board now starts unoq. ' + again)
+        b.sh('mcopy -D o -o -i %s /tmp/loader.conf ::/loader/loader.conf </dev/null; sync' % E)
+        step('loader')
+    with Spinner('Partitioning'), Critical():
+        set_state('Arduino\'s Linux is gone from the board and unoq is not complete. ' + again)
+        for i, (sec, _) in enumerate(table):
             b.sh('dd if=/tmp/gpt%d of=/dev/r%sc bs=512 seek=%d 2>/dev/null' % (i, DISK, sec))
+            step('gpt%d' % i)
         # what may be left of an older label would be believed
         for first in [root0] + old:
             b.sh('dd if=/dev/zero of=/dev/r%sc bs=512 seek=%d count=16 2>/dev/null' % (DISK, first))
+        step('zero')
         b.sh('disklabel -c %s >/dev/null' % DISK)
         lab = b.sh('disklabel %s 2>/dev/null' % DISK)
         i = lab.index('16 partitions:')
@@ -994,21 +1385,10 @@ def install(b, rel, opt, resumed):
         if now != '/dev/%si' % DISK or int(m.group(3)) != esp0:
             raise Stop('The new disk label was not taken:\n' +
                        b.sh('disklabel %s' % DISK))
-        # from here on every start is unoq, from memory until the system on the
-        # disk is complete.  "installing" lets the installer go on then.
-        b.put_text(entry(BOOTOPTS), '/tmp/unoq.conf')
-        b.put_text(LOADER, '/tmp/loader.conf')
-        b.sh('''set -e; E=/dev/%si; : >/tmp/installing
-C="mcopy -D o -o -i $E"
-$C /tmp/unoq.efi ::/EFI/unoq/unoq.efi </dev/null
-$C /tmp/unoq.efi ::/EFI/unoq/good.efi </dev/null
-$C /tmp/installing ::/EFI/unoq/installing </dev/null
-$C /tmp/unoq.conf ::/loader/entries/unoq.conf </dev/null
-$C /tmp/loader.conf ::/EFI/unoq/loader.conf.orig </dev/null
-$C /tmp/loader.conf ::/loader/loader.conf </dev/null
-rm /tmp/unoq.efi; sync''' % DISK, 300)
+        step('label')
     with Spinner('Making the file systems'):
         b.sh('newfs -q -O 2 /dev/r%sa' % DISK, 300)
+    step('newfs')
     with Spinner('Installing the system'):
         b.put_text('/dev/%sa / ffs rw 1 1\n' % DISK, '/tmp/fstab')
         # base.tgz leaves out what an update must not touch: the rest is here
@@ -1028,6 +1408,7 @@ cd /; umount /mnt; sync; rm /tmp/base.tgz''' % DISK, 900)
         b.put_text(entry(BOOTOPTS + ' root=%sa' % DISK), '/tmp/unoq.conf')
         b.sh('mcopy -D o -o -i /dev/%si /tmp/unoq.conf ::/loader/entries/unoq.conf '
              '</dev/null; sync' % DISK)
+    step('root')
     ok('System installed')
     with Spinner('Starting unoq from the disk'):
         b.reboot()
@@ -1035,11 +1416,22 @@ cd /; umount /mnt; sync; rm /tmp/base.tgz''' % DISK, 900)
     if not up or not on_disk(b):
         raise Stop('The board does not run from its disk. Reset it and start the '
                    'installer again: it goes on from here.')
+    step('started')
+    done_installing(b)
+    set_state('unoq is installed on the board.')
     out, st = b.sh('unoq-verify', 300, check=False)
     if st != 0:
         raise Stop('The files on the board differ from the release:\n' + out)
-    b.sh('mdel -i /dev/%si ::/EFI/unoq/installing </dev/null' % DISK)
     ok('%s runs from the disk' % bold(b.word('uname -v')))
+
+
+def done_installing(b):
+    """It runs from its disk, so the install is over.  A mark left behind would
+    one day make the installer "go on", over the files of the user."""
+    b.sh('mdel -i /dev/%si ::/EFI/unoq/installing </dev/null 2>/dev/null; sync' % DISK,
+         check=False)
+    if b.sh('mdir -b -i /dev/%si ::/EFI/unoq/installing </dev/null' % DISK, check=False)[1] == 0:
+        raise Stop('Can\'t write the board\'s boot partition.')
 
 
 # ---------- arduq ----------
@@ -1084,9 +1476,16 @@ def options():
     p.add_argument('--backup', default='~/unoq-backup')
     p.add_argument('--no-wait', dest='wait', action='store_false')
     p.add_argument('--force', action='store_true')
+    p.add_argument('--keep', type=int, metavar='N')
+    p.add_argument('--restore', metavar='DIR')
     p.add_argument('--arduq', action='store_true', default=None)
     p.add_argument('--no-arduq', dest='arduq', action='store_false')
-    return p.parse_args()
+    opt = p.parse_args()
+    if opt.keep is not None and opt.keep < 1:
+        p.error('--keep needs a number from 1 up')
+    if opt.restore and opt.check:
+        p.error('--check and --restore do not go together')
+    return opt
 
 
 def find_board():
@@ -1116,7 +1515,7 @@ def run(opt, tmp):
     print('\n  %s  %s' % (bold('unoq'), dim('installer for the Arduino UNO Q')))
     head('Board')
     kind, board = find_board()
-    resumed = False
+    got = None
     if kind == 'unoq':
         old = board.word('uname -v')
         if on_disk(board):
@@ -1124,20 +1523,27 @@ def run(opt, tmp):
             if not old.startswith('base-') and not opt.force:
                 raise Stop('This is not the base system, which is the only one with releases. '
                            '--force replaces it.')
+            if not opt.check:
+                done_installing(board)
+                unfinished(board, old)
         else:
             g = read_gpt(board)
-            esp, _ = esp_of(board)
-            if esp:
-                resumed = board.sh('mdir -b -i %s ::/EFI/unoq/installing </dev/null' % esp,
-                                   check=False)[1] == 0
-            if not resumed and not is_stock(g):
+            got = interrupted(board, g)
+            if not got and not is_stock(g):
                 raise Stop('unoq runs from memory although there is one on the disk. '
                            'Reset the board and start again.')
             ok('UNO Q running unoq from memory%s' %
-               (', an install was interrupted' if resumed else ''))
+               (', an install was interrupted' if got in ('boot', 'disk') else ''))
             kind = 'memory'
     else:
         ok('UNO Q with %s' % bold('Arduino\'s Linux'))
+
+    if opt.restore:
+        if kind != 'unoq':
+            raise Stop('--restore needs a board that runs unoq from its disk. Install it '
+                       'first, then restore.')
+        restore(board, old, opt)
+        return
 
     head('Release')
     tag = TEST.get('tag') or choose_release(opt.wait and not opt.check, opt.yes)
@@ -1157,15 +1563,21 @@ def run(opt, tmp):
         if not opt.yes and not ask('Update %s to %s?' % (old.split('-')[1], tag[-7:])):
             raise Stop('Not updated.' if sys.stdin.isatty() else
                        'There is no terminal to ask on; --yes updates without asking.')
-    elif resumed:
+    elif got == 'disk':
         note('The backup was made before it was interrupted; this goes on with the disk')
         if not opt.wipe and not ask('Go on with the install?'):
             raise Stop('Not installed.' if sys.stdin.isatty() else
                        'There is no terminal to ask on; --wipe goes on without asking.')
     else:
         print()
-        warn(bold('This erases Arduino\'s Linux and everything on the board.'))
-        note('App Lab and your apps will not run on unoq. The whole eMMC is copied to this '
+        if got == 'done':
+            warn(bold('The unoq on the disk is complete, but the board does not run from it. '
+                      'This erases it with all your files.'))
+            note('A reset may be all it needs')
+        else:
+            warn(bold('This erases Arduino\'s Linux and everything on the board.'))
+            note('App Lab and your apps will not run on unoq.')
+        note('The whole eMMC is copied to this '
              'PC first, which takes some minutes and up to 16 or 32 GB.')
         note('This path has been tested in an emulator only, not yet on a real board.')
         if not opt.wipe:
@@ -1180,7 +1592,7 @@ def run(opt, tmp):
         if kind == 'stock':
             head('First start')
             board = boot_from_stock(board, rel, tmp)
-        install(board, rel, opt, resumed)
+        install(board, rel, opt, got)
     offer_arduq(opt, tag)
     head('Done')
     note('A shell on the board: arduq, or any serial terminal on its console')
@@ -1192,6 +1604,9 @@ def main():
     if opt.help:
         print(__doc__.strip())
         return 0
+    open_log()
+    log('options: %s' % vars(opt))
+    rc = 1
     try:
         with tempfile.TemporaryDirectory(prefix='unoq-', dir=TEST.get('tmp')) as tmp:
             run(opt, tmp)
@@ -1200,12 +1615,16 @@ def main():
         line(BAD, '31', str(e))
     except (urllib.error.URLError, socket.timeout) as e:
         line(BAD, '31', 'Can\'t reach GitHub: %s' % getattr(e, 'reason', e))
+        note(state)
     except OSError as e:
         line(BAD, '31', 'Lost the board or the disk: %s' % e)
+        note(state)
     except (KeyboardInterrupt, EOFError):
-        line(BAD, '31', 'Stopped.')
-        return 130
-    return 1
+        line(BAD, '31', 'Stopped. ' + state)
+        rc = 130
+    if logfile:
+        note('Log: %s' % logfile.name)
+    return rc
 
 
 if __name__ == '__main__':
